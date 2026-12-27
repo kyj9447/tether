@@ -1,0 +1,727 @@
+//! 연결 하나의 JSON-RPC 처리.
+use crate::app::*;
+use crate::backend;
+use crate::config;
+use crate::store::Project;
+use crate::util::*;
+use crate::{adapters, agent, files, http_model, model, sys};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+
+type P = Map<String, Value>;
+type Out = mpsc::Sender<Arc<str>>;
+
+pub enum Line {
+    Data(Vec<u8>),
+    Eof,
+    TooLong,
+}
+
+/// 도중에 취소돼도 읽은 만큼 b 에 남으므로 select 안에서 이어 부를 수 있다.
+pub async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, b: &mut Vec<u8>) -> std::io::Result<Line> {
+    let room = (MAX_LINE + 1).saturating_sub(b.len()) as u64;
+    (&mut *r).take(room).read_until(b'\n', b).await?;
+    if b.last() == Some(&b'\n') {
+        b.pop();
+        Ok(Line::Data(std::mem::take(b)))
+    } else if b.len() > MAX_LINE {
+        Ok(Line::TooLong)
+    } else {
+        Ok(Line::Eof) // 끊긴 마지막 줄은 버린다
+    }
+}
+
+pub async fn serve<R, W>(app: Arc<App>, r: R, mut w: W)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    // 느린 클라이언트는 여기서 막히고, 구독은 저장소에서 이어 읽으므로 메모리가 쌓이지 않는다
+    let (out, mut rx) = mpsc::channel::<Arc<str>>(64);
+    let writer = tokio::spawn(async move {
+        while let Some(l) = rx.recv().await {
+            if w.write_all(l.as_bytes()).await.is_err() || w.write_all(b"\n").await.is_err() {
+                return;
+            }
+            if rx.is_empty() && w.flush().await.is_err() {
+                return;
+            }
+        }
+        let _ = w.shutdown().await;
+    });
+    let mut c = Conn { app: app.clone(), out: out.clone(), hello: false, subs: HashMap::new(), watch: None };
+    let mut jobs = JoinSet::new();
+    let mut r = BufReader::new(r);
+    let mut partial = vec![];
+    loop {
+        let line = tokio::select! {
+            l = read_line(&mut r, &mut partial) => l,
+            _ = out.closed() => break,
+            Some(_) = jobs.join_next() => continue,
+        };
+        let line = match line {
+            Ok(Line::Data(b)) => b,
+            Ok(Line::TooLong) => {
+                let e = RpcError::invalid("요청 한 줄이 4 MiB 를 넘습니다");
+                let _ = out.send(reply(Value::Null, Err(e))).await;
+                break;
+            }
+            _ => break,
+        };
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        c.handle(&line, &mut jobs).await;
+    }
+    // 이미 받은 요청의 응답은 내보내고 닫는다. 턴은 계속 돈다.
+    for (_, h) in c.subs.drain() {
+        h.abort();
+    }
+    if let Some(h) = c.watch.take() {
+        h.abort();
+    }
+    drop(c);
+    drop(out);
+    while jobs.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), writer).await;
+}
+
+fn reply(id: Value, r: RpcResult) -> Arc<str> {
+    let s = match r {
+        Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}).to_string(),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e.to_json()}).to_string(),
+    };
+    if s.len() >= MAX_LINE {
+        return json!({"jsonrpc": "2.0", "id": id, "error": RpcError::internal("응답이 너무 큽니다").to_json()}).to_string().into();
+    }
+    s.into()
+}
+
+struct Conn {
+    app: Arc<App>,
+    out: Out,
+    hello: bool,
+    subs: HashMap<String, JoinHandle<()>>,
+    watch: Option<AbortHandle>,
+}
+
+// ---------------------------------------------------------------- 매개변수
+
+fn s<'a>(p: &'a P, k: &str) -> RpcResult<&'a str> {
+    p.get(k).and_then(Value::as_str).ok_or_else(|| RpcError::invalid(format!("{k} 문자열이 필요합니다")))
+}
+fn opt_s<'a>(p: &'a P, k: &str) -> RpcResult<Option<&'a str>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(x)) => Ok(Some(x)),
+        _ => Err(RpcError::invalid(format!("{k} 는 문자열이어야 합니다"))),
+    }
+}
+fn opt_i(p: &P, k: &str) -> RpcResult<Option<i64>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| RpcError::invalid(format!("{k} 는 정수여야 합니다"))),
+    }
+}
+fn i(p: &P, k: &str) -> RpcResult<i64> {
+    opt_i(p, k)?.ok_or_else(|| RpcError::invalid(format!("{k} 정수가 필요합니다")))
+}
+fn opt_b(p: &P, k: &str) -> RpcResult<Option<bool>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        _ => Err(RpcError::invalid(format!("{k} 는 true 또는 false 여야 합니다"))),
+    }
+}
+fn restart_now(p: &P) -> RpcResult<bool> {
+    match opt_s(p, "restart")? {
+        None | Some("next_start") => Ok(false),
+        Some("now") => Ok(true),
+        _ => Err(RpcError::invalid("restart 는 next_start 또는 now 여야 합니다")),
+    }
+}
+fn name_of<'a>(p: &'a P, k: &str) -> RpcResult<&'a str> {
+    let n = s(p, k)?.trim();
+    if n.is_empty() || n.chars().count() > 200 {
+        return Err(RpcError::invalid(format!("{k} 는 1~200자여야 합니다")));
+    }
+    Ok(n)
+}
+
+impl Conn {
+    async fn handle(&mut self, line: &[u8], jobs: &mut JoinSet<()>) {
+        let v: Value = match serde_json::from_slice(line) {
+            Ok(v) => v,
+            Err(_) => {
+                let mut e = RpcError::invalid("JSON 을 해석할 수 없습니다").to_json();
+                e["code"] = json!(-32700);
+                let _ = self.out.send(json!({"jsonrpc": "2.0", "id": null, "error": e}).to_string().into()).await;
+                return;
+            }
+        };
+        let id = v["id"].clone();
+        if id.is_null() && v["method"].is_string() {
+            return; // 앱이 보낸 알림은 정의돼 있지 않다
+        }
+        let (Some(method), true) = (v["method"].as_str(), id.is_i64()) else {
+            let _ = self.out.send(reply(Value::Null, Err(RpcError::invalid("정수 id 와 method 가 필요합니다")))).await;
+            return;
+        };
+        let params = match &v["params"] {
+            Value::Null => P::new(),
+            Value::Object(o) => o.clone(),
+            _ => {
+                let _ = self.out.send(reply(id, Err(RpcError::invalid("params 는 객체여야 합니다")))).await;
+                return;
+            }
+        };
+        if !self.hello {
+            let r = if method != "system.hello" {
+                Err(RpcError::new("unsupported_protocol", "먼저 system.hello 를 보내야 합니다"))
+            } else if params.get("protocol").and_then(Value::as_i64) != Some(PROTOCOL) {
+                Err(RpcError::new("unsupported_protocol", format!("지원하지 않는 프로토콜입니다. 서버는 {PROTOCOL} 을 씁니다")))
+            } else {
+                self.hello = true;
+                Ok(self.hello_result())
+            };
+            let _ = self.out.send(reply(id, r)).await;
+            return;
+        }
+        match method {
+            // 연결 상태를 바꾸는 것은 순서대로 처리한다
+            "system.hello" => {
+                let _ = self.out.send(reply(id, Ok(self.hello_result()))).await;
+            }
+            "events.subscribe" => self.subscribe(id, &params).await,
+            "events.unsubscribe" => {
+                let r = match s(&params, "thread_id") {
+                    Ok(t) => {
+                        self.unsubscribe(t).await;
+                        Ok(json!({}))
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = self.out.send(reply(id, r)).await;
+            }
+            "threads.watch" => {
+                if self.watch.is_none() {
+                    self.watch = Some(tokio::spawn(watch(self.app.clone(), self.app.changes.subscribe(), self.out.clone())).abort_handle());
+                }
+                let _ = self.out.send(reply(id, Ok(json!({})))).await;
+            }
+            // 오래 걸릴 수 있는 것은 다른 요청을 막지 않게 따로 처리한다
+            m if SLOW.contains(&m) => {
+                let (app, out, m) = (self.app.clone(), self.out.clone(), m.to_string());
+                jobs.spawn(async move {
+                    let r = slow(app, &m, params).await;
+                    let _ = out.send(reply(id, r)).await;
+                });
+            }
+            "system.shutdown" => {
+                let r = opt_b(&params, "force").and_then(|f| self.app.close(f == Some(true)));
+                let ok = r.is_ok();
+                let _ = self.out.send(reply(id, r.map(|_| json!({})))).await;
+                if ok {
+                    self.app.shutdown.cancel();
+                }
+            }
+            m => {
+                let r = fast(&self.app, m, &params);
+                let _ = self.out.send(reply(id, r)).await;
+            }
+        }
+    }
+
+    fn hello_result(&self) -> Value {
+        json!({"protocol": PROTOCOL, "server_version": VERSION, "server_id": self.app.server_id,
+               "capabilities": ["events.replay", "threads.watch", "backend.managed", "catalog.scan", "catalog.import_codex", "file.preview", "system.shutdown"]})
+    }
+
+    async fn unsubscribe(&mut self, thread: &str) {
+        if let Some(h) = self.subs.remove(thread) {
+            h.abort();
+            let _ = h.await; // 응답 뒤에 이전 구독의 이벤트가 나가지 않게 한다
+        }
+    }
+
+    async fn subscribe(&mut self, id: Value, p: &P) {
+        let r = (|| {
+            let t = s(p, "thread_id")?;
+            let after = opt_i(p, "after_seq")?.unwrap_or(0).max(0);
+            let last = self.app.store.last_seq(t)?.ok_or_else(|| RpcError::not_found("대화를 찾을 수 없습니다"))?;
+            Ok((t.to_string(), after, last))
+        })();
+        let (thread, after, last) = match r {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = self.out.send(reply(id, Err(e))).await;
+                return;
+            }
+        };
+        self.unsubscribe(&thread).await;
+        let _ = self.out.send(reply(id, Ok(json!({"last_seq": last})))).await;
+        let (app, out, t) = (self.app.clone(), self.out.clone(), thread.clone());
+        let h = tokio::spawn(async move {
+            // 알림은 깨우는 용도로만 쓰고 내용은 항상 저장소에서 순서대로 읽는다.
+            // 읽기 전에 알림 상태를 소비하므로 그 사이의 새 이벤트도 놓치지 않는다.
+            let mut rx = app.watch_seq(&t);
+            let mut cur = after;
+            loop {
+                rx.borrow_and_update();
+                let evs = match app.store.events_after(&t, cur) {
+                    Ok(v) => v,
+                    Err(e) => return log(format!("이벤트를 읽지 못했습니다: {e}")),
+                };
+                if evs.is_empty() {
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                for e in evs {
+                    cur = e.seq;
+                    if out.send(e.to_line(&t).into()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        self.subs.insert(thread, h);
+    }
+}
+
+async fn watch(app: Arc<App>, mut rx: broadcast::Receiver<Arc<str>>, out: Out) {
+    loop {
+        match rx.recv().await {
+            Ok(l) => {
+                if out.send(l).await.is_err() {
+                    return;
+                }
+            }
+            // 밀려서 빠뜨렸으면 최근 대화의 현재 상태를 모두 다시 보낸다
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                rx = rx.resubscribe();
+                for t in app.store.threads(None, None, 200, None).map(|x| x.0).unwrap_or_default() {
+                    if out.send(changed_line(&t).into()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 메서드
+
+fn thread_of(app: &App, id: &str) -> RpcResult {
+    app.store.thread(id)?.ok_or_else(|| RpcError::not_found("대화를 찾을 수 없습니다"))
+}
+
+fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
+    match m {
+        "adapter.list" => Ok(json!({"adapters": adapters::all().iter().map(|a| a.to_json()).collect::<Vec<_>>()})),
+        "config.get" => {
+            let c = app.config();
+            Ok(json!({"revision": c.revision, "document": c.doc, "pending_restart": app.pending_restart()}))
+        }
+        "config.history" => Ok(json!({"items": app.store.config_history(opt_i(p, "limit")?.unwrap_or(50).clamp(1, 500))?})),
+        "secret.set" => {
+            app.secrets.set(s(p, "name")?, s(p, "value")?)?;
+            Ok(json!({}))
+        }
+        "secret.list" => Ok(json!({"names": app.secrets.names()})),
+        "backend.status" => {
+            let c = app.config();
+            let active = app.active_by_backend();
+            let mut items: Vec<Value> = c
+                .cfg
+                .backends
+                .iter()
+                .map(|b| {
+                    let n = active.get(&b.id).copied().unwrap_or(0);
+                    if !b.managed() {
+                        return unmanaged_status(b, n);
+                    }
+                    let st = app.backends.get(&b.id).map(|i| i.status());
+                    backend::status_json(&b.id, &st.unwrap_or(backend::Status { state: "stopped", pid: None, error: None, since: 0 }), n)
+                })
+                .collect();
+            // 설정에서 지웠지만 아직 도는 엔진도 숨기지 않는다
+            for id in app.backends.running().into_keys().filter(|id| c.cfg.backend(id).is_none()) {
+                if let Some(x) = app.backends.get(&id) {
+                    items.push(backend::status_json(&id, &x.status(), active.get(&id).copied().unwrap_or(0)));
+                }
+            }
+            Ok(json!({"items": items}))
+        }
+        "backend.start" => {
+            let c = app.config();
+            let b = c.cfg.backend(s(p, "id")?).ok_or_else(|| RpcError::not_found("백엔드를 찾을 수 없습니다"))?;
+            if !b.managed() {
+                return Err(RpcError::conflict("서버가 관리하지 않는 백엔드라 시작할 수 없습니다"));
+            }
+            Ok(json!({"state": app.backends.start(b)?.status().state}))
+        }
+        "backend.logs" => {
+            let id = s(p, "id")?;
+            if app.config().cfg.backend(id).is_none() && app.backends.get(id).is_none() {
+                return Err(RpcError::not_found("백엔드를 찾을 수 없습니다"));
+            }
+            let mut lines = app.backends.logs(id, opt_i(p, "limit")?.unwrap_or(200).clamp(1, 2000) as usize);
+            // 전송 한도 안에서 최근 줄을 우선한다
+            let mut total = 0;
+            let keep = lines.iter().rev().take_while(|l| { total += l.len() * 2 + 8; total < 3 << 20 }).count();
+            lines.drain(..lines.len() - keep);
+            Ok(json!({"lines": lines}))
+        }
+        "project.delete" => {
+            let id = s(p, "id")?;
+            let is_ours = |t: &str| app.store.thread(t).ok().flatten().is_some_and(|x| x["project_id"] == id);
+            let ok = app.when_idle(is_ours, || Ok(app.store.delete_project(id)?))?;
+            if ok { Ok(json!({})) } else { Err(RpcError::not_found("프로젝트를 찾을 수 없습니다")) }
+        }
+        "thread.list" => {
+            let cursor = match opt_s(p, "cursor")? {
+                None => None,
+                Some(c) => Some(
+                    c.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.to_string()))).ok_or_else(|| RpcError::invalid("cursor 가 잘못됐습니다"))?,
+                ),
+            };
+            let lim = opt_i(p, "limit")?.unwrap_or(50).clamp(1, 200) as usize;
+            let (items, next) = app.store.threads(opt_s(p, "project_id")?, opt_b(p, "archived")?, lim, cursor)?;
+            Ok(json!({"items": items, "next_cursor": next}))
+        }
+        "thread.create" => {
+            let pid = s(p, "project_id")?;
+            app.store.project(pid)?.ok_or_else(|| RpcError::not_found("프로젝트를 찾을 수 없습니다"))?;
+            let title = match opt_s(p, "title")? {
+                Some(_) => Some(name_of(p, "title")?),
+                None => None,
+            };
+            let t = app.store.create_thread(pid, title)?;
+            app.changed(t["id"].as_str().unwrap_or(""));
+            Ok(t)
+        }
+        "thread.update" => {
+            let id = s(p, "id")?;
+            thread_of(app, id)?;
+            let title = match opt_s(p, "title")? {
+                Some(_) => Some(name_of(p, "title")?),
+                None => None,
+            };
+            app.store.update_thread(id, title, opt_b(p, "archived")?)?;
+            app.changed(id);
+            thread_of(app, id)
+        }
+        "thread.delete" => {
+            let id = s(p, "id")?;
+            let mut t = thread_of(app, id)?;
+            app.when_idle(|x| x == id, || Ok(app.store.delete_thread(id)?))?;
+            app.forget_thread(id);
+            // 다른 기기의 목록에서도 사라지도록 보관 상태와 deleted 표시를 함께 알린다
+            t["archived"] = json!(true);
+            t["deleted"] = json!(true);
+            let _ = app.changes.send(changed_line(&t).into());
+            Ok(json!({}))
+        }
+        "turn.start" => {
+            let (text, client) = (s(p, "text")?, s(p, "client_id")?);
+            if client.is_empty() || client.len() > 200 {
+                return Err(RpcError::invalid("client_id 는 1~200자여야 합니다"));
+            }
+            if text.trim().is_empty() {
+                return Err(RpcError::invalid("보낼 내용이 없습니다"));
+            }
+            if Value::from(text).to_string().len() > 3 << 20 {
+                return Err(RpcError::invalid("메시지가 너무 깁니다"));
+            }
+            app.start_turn(s(p, "thread_id")?, client, text, s(p, "catalog_id")?, s(p, "effort")?)
+        }
+        "turn.interrupt" => {
+            let id = s(p, "thread_id")?;
+            thread_of(app, id)?;
+            if let Some(r) = app.running_turn(id) {
+                r.stop(BY_USER);
+            }
+            Ok(json!({}))
+        }
+        "approval.respond" => {
+            let d = s(p, "decision")?;
+            if !["approve", "approve_for_turn", "deny"].contains(&d) {
+                return Err(RpcError::invalid("decision 이 잘못됐습니다"));
+            }
+            app.resolve_approval(s(p, "approval_id")?, d, None)?;
+            Ok(json!({}))
+        }
+        _ => {
+            let mut e = RpcError::not_found("없는 메서드입니다");
+            e.message = format!("없는 메서드입니다: {}", clip(m, 100));
+            Err(e)
+        }
+    }
+}
+
+const SLOW: [&str; 14] = [
+    "system.status", "config.validate", "config.apply", "config.rollback", "secret.delete", "backend.stop", "backend.test",
+    "catalog.scan", "catalog.import_codex", "project.list", "project.create", "project.update", "fs.list", "file.preview",
+];
+
+async fn blocking(f: impl FnOnce() -> RpcResult + Send + 'static) -> RpcResult {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Err(RpcError::internal("내부 오류가 발생했습니다")))
+}
+
+async fn project_json(p: &Project) -> Value {
+    json!({"id": p.id, "name": p.name, "path": p.path, "approval_policy": p.approval_policy, "default_catalog_id": p.default_catalog_id,
+           "default_effort": p.default_effort, "instructions": p.instructions, "git": sys::git(&p.path).await, "created_at": p.created_at})
+}
+
+async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
+    match m {
+        "system.status" => {
+            let (persistence, warnings) = sys::persistence();
+            let (total, available) = sys::memory();
+            Ok(json!({"uptime_ms": app.started.elapsed().as_millis() as u64, "active_turns": app.active_turns(), "persistence": persistence,
+                      "warnings": warnings, "memory": {"total": total, "available": available}, "gpus": sys::gpus().await}))
+        }
+        "config.validate" => {
+            let doc = p.get("document").cloned().ok_or_else(|| RpcError::invalid("document 가 필요합니다"))?;
+            blocking(move || {
+                let cfg = match config::parse(&doc) {
+                    Ok(c) => c,
+                    Err(i) => return Ok(json!({"ok": false, "issues": i, "plan": {"immediate": [], "restart_required": [], "affected_turns": 0, "memory": []}})),
+                };
+                let is = config::validate(&cfg, &app.validation_env());
+                Ok(json!({"ok": is.ok(), "issues": is.0, "plan": app.plan(&doc, &cfg)}))
+            })
+            .await
+        }
+        "config.apply" => {
+            let doc = p.get("document").cloned().ok_or_else(|| RpcError::invalid("document 가 필요합니다"))?;
+            app.apply(Some(i(&p, "base_revision")?), doc, restart_now(&p)?, opt_b(&p, "force")? == Some(true), None).await
+        }
+        "config.rollback" => {
+            let rev = i(&p, "revision")?;
+            let d = app.store.config_at(rev)?.ok_or_else(|| RpcError::not_found("해당 revision 이 없습니다"))?;
+            let doc = serde_json::from_str(&d).map_err(|_| RpcError::internal("저장된 설정이 손상됐습니다"))?;
+            app.apply(opt_i(&p, "base_revision")?, doc, restart_now(&p)?, opt_b(&p, "force")? == Some(true), Some(format!("revision {rev} 으로 되돌림"))).await
+        }
+        "secret.delete" => {
+            let n = s(&p, "name")?;
+            let _g = app.config_lock.lock().await;
+            let c = app.config();
+            if let Some(b) = c.cfg.backends.iter().find(|b| b.settings.get("auth_secret").and_then(Value::as_str) == Some(n)) {
+                return Err(RpcError::conflict(format!("백엔드 '{}' 이(가) 쓰고 있는 비밀값입니다", b.name)));
+            }
+            app.secrets.delete(n)?;
+            Ok(json!({}))
+        }
+        "backend.stop" => {
+            let id = s(&p, "id")?;
+            let c = app.config();
+            let known = c.cfg.backend(id);
+            if known.is_none() && app.backends.get(id).is_none() {
+                return Err(RpcError::not_found("백엔드를 찾을 수 없습니다"));
+            }
+            if known.is_some_and(|b| !b.managed()) {
+                return Err(RpcError::conflict("서버가 관리하지 않는 백엔드라 멈출 수 없습니다"));
+            }
+            if app.active_by_backend().get(id).copied().unwrap_or(0) > 0 {
+                if opt_b(&p, "force")? != Some(true) {
+                    return Err(RpcError::busy("이 백엔드를 쓰는 작업이 진행 중입니다"));
+                }
+                app.stop_turns_on(id, BY_USER).await;
+            }
+            Ok(json!({"state": app.backends.stop(id).await}))
+        }
+        "backend.test" => backend_test(app, &p).await,
+        "catalog.scan" => {
+            let path = s(&p, "path")?.to_string();
+            blocking(move || files::scan(&path)).await
+        }
+        "catalog.import_codex" => {
+            let (path, b) = (s(&p, "path")?.to_string(), s(&p, "backend_id")?.to_string());
+            blocking(move || files::import_codex(&path, &b)).await
+        }
+        "fs.list" => {
+            let path = opt_s(&p, "path")?.map(String::from);
+            blocking(move || files::list(path.as_deref())).await
+        }
+        "file.preview" => {
+            let path = s(&p, "path")?.to_string();
+            let edge = opt_i(&p, "max_edge")?.unwrap_or(1024).clamp(32, 4096) as u32;
+            // 해독 메모리가 겹치지 않게 한 번에 하나씩
+            let _g = app.preview_lock.lock().await;
+            let dir = app.paths.state.join("previews");
+            blocking(move || files::preview(&dir, &path, edge)).await
+        }
+        "project.list" => {
+            let v = app.store.projects()?;
+            Ok(json!({"items": futures_util::future::join_all(v.iter().map(project_json)).await}))
+        }
+        "project.create" => {
+            let name = name_of(&p, "name")?.to_string();
+            let path = expand_path(s(&p, "path")?)?;
+            if opt_b(&p, "create_dir")? == Some(true) && !path.exists() {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(&path)
+                    .map_err(|e| RpcError::invalid(format!("폴더를 만들 수 없습니다: {e}")))?;
+            }
+            let real = path.canonicalize().map_err(|_| RpcError::not_found("폴더를 찾을 수 없습니다"))?;
+            if !real.is_dir() {
+                return Err(RpcError::invalid("폴더가 아닙니다"));
+            }
+            if real == Path::new("/") {
+                return Err(RpcError::invalid("최상위 폴더는 프로젝트로 쓸 수 없습니다"));
+            }
+            let real = real.to_str().ok_or_else(|| RpcError::invalid("경로가 UTF-8 이 아닙니다"))?.to_string();
+            if let Some(o) = app.store.projects()?.iter().find(|x| x.path == real) {
+                return Err(RpcError::conflict(format!("이미 등록된 폴더입니다: {}", o.name)));
+            }
+            let pr = Project {
+                id: new_id("pj"),
+                name,
+                path: real,
+                approval_policy: "ask".into(),
+                default_catalog_id: None,
+                default_effort: None,
+                instructions: String::new(),
+                created_at: now_ms(),
+            };
+            app.store.save_project(&pr)?;
+            Ok(project_json(&pr).await)
+        }
+        "project.update" => {
+            let mut pr = app.store.project(s(&p, "id")?)?.ok_or_else(|| RpcError::not_found("프로젝트를 찾을 수 없습니다"))?;
+            if p.contains_key("name") {
+                pr.name = name_of(&p, "name")?.into();
+            }
+            if let Some(a) = opt_s(&p, "approval_policy")? {
+                if !["ask", "auto_edit", "full"].contains(&a) {
+                    return Err(RpcError::invalid("approval_policy 가 잘못됐습니다"));
+                }
+                pr.approval_policy = a.into();
+            }
+            // null 은 기본값 해제, 생략은 유지
+            if p.contains_key("default_catalog_id") {
+                pr.default_catalog_id = opt_s(&p, "default_catalog_id")?.map(String::from);
+                if pr.default_catalog_id.as_deref().is_some_and(|c| app.config().cfg.entry(c).is_none()) {
+                    return Err(RpcError::invalid("카탈로그에 없는 모델입니다"));
+                }
+            }
+            if p.contains_key("default_effort") {
+                pr.default_effort = opt_s(&p, "default_effort")?.map(String::from);
+            }
+            if let Some(t) = opt_s(&p, "instructions")? {
+                if t.len() > 100_000 {
+                    return Err(RpcError::invalid("지침이 너무 깁니다"));
+                }
+                pr.instructions = t.into();
+            }
+            app.store.save_project(&pr)?;
+            Ok(project_json(&pr).await)
+        }
+        _ => Err(RpcError::internal("처리할 수 없는 메서드입니다")),
+    }
+}
+
+async fn backend_test(app: Arc<App>, p: &P) -> RpcResult {
+    let id = s(p, "id")?;
+    let c = app.config();
+    let bi = c.cfg.backends.iter().position(|b| b.id == id).ok_or_else(|| RpcError::not_found("백엔드를 찾을 수 없습니다"))?;
+    let b = &c.cfg.backends[bi];
+    let level = s(p, "level")?;
+    if !["config", "connect", "inference"].contains(&level) {
+        return Err(RpcError::invalid("level 이 잘못됐습니다"));
+    }
+    let entry = match opt_s(p, "catalog_id")? {
+        Some(x) => {
+            let e = c.cfg.entry(x).ok_or_else(|| RpcError::not_found("카탈로그에 없는 모델입니다"))?;
+            if e.backend_id != id {
+                return Err(RpcError::invalid("이 백엔드의 모델이 아닙니다"));
+            }
+            Some(e)
+        }
+        None => c.cfg.catalog.iter().find(|e| e.backend_id == id),
+    };
+    let mut steps = vec![];
+    let mut all = true;
+    let mut add = |name: &str, ok: bool, detail: String, t: Instant| {
+        steps.push(json!({"name": name, "ok": ok, "detail": app.secrets.redact(&detail), "elapsed_ms": t.elapsed().as_millis() as u64}));
+        all &= ok;
+        ok
+    };
+    let go = 'run: {
+        let t = Instant::now();
+        let (a2, c2) = (app.clone(), c.clone());
+        let issues = tokio::task::spawn_blocking(move || config::validate(&c2.cfg, &a2.validation_env()).0)
+            .await
+            .map_err(|_| RpcError::internal("설정 검사 실패"))?;
+        let mine: Vec<&Value> = issues
+            .iter()
+            .filter(|x| {
+                let q = x["path"].as_str().unwrap_or("");
+                let hit = |pre: String| q == pre || q.starts_with(&format!("{pre}/"));
+                hit(format!("/backends/{bi}")) || c.cfg.catalog.iter().enumerate().any(|(j, e)| e.backend_id == id && hit(format!("/catalog/{j}")))
+            })
+            .collect();
+        let ok = !mine.iter().any(|x| x["severity"] == "error");
+        let d = mine.iter().filter_map(|x| x["message"].as_str()).collect::<Vec<_>>().join("\n");
+        if !add("config", ok, if d.is_empty() { "설정에 문제가 없습니다".into() } else { d }, t) || level == "config" {
+            break 'run false;
+        }
+        let t = Instant::now();
+        let ep = match app.endpoint(b) {
+            Ok(e) => e,
+            Err(e) => {
+                add("connect", false, e.message, t);
+                break 'run false;
+            }
+        };
+        let (ok, d) = match &ep {
+            model::Endpoint::Mock(_) => (true, "가짜 모델은 연결이 필요 없습니다".to_string()),
+            model::Endpoint::Http(h) => match http_model::ping(h).await {
+                // 모델 목록만 막고 추론은 허용하는 게이트웨이가 있다. 키가 맞는지는 추론 시험이 가린다
+                Ok(403) => (true, "서버가 응답했습니다 (모델 목록 조회 권한 없음: HTTP 403). 키는 추론 시험으로 확인하세요".into()),
+                Ok(401) => (false, "서버에 연결했지만 인증에 실패했습니다".into()),
+                Ok(n) if n < 400 => (true, "연결했습니다".into()),
+                // /v1/models 가 없는 서버도 많다
+                Ok(n) => (true, format!("서버가 응답했습니다 (모델 목록 미지원: HTTP {n})")),
+                Err(e) => (false, e),
+            },
+        };
+        add("connect", ok, d, t) && level == "inference"
+    };
+    if go {
+        let t = Instant::now();
+        let r = match entry {
+            None => Err("이 백엔드를 쓰는 카탈로그 모델이 없습니다".to_string()),
+            Some(e) => match (e.efforts.iter().find(|x| x.id == e.default_effort), app.endpoint(b)) {
+                (Some(x), Ok(ep)) => {
+                    let req = agent::test_request(e, x);
+                    match tokio::time::timeout(std::time::Duration::from_secs(300), agent::collect(&ep, &req)).await {
+                        Ok(Ok((s, u))) if !s.trim().is_empty() => Ok(format!("응답: {} (입력 {} / 출력 {} 토큰)", clip(s.trim(), 200), u.0, u.1)),
+                        Ok(Ok(_)) => Err("모델이 본문 없이 응답했습니다".into()),
+                        Ok(Err(e)) => Err(e.message),
+                        Err(_) => Err("5분 안에 응답이 끝나지 않았습니다".into()),
+                    }
+                }
+                (_, Err(e)) => Err(e.message),
+                _ => Err("기본 effort 가 없습니다".into()),
+            },
+        };
+        let ok = r.is_ok();
+        add("inference", ok, r.unwrap_or_else(|e| e), t);
+        app.backends.touch(id);
+    }
+    Ok(json!({"ok": all, "steps": steps}))
+}

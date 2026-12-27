@@ -1,0 +1,72 @@
+package dev.tether.core
+
+import dev.tether.core.model.ThreadEvent
+import dev.tether.core.model.TetherJson
+import dev.tether.core.sync.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class TimelineTest {
+    private var seq = 0L
+    private fun ev(type: String, data: String) = ThreadEvent("T", ++seq, seq * 100, "t1", type, json(data))
+
+    private val turn = listOf(
+        ev("turn.started", """{"text":"고쳐 줘","catalog_id":"m","effort":"low","client_id":"c"}"""),
+        ev("reasoning.delta", """{"item_id":"r","text":"생각"}"""), ev("reasoning.completed", """{"item_id":"r","text":"생각 끝"}"""),
+        ev("approval.requested", """{"approval_id":"a","item_id":"x","name":"shell","summary":"ls","arguments":{"command":"ls"}}"""),
+        ev("approval.resolved", """{"approval_id":"a","decision":"approve"}"""),
+        ev("tool.started", """{"item_id":"x","name":"shell","arguments":{"command":"ls"},"summary":"ls"}"""),
+        ev("tool.output", """{"item_id":"x","text":"a\n"}"""), ev("tool.output", """{"item_id":"x","text":"b\n"}"""),
+        ev("tool.completed", """{"item_id":"x","ok":true,"exit_code":0,"output":"a\nb\n","truncated":false,"diff":null}"""),
+        ev("message.delta", """{"item_id":"m","text":"다 "}"""), ev("message.delta", """{"item_id":"m","text":"됐"}"""),
+        ev("message.completed", """{"item_id":"m","text":"다 됐어요"}"""),
+        ev("context.compacted", """{"before_tokens":100,"after_tokens":10}"""), ev("future.event", """{"x":1}"""),
+        ev("turn.completed", """{"status":"completed","error":null,"usage":{"input_tokens":5,"output_tokens":7}}"""),
+    )
+
+    @Test fun `승인과 도구는 카드 하나로 합쳐진다`() {
+        val b = TimelineBuilder(); turn.forEach(b::apply)
+        val s = b.snapshot()
+        assertEquals(6, s.size)
+        val tool = s.filterIsInstance<TimelineItem.Tool>().single()
+        assertEquals("approve", tool.approval!!.decision); assertEquals(0, tool.exitCode); assertFalse(tool.running); assertEquals("a\nb\n", tool.output)
+        assertEquals("다 됐어요", s.filterIsInstance<TimelineItem.Assistant>().single().text)
+        assertEquals(1400L, s.filterIsInstance<TimelineItem.TurnEnd>().single().durationMs)
+        assertNull(b.activeTurn)
+    }
+
+    @Test fun `delta 를 지우고 재생해도 결과가 같다`() {
+        val full = TimelineBuilder(); turn.forEach(full::apply)
+        val pruned = TimelineBuilder(); turn.filterNot { it.type.endsWith(".delta") || it.type == "tool.output" }.forEach(pruned::apply)
+        // 생각을 시작한 시각만은 첫 delta 에서 온다.
+        fun norm(l: List<TimelineItem>) = l.map { if (it is TimelineItem.Reasoning) it.copy(startedAt = 0) else it }
+        assertEquals(norm(full.snapshot()), norm(pruned.snapshot()))
+        val step = TimelineBuilder(); turn.forEach { step.apply(it); step.snapshot() }
+        assertEquals(full.snapshot(), step.snapshot())
+    }
+
+    @Test fun `중단된 턴은 열린 항목을 닫는다`() {
+        val b = TimelineBuilder(); turn.take(4).forEach(b::apply)
+        assertTrue(b.snapshot().filterIsInstance<TimelineItem.Tool>().single().approval!!.open)
+        b.apply(ev("message.delta", """{"item_id":"z","text":"중간"}"""))
+        b.apply(ev("turn.completed", """{"status":"failed","error":"데몬 재시작","usage":null}"""))
+        val s = b.snapshot()
+        assertFalse(s.filterIsInstance<TimelineItem.Tool>().single().approval!!.open)
+        assertEquals("중간" to true, s.filterIsInstance<TimelineItem.Assistant>().single().let { it.text to it.done })
+        assertEquals("데몬 재시작", (s.last() as TimelineItem.TurnEnd).error)
+    }
+
+    @Test fun `긴 도구 출력은 끝부분만 메모리에 둔다`() {
+        val b = TimelineBuilder(maxLiveOutput = 1000)
+        repeat(1000) { b.apply(ev("tool.output", """{"item_id":"x","text":"0123456789"}""")) }
+        assertTrue(b.snapshot().filterIsInstance<TimelineItem.Tool>().single().output.length <= 2010)
+    }
+    @Test fun `승인 요청의 변경 내용과 거부 이유`() {
+        fun build(vararg e: ThreadEvent) = TimelineBuilder().also { b -> e.forEach(b::apply) }.snapshot().filterIsInstance<TimelineItem.Tool>().single()
+        fun event(n: Long, type: String, d: String) = ThreadEvent("T", n, 1, "t", type, TetherJson.parseToJsonElement(d) as kotlinx.serialization.json.JsonObject)
+        val ask = event(1, "approval.requested", """{"approval_id":"a","item_id":"x","name":"edit_file","summary":"f","arguments":{},"diff":"@@ -1 +1 @@\\n-a\\n+b"}""")
+        assertTrue(build(ask).diff!!.endsWith("+b"))
+        val denied = build(ask, event(2, "approval.resolved", """{"approval_id":"a","decision":"deny","reason":"daemon_restart"}"""))
+        assertEquals("daemon_restart", denied.approval!!.reason); assertNull("거부한 변경은 보이지 않는다", denied.diff)
+    }
+}

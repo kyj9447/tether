@@ -1,0 +1,76 @@
+# Tether 서버
+
+SSH 로만 접속하는 로컬 모델 코딩 에이전트의 서버 쪽이다. 실행 파일 하나(`tether`)에 데몬, bridge, 터미널 클라이언트가 들어 있다. 계약은 [`docs/SPEC.md`](../docs/SPEC.md)를 따른다.
+
+## 빌드
+
+호스트에 Rust 나 C 컴파일러가 없어도 된다. podman 컨테이너에서 빌드하고 캐시는 `~/.cache/tether-dev/server` 에 둔다.
+
+```sh
+dev/cargo.sh build                 # 개발 빌드
+../installer/release.sh            # 정적 musl x86_64·aarch64 + manifest + 서명 → installer/dist/v<버전>/
+../installer/verify.sh DIR         # 서명과 해시 확인
+```
+
+서명 키는 `~/.config/tether-dev/dev-signing.pem`(개발용)이고, 다른 키는 `TETHER_SIGNING_KEY` 로 지정한다. 공개키는 `installer/dev-signing.pub` 이다. 정식 배포는 저장소 밖에 둔 배포 키로 만든다.
+
+```sh
+TETHER_SIGNING_KEY=배포키.pem TETHER_SIGNING_PUB=$PWD/../installer/release-signing.pub ../installer/release.sh
+```
+
+## 시험
+
+```sh
+dev/cargo.sh test                  # 단위·통합
+testing/all.sh                     # 위 + clippy + 설치 스크립트 + 실제 SSH E2E (일반·systemd·linger 없음)
+```
+
+SSH 시험 서버만 따로 쓰려면 다음과 같이 한다. 공개키 인증만 받고 127.0.0.1 에만 연다.
+
+```sh
+testing/sshd.sh start --name app [--port 2222] [--systemd [--linger]]   # host, port, user, key, fingerprint 를 JSON 으로 출력
+testing/sshd.sh stop --name app
+```
+
+## 터미널에서 쓰기
+
+`TETHER_HOME=/어떤/폴더` 를 주면 설치·상태가 그 아래로 격리되고 systemd 를 쓰지 않는다.
+
+```sh
+tether cli hello
+tether cli projects create 이름 /경로 [--mkdir]
+tether cli chat --project /경로 "할 일"          # 승인은 y / a / n. --yes 는 모두 허용
+tether cli attach 대화ID                         # Ctrl+C 로 나가도 작업은 계속된다
+tether cli config get > c.json                   # 고친 뒤
+tether cli config apply c.json [--now] [--force]
+printf %s "$KEY" | tether cli secret set gw-key
+tether cli backends test gw inference
+tether cli rpc METHOD '{"json":"params"}'
+tether cli --via "ssh HOST .local/share/tether/current/tether bridge" status
+```
+
+종료 코드: 0 성공, 1 오류, 3 데몬이 꺼져 있음(`--no-start`), 4 작업 중(`busy`).
+
+## 구조
+
+| 파일 | 내용 |
+|---|---|
+| `daemon.rs` | 시작 잠금, 소켓, bridge |
+| `rpc.rs` | 연결별 JSON-RPC, 이벤트 구독 |
+| `app.rs` | 설정 적용, 턴·승인 상태, 재시작 복구 |
+| `agent.rs` | 모델 호출과 도구 반복, 컨텍스트 압축 |
+| `model.rs` `http_model.rs` `mock.rs` | Responses / Chat Completions / 가짜 모델 |
+| `backend.rs` `proc.rs` | 관리형 엔진, 프로세스 트리 종료 |
+| `config.rs` `adapters.rs` `gguf.rs` | 설정 검사·차이·메모리 추정, 어댑터 설명 |
+| `tools.rs` `files.rs` `store.rs` `secrets.rs` | 도구, 파일·미리보기·가져오기, SQLite, 비밀값 |
+
+구독은 항상 SQLite 에서 순서대로 읽고 알림은 깨우는 데만 쓴다. 그래서 재접속과 느린 클라이언트에서도 누락이나 중복이 생기지 않는다.
+
+## 알려진 한계
+
+- `shell` 은 사용자 권한 전체로 실행된다. 샌드박스가 없으므로 승인 정책이 유일한 통제다. 승인된 명령은 `secrets.json` 도 읽을 수 있다. 출력에 비밀값이 그대로 있으면 가리지만, 인코딩된 값은 가리지 못한다.
+- 스스로 세션을 분리하고 부모까지 끊은 프로세스(이중 fork 데몬)는 중단해도 남을 수 있다. 정상 종료한 명령이 백그라운드로 남긴 프로세스도 끝내지 않는다.
+- 토큰 수는 바이트로 추정하고, 백엔드가 사용량을 주면 그 비율로 보정한다.
+- 메모리 추정은 GGUF 기준 상한이다. 연산 버퍼는 빠지고 슬라이딩 창은 반영하지 않는다.
+- 이미지 입력은 아직 모델에 보내지 않는다(미리보기만 지원).
+- 이벤트와 압축 전 대화 기록은 대화를 지울 때까지 보관한다.

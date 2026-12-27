@@ -1,0 +1,469 @@
+//! 턴 하나의 실행: 모델 호출 → 도구 실행 → 반복. 연결된 클라이언트가 없어도 계속된다.
+use crate::app::{App, Running, BY_RESTART, BY_SHUTDOWN};
+use crate::config::{Backend, CatalogEntry, Effort};
+use crate::model::{self, *};
+use crate::tools;
+use crate::util::*;
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const MAX_STEPS: usize = 500;
+const MAX_REPEAT: usize = 8;
+const FLUSH: Duration = Duration::from_millis(80);
+const MAX_TEXT: usize = 2 << 20;
+
+const BASE_PROMPT: &str = "You are Tether, a coding agent working inside the user's project on their own Linux machine. \
+Complete the request end to end: inspect files with the tools before changing them, make focused edits, and run commands to verify the result. \
+Call one tool at a time. File tools only reach files inside the project. The shell tool runs with the user's full permissions, so avoid destructive commands that were not requested. \
+If a tool call is denied by the user, do not retry it; explain or choose another approach. \
+Report results truthfully, including failures. Reply in the language the user writes in, in concise Markdown.";
+
+const COMPACT_PROMPT: &str = "Summarize the conversation between a user and a coding agent so that the agent can continue the work without the original. \
+Keep: the user's goals and constraints, decisions made, files changed and how, commands run and their important results, unresolved problems, and the next steps. \
+Do not invent anything. Write in the language the user used. Output only the summary.";
+
+const SUMMARY_MARK: &str = "[이전 대화 요약]";
+const REQUEST_MARK: &str = "\n\n[현재 요청 원문]\n";
+
+enum Stop {
+    Interrupted,
+    Failed(String),
+}
+type Step<T> = Result<T, Stop>;
+
+fn fail<T>(m: impl Into<String>) -> Step<T> {
+    Err(Stop::Failed(m.into()))
+}
+impl From<RpcError> for Stop {
+    fn from(e: RpcError) -> Self {
+        Stop::Failed(e.message)
+    }
+}
+impl From<rusqlite::Error> for Stop {
+    fn from(e: rusqlite::Error) -> Self {
+        Stop::Failed(format!("저장소 오류: {e}"))
+    }
+}
+
+struct Seg {
+    kind: &'static str,
+    id: String,
+    full: String,
+    pending: String,
+}
+
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+#[derive(Default)]
+struct Reply {
+    text: String,
+    calls: Vec<Call>,
+    usage: Option<(u64, u64)>,
+}
+
+pub struct Agent {
+    app: Arc<App>,
+    thread: String,
+    project: String,
+    run: Running,
+    entry: CatalogEntry,
+    effort: Effort,
+    backend: Backend,
+    used: (u64, u64),
+    has_usage: bool,
+    /// 실제 토큰 수 / 추정치
+    ratio: f64,
+    approved: std::sync::Mutex<HashSet<String>>,
+}
+
+impl Agent {
+    pub fn new(app: Arc<App>, thread: String, project: String, run: Running, entry: CatalogEntry, effort: Effort, backend: Backend) -> Self {
+        Self { app, thread, project, run, entry, effort, backend, used: (0, 0), has_usage: false, ratio: 1.0, approved: Default::default() }
+    }
+
+    pub async fn run(mut self) {
+        use futures_util::FutureExt;
+        // 패닉이 나도 대화가 running 으로 남지 않게 한다
+        let r = std::panic::AssertUnwindSafe(self.turn()).catch_unwind().await.unwrap_or_else(|_| fail("내부 오류가 발생했습니다"));
+        let usage = if self.has_usage { json!({"input_tokens": self.used.0, "output_tokens": self.used.1}) } else { Value::Null };
+        let (status, error) = match r {
+            Ok(()) => ("completed", None),
+            Err(Stop::Failed(e)) => ("failed", Some(e)),
+            Err(Stop::Interrupted) => match self.run.reason.load(Ordering::SeqCst) {
+                BY_SHUTDOWN => ("failed", Some("데몬 재시작".into())),
+                BY_RESTART => ("interrupted", Some("설정을 적용하느라 중단했습니다".into())),
+                _ => ("interrupted", None),
+            },
+        };
+        self.app.finish_turn(&self.thread, &self.run.turn_id, status, error, usage);
+    }
+
+    fn event(&self, kind: &str, data: Value) {
+        self.app.event(&self.thread, &self.run.turn_id, kind, data);
+    }
+
+    async fn or_cancel<T>(&self, f: impl std::future::Future<Output = T>) -> Step<T> {
+        tokio::select! {
+            biased;
+            _ = self.run.cancel.cancelled() => Err(Stop::Interrupted),
+            r = f => Ok(r),
+        }
+    }
+
+    async fn turn(&mut self) -> Step<()> {
+        self.or_cancel(self.app.ensure_ready(&self.backend)).await??;
+        let mut last = (String::new(), 0usize);
+        for _ in 0..MAX_STEPS {
+            let p = self.app.store.project(&self.project)?.ok_or_else(|| Stop::Failed("프로젝트가 없습니다".into()))?;
+            let root = PathBuf::from(&p.path);
+            if !root.is_dir() {
+                return fail("프로젝트 폴더를 찾을 수 없습니다");
+            }
+            let instructions = self.instructions(&p.instructions, &root);
+            let tools = if self.entry.capabilities.tools { tools::definitions() } else { vec![] };
+            let fixed = estimate_tokens(instructions.len() + tools.iter().map(|t| t.to_string().len()).sum::<usize>());
+            let input = self.compact_if_needed(fixed).await?;
+            let est = fixed + input.iter().map(item_tokens).sum::<u64>();
+            let room = self.effort.context_limit.saturating_sub(self.scaled(est));
+            if room < 256 {
+                return fail("대화가 이 effort 의 컨텍스트 한도를 넘었습니다. 새 대화를 시작하거나 한도를 늘리세요");
+            }
+            let req = self.request(instructions, input, tools, self.effort.max_output_tokens.min(room), Purpose::Turn);
+            let reply = self.call_model(&req).await?;
+            if let Some((i, _)) = reply.usage {
+                if i > 0 && est > 0 {
+                    self.ratio = (i as f64 / est as f64).clamp(0.3, 2.0);
+                }
+            }
+            if reply.calls.is_empty() {
+                if reply.text.trim().is_empty() {
+                    return fail("모델이 빈 응답을 보냈습니다");
+                }
+                return Ok(());
+            }
+            for c in reply.calls {
+                let key = format!("{} {}", c.name, c.args);
+                last = if last.0 == key { (key, last.1 + 1) } else { (key, 1) };
+                if last.1 > MAX_REPEAT {
+                    return fail("모델이 같은 도구 호출을 반복해 멈췄습니다");
+                }
+                self.tool(&root, c).await?;
+            }
+        }
+        fail(format!("도구 호출이 {MAX_STEPS}번을 넘어 멈췄습니다"))
+    }
+
+    fn scaled(&self, est: u64) -> u64 {
+        (est as f64 * self.ratio) as u64
+    }
+
+    fn instructions(&self, project: &str, root: &std::path::Path) -> String {
+        let mut s = format!("{BASE_PROMPT}\n\nProject root: {}", root.display());
+        for (t, x) in [("Model instructions", self.entry.instructions.as_str()), ("Project instructions", project)] {
+            if !x.trim().is_empty() {
+                s.push_str(&format!("\n\n# {t}\n{x}"));
+            }
+        }
+        // 관례에 따라 프로젝트의 AGENTS.md 를 지침으로 쓴다 (링크로 밖을 읽지 않게 resolve 로 확인)
+        if let Ok(p) = tools::resolve(root, "AGENTS.md") {
+            if p.metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20) {
+                if let Ok(t) = std::fs::read_to_string(p) {
+                    s.push_str(&format!("\n\n# AGENTS.md\n{}", clip(&t, 32768)));
+                }
+            }
+        }
+        s
+    }
+
+    fn request(&self, instructions: String, input: Vec<Value>, tools: Vec<Value>, max: u64, purpose: Purpose) -> ModelRequest {
+        ModelRequest {
+            model: self.entry.model.clone(),
+            instructions,
+            input,
+            tools,
+            effort: self.effort.id.clone(),
+            reasoning: self.entry.capabilities.reasoning,
+            max_output_tokens: max,
+            sampling: self.entry.sampling.clone(),
+            params: self.effort.params.clone(),
+            purpose,
+        }
+    }
+
+    // ------------------------------------------------------------ 모델 호출
+
+    fn flush(&self, s: &mut Option<Seg>) {
+        if let Some(s) = s {
+            let mut p = std::mem::take(&mut s.pending);
+            while !p.is_empty() {
+                let rest = p.split_off(clip(&p, 65536).len());
+                self.event(&format!("{}.delta", s.kind), json!({"item_id": s.id, "text": p}));
+                p = rest;
+            }
+        }
+    }
+    fn close(&self, s: &mut Option<Seg>) {
+        self.flush(s);
+        if let Some(s) = s.take() {
+            self.event(&format!("{}.completed", s.kind), json!({"item_id": s.id, "text": s.full}));
+        }
+    }
+
+    async fn call_model(&mut self, req: &ModelRequest) -> Step<Reply> {
+        for attempt in 0.. {
+            let ep = self.app.endpoint(&self.backend)?;
+            let mut reply = Reply::default();
+            let r = self.stream(&ep, req, &mut reply).await;
+            if let Some((i, o)) = reply.usage {
+                self.used.0 += i;
+                self.used.1 += o;
+                self.has_usage = true;
+            }
+            // 실패하거나 중단돼도 이미 보여 준 본문은 기록에 남긴다
+            if !reply.text.is_empty() {
+                self.app.store.push_history(&self.thread, &model::assistant(&reply.text))?;
+            }
+            match r? {
+                Ok(Finish::Stop) => return Ok(reply),
+                Ok(Finish::Length) => return fail("최대 출력 토큰에 도달해 응답이 잘렸습니다"),
+                Err(e) if e.retryable && attempt < 2 && reply.text.is_empty() => {
+                    self.or_cancel(tokio::time::sleep(Duration::from_millis(500 << attempt))).await?;
+                }
+                Err(e) => return fail(e.message),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn stream(&self, ep: &Endpoint, req: &ModelRequest, reply: &mut Reply) -> Step<Result<Finish, ModelError>> {
+        let (tx, mut rx) = mpsc::channel(256);
+        let fut = model::run(ep, req, tx);
+        tokio::pin!(fut);
+        let mut tick = tokio::time::interval(FLUSH);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (mut result, mut open, mut seg) = (None, true, None::<Seg>);
+        let r = loop {
+            tokio::select! {
+                biased;
+                _ = self.run.cancel.cancelled() => break Err(Stop::Interrupted),
+                _ = tick.tick() => self.flush(&mut seg),
+                e = rx.recv(), if open => match e {
+                    None => open = false,
+                    Some(ModelEvent::ToolCall { call_id, name, arguments }) => reply.calls.push(Call { id: call_id, name, args: arguments }),
+                    Some(ModelEvent::Usage { input, output }) => reply.usage = Some((input, output)),
+                    Some(e) => {
+                        let (kind, t) = match e {
+                            ModelEvent::Text(t) => ("message", t),
+                            ModelEvent::Reasoning(t) => ("reasoning", t),
+                            _ => unreachable!(),
+                        };
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if seg.as_ref().is_some_and(|s| s.kind != kind) {
+                            self.close(&mut seg);
+                        }
+                        let s = seg.get_or_insert_with(|| Seg { kind, id: new_id("it"), full: String::new(), pending: String::new() });
+                        s.full.push_str(&t);
+                        s.pending.push_str(&t);
+                        if kind == "message" {
+                            reply.text.push_str(&t);
+                        }
+                        if s.full.len() > MAX_TEXT {
+                            break fail("모델 출력이 너무 깁니다");
+                        }
+                    }
+                },
+                r = &mut fut, if result.is_none() => result = Some(r),
+            }
+            if !open {
+                if let Some(r) = result.take() {
+                    break Ok(r);
+                }
+            }
+        };
+        self.close(&mut seg);
+        r
+    }
+
+    // ------------------------------------------------------------ 도구
+
+    fn is_approved(&self, name: &str) -> bool {
+        self.approved.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    async fn tool(&self, root: &std::path::Path, c: Call) -> Step<()> {
+        let item = new_id("it");
+        let parsed: Option<Value> = if c.args.trim().is_empty() {
+            Some(json!({}))
+        } else {
+            serde_json::from_str(&c.args).ok().filter(Value::is_object)
+        };
+        let args = parsed.clone().unwrap_or_else(|| json!({"_raw": clip(&c.args, 4096)}));
+        let sent = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| "{}".into());
+        self.app.store.push_history(&self.thread, &model::call(&c.id, &c.name, &sent))?;
+        let summary = tools::summary(&c.name, &args);
+        self.event("tool.started", json!({"item_id": item, "name": c.name, "arguments": args, "summary": summary}));
+        let finish = |r: tools::ToolResult, for_model: Option<String>| -> Step<()> {
+            self.app.store.push_history(&self.thread, &model::call_output(&c.id, for_model.as_deref().unwrap_or(&r.output)))?;
+            self.event("tool.completed", json!({"item_id": item, "ok": r.ok, "exit_code": r.exit_code, "output": r.output, "truncated": r.truncated, "diff": r.diff}));
+            Ok(())
+        };
+        if parsed.is_none() {
+            return finish(tools::ToolResult::fail("도구 인자가 올바른 JSON 객체가 아닙니다"), None);
+        }
+        // 정책은 실행 중에 바뀔 수 있으므로 매번 읽는다
+        let policy = self.app.store.project(&self.project)?.map(|p| p.approval_policy).unwrap_or_default();
+        if tools::needs_approval(&policy, &c.name) && !self.is_approved(&c.name) {
+            let id = new_id("ap");
+            let mut rx = self.app.open_approval(&id, &self.thread, &self.run.turn_id)?;
+            let (r2, n2, a2) = (root.to_path_buf(), c.name.clone(), args.clone());
+            let diff = tokio::task::spawn_blocking(move || tools::preview_diff(&r2, &n2, &a2)).await.unwrap_or(None);
+            self.event("approval.requested", json!({"approval_id": id, "item_id": item, "name": c.name, "summary": summary, "arguments": args, "diff": diff}));
+            self.app.changed(&self.thread);
+            let d = tokio::select! {
+                d = &mut rx => d.unwrap_or_else(|_| "deny".into()),
+                _ = self.run.cancel.cancelled() => {
+                    let _ = self.app.resolve_approval(&id, "deny", Some("interrupted"));
+                    finish(tools::ToolResult::fail("사용자가 중단했습니다"), None)?;
+                    return Err(Stop::Interrupted);
+                }
+            };
+            match d.as_str() {
+                "approve" => {}
+                "approve_for_turn" => {
+                    self.approved.lock().unwrap_or_else(|e| e.into_inner()).insert(c.name.clone());
+                }
+                _ => return finish(tools::ToolResult::fail("사용자가 실행을 거부했습니다"), None),
+            }
+        }
+        let cap = (self.effort.context_limit as usize / 4 * 3).clamp(4096, 32768);
+        let emit = |t: &str| self.event("tool.output", json!({"item_id": item, "text": self.app.secrets.redact(t)}));
+        let ctx = tools::Ctx { root, store: &self.app.store, stop: &self.run.cancel, cap, emit: &emit };
+        let mut r = tools::execute(&ctx, &c.name, &args).await;
+        r.output = self.app.secrets.redact(&r.output);
+        let m = r.exit_code.map(|n| format!("exit code: {n}\n{}", r.output));
+        finish(r, m)?;
+        if self.run.cancel.is_cancelled() { Err(Stop::Interrupted) } else { Ok(()) }
+    }
+
+    // ------------------------------------------------------------ 컨텍스트 압축
+
+    async fn compact_if_needed(&mut self, fixed: u64) -> Step<Vec<Value>> {
+        let items = model::normalize(self.app.store.history(&self.thread)?);
+        let size = |v: &[Value]| v.iter().map(item_tokens).sum::<u64>();
+        let before = self.scaled(fixed + size(&items));
+        let limit = self.effort.compact_at.min(self.effort.context_limit.saturating_sub(256));
+        // 지침·도구 정의가 대부분이면 압축해도 줄지 않는다
+        if before <= limit || items.len() < 2 || self.scaled(size(&items)) < limit / 3 {
+            return Ok(items);
+        }
+        // 최근 항목은 기준의 1/4 까지 원문을 유지한다. 도구 호출과 결과는 갈라놓지 않는다.
+        let keep = ((limit / 4) as f64 / self.ratio) as u64;
+        let (mut cut, mut acc) = (items.len(), 0);
+        for (i, it) in items.iter().enumerate().rev() {
+            acc += item_tokens(it);
+            if acc > keep {
+                break;
+            }
+            if it["type"] != "function_call_output" {
+                cut = i;
+            }
+        }
+        let (old, tail) = items.split_at(cut.max(1));
+        let ratio = self.ratio;
+        let bytes = |t: u64| (t as f64 / ratio) as usize * 3;
+        let out = self.effort.max_output_tokens.min(limit / 8).max(256);
+        let summary = self.summarize(old, bytes(self.effort.context_limit.saturating_sub(out + 1024)), out).await?;
+        let mut text = format!("{SUMMARY_MARK}\n{}", clip_middle(&summary.replace(REQUEST_MARK, "\n"), bytes(limit / 8).max(1024)));
+        // 진행 중인 요청의 원문은 요약에만 맡기지 않는다
+        if !tail.iter().any(|i| i["role"] == "user") {
+            if let Some(u) = old.iter().rev().find(|i| i["role"] == "user").map(message_text) {
+                // 직전 압축이 만든 메시지면 그 안에 보존한 원문을 이어받는다
+                let u = if u.starts_with(SUMMARY_MARK) { u.split_once(REQUEST_MARK).map(|x| x.1.to_string()) } else { Some(u) };
+                if let Some(u) = u {
+                    text.push_str(&format!("{REQUEST_MARK}{}", clip_middle(&u, bytes(limit / 8).max(1024))));
+                }
+            }
+        }
+        let mut new = vec![model::user(&text)];
+        new.extend_from_slice(tail);
+        self.app.store.replace_history(&self.thread, &new)?;
+        let after = self.scaled(fixed + size(&new));
+        self.event("context.compacted", json!({"before_tokens": before, "after_tokens": after}));
+        Ok(new)
+    }
+
+    async fn summarize(&mut self, old: &[Value], cap: usize, out: u64) -> Step<String> {
+        let per = (cap / old.len().max(1)).max(2000);
+        let mut t = String::new();
+        for i in old {
+            let (who, x) = match i["type"].as_str() {
+                Some("function_call") => ("도구 호출", format!("{} {}", i["name"].as_str().unwrap_or(""), i["arguments"].as_str().unwrap_or(""))),
+                Some("function_call_output") => ("도구 결과", i["output"].as_str().unwrap_or("").to_string()),
+                _ => (if i["role"] == "user" { "사용자" } else { "에이전트" }, message_text(i)),
+            };
+            t.push_str(&format!("## {who}\n{}\n\n", clip_middle(&x, per)));
+        }
+        let t = clip_middle(&t, cap);
+        let req = self.request(COMPACT_PROMPT.into(), vec![model::user(&t)], vec![], out, Purpose::Compact);
+        let ep = self.app.endpoint(&self.backend)?;
+        let r = self.or_cancel(collect(&ep, &req)).await?;
+        match r {
+            Ok((s, u)) if !s.trim().is_empty() => {
+                self.used.0 += u.0;
+                self.used.1 += u.1;
+                Ok(s)
+            }
+            other => {
+                // 요약 모델이 실패해도 작업은 이어 간다: 앞뒤 원문을 줄여서 남긴다
+                if let Err(e) = other {
+                    log(format!("요약 실패, 원문을 줄여 대신합니다: {}", self.app.secrets.redact(&e.message)));
+                }
+                Ok(format!("(자동 요약 실패. 원문 일부)\n{}", clip_middle(&t, (out as usize * 3).max(2000))))
+            }
+        }
+    }
+}
+
+/// 스트림을 끝까지 모아 본문만 돌려준다. 길이 한도로 끝나도 본문은 쓸 수 있다.
+pub async fn collect(ep: &Endpoint, req: &ModelRequest) -> Result<(String, (u64, u64)), ModelError> {
+    let (tx, mut rx) = mpsc::channel(256);
+    let gather = async {
+        let (mut s, mut u) = (String::new(), (0, 0));
+        while let Some(e) = rx.recv().await {
+            match e {
+                ModelEvent::Text(t) if s.len() < MAX_TEXT => s.push_str(&t),
+                ModelEvent::Usage { input, output } => u = (input, output),
+                _ => {}
+            }
+        }
+        (s, u)
+    };
+    let (r, x) = tokio::join!(model::run(ep, req, tx), gather);
+    r.map(|_| x)
+}
+
+pub fn test_request(entry: &CatalogEntry, e: &Effort) -> ModelRequest {
+    ModelRequest {
+        model: entry.model.clone(),
+        instructions: "You are a connection test. Follow the user's instruction exactly.".into(),
+        input: vec![model::user("Reply with the single word OK.")],
+        tools: vec![],
+        effort: e.id.clone(),
+        reasoning: entry.capabilities.reasoning,
+        max_output_tokens: e.max_output_tokens.min(1024),
+        sampling: entry.sampling.clone(),
+        params: Map::clone(&e.params),
+        purpose: Purpose::Test,
+    }
+}

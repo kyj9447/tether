@@ -1,0 +1,523 @@
+//! 데몬의 공유 상태: 설정, 턴 목록, 이벤트 알림.
+use crate::backend::{self, Manager};
+use crate::config::{self, Backend, Config};
+use crate::model::{Endpoint, HttpEndpoint};
+use crate::secrets::Secrets;
+use crate::store::{BeginTurn, Store};
+use crate::util::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+pub struct Current {
+    pub revision: i64,
+    pub doc: Value,
+    pub cfg: Config,
+}
+
+/// 턴을 멈춘 이유
+pub const BY_USER: u8 = 1;
+pub const BY_SHUTDOWN: u8 = 2;
+pub const BY_RESTART: u8 = 3;
+
+#[derive(Clone)]
+pub struct Running {
+    pub turn_id: String,
+    pub backend_id: String,
+    pub cancel: CancellationToken,
+    pub reason: Arc<AtomicU8>,
+    done: watch::Receiver<bool>,
+}
+impl Running {
+    pub fn stop(&self, reason: u8) {
+        let _ = self.reason.compare_exchange(0, reason, Ordering::SeqCst, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+    pub async fn finished(&self) {
+        let _ = self.done.clone().wait_for(|d| *d).await;
+    }
+}
+
+#[derive(Default)]
+pub struct Turns {
+    pub map: HashMap<String, Running>,
+    pub closing: bool,
+}
+
+pub struct Pending {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub tx: oneshot::Sender<String>,
+}
+
+pub struct App {
+    pub paths: Paths,
+    pub store: Arc<Store>,
+    pub secrets: Arc<Secrets>,
+    pub backends: Manager,
+    pub server_id: String,
+    pub started: Instant,
+    pub shutdown: CancellationToken,
+    current: RwLock<Arc<Current>>,
+    /// 설정 변경과 비밀값 삭제를 한 번에 하나씩
+    pub config_lock: tokio::sync::Mutex<()>,
+    pub preview_lock: tokio::sync::Mutex<()>,
+    turns: Mutex<Turns>,
+    approvals: Mutex<HashMap<String, Pending>>,
+    seqs: Mutex<HashMap<String, watch::Sender<i64>>>,
+    pub changes: broadcast::Sender<Arc<str>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn changed_line(thread: &Value) -> String {
+    json!({"jsonrpc": "2.0", "method": "thread.changed", "params": {"thread": thread}}).to_string()
+}
+
+impl App {
+    pub fn open(paths: Paths) -> anyhow::Result<Arc<Self>> {
+        let store = Arc::new(Store::open(&paths.state.join("tether.db"))?);
+        let secrets = Arc::new(Secrets::load(paths.state.join("secrets.json"))?);
+        let (revision, doc) = match store.latest_config()? {
+            Some((r, d)) => (r, serde_json::from_str(&d)?),
+            None => {
+                let d = config::default_document();
+                (store.save_config("초기 설정", &d)?, d)
+            }
+        };
+        let cfg = config::parse(&doc).map_err(|i| anyhow::anyhow!("저장된 설정을 읽을 수 없습니다: {i}"))?;
+        std::fs::create_dir_all(paths.state.join("previews"))?;
+        Ok(Arc::new(Self {
+            server_id: store.server_id()?,
+            backends: Manager::new(store.clone(), secrets.clone()),
+            paths,
+            store,
+            secrets,
+            started: Instant::now(),
+            shutdown: CancellationToken::new(),
+            current: RwLock::new(Arc::new(Current { revision, doc, cfg })),
+            config_lock: Default::default(),
+            preview_lock: Default::default(),
+            turns: Default::default(),
+            approvals: Default::default(),
+            seqs: Default::default(),
+            changes: broadcast::channel(256).0,
+        }))
+    }
+
+    // ------------------------------------------------------------ 이벤트
+
+    pub fn watch_seq(&self, thread: &str) -> watch::Receiver<i64> {
+        lock(&self.seqs).entry(thread.into()).or_insert_with(|| watch::channel(0).0).subscribe()
+    }
+    fn announce(&self, thread: &str, seq: i64) {
+        if let Some(s) = lock(&self.seqs).get(thread) {
+            s.send_replace(seq);
+        }
+    }
+    /// 저장한 뒤 구독자를 깨운다. 구독자는 저장소에서 읽으므로 누락·중복이 없다.
+    pub fn event(&self, thread: &str, turn: &str, kind: &str, mut data: Value) {
+        shrink(&mut data);
+        match self.store.append_event(thread, Some(turn), kind, &data) {
+            Ok(seq) => self.announce(thread, seq),
+            Err(e) => log(format!("이벤트를 저장하지 못했습니다: {e}")),
+        }
+    }
+    /// 대화 목록 알림
+    pub fn changed(&self, thread: &str) {
+        if let Ok(Some(t)) = self.store.thread(thread) {
+            let _ = self.changes.send(changed_line(&t).into());
+        }
+    }
+
+    // ------------------------------------------------------------ 설정
+
+    pub fn config(&self) -> Arc<Current> {
+        self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn validation_env(&self) -> config::Env {
+        config::Env { secrets: self.secrets.name_set(), own_ports: self.backends.ports(), memory_total: crate::sys::memory().0 }
+    }
+    pub fn plan(&self, doc: &Value, cfg: &Config) -> Value {
+        config::plan(&self.config().doc, doc, cfg, &self.backends.running(), &self.active_by_backend())
+    }
+    pub fn pending_restart(&self) -> Vec<String> {
+        let c = self.config();
+        let mut v: Vec<String> = self
+            .backends
+            .running()
+            .into_iter()
+            .filter(|(id, l)| c.cfg.backend(id).map(|b| b.launch_key()).as_ref() != Some(l))
+            .map(|(id, _)| id)
+            .collect();
+        v.sort();
+        v
+    }
+
+    pub async fn apply(self: &Arc<Self>, base: Option<i64>, doc: Value, now: bool, force: bool, summary: Option<String>) -> RpcResult {
+        let _g = self.config_lock.lock().await;
+        let cur = self.config();
+        if base.is_some_and(|b| b != cur.revision) {
+            return Err(RpcError::conflict(format!("다른 곳에서 설정이 바뀌었습니다 (현재 revision {})", cur.revision)));
+        }
+        let failed = |issues: Value| {
+            let mut e = RpcError::new("validation_failed", "설정에 오류가 있습니다");
+            e.issues = Some(issues);
+            e
+        };
+        let cfg = config::parse(&doc).map_err(failed)?;
+        let env = self.validation_env();
+        let (c2, d2) = (cfg.clone(), doc.clone());
+        let me = self.clone();
+        let (issues, plan) = tokio::task::spawn_blocking(move || (config::validate(&c2, &env), me.plan(&d2, &c2)))
+            .await
+            .map_err(|_| RpcError::internal("설정 검사 실패"))?;
+        if !issues.ok() {
+            return Err(failed(json!(issues.0)));
+        }
+        let restart: Vec<String> = plan["restart_required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["backend_id"].as_str().map(String::from))
+            .collect();
+        if now && !force {
+            let a = self.active_by_backend();
+            let n: usize = restart.iter().filter_map(|r| a.get(r)).sum();
+            if n > 0 {
+                return Err(RpcError::busy(format!("진행 중인 작업 {n}개가 영향을 받습니다")));
+            }
+        }
+        let summary = summary.unwrap_or_else(|| summarize(&cur.doc, &doc));
+        let revision = self.store.save_config(&summary, &doc)?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(Current { revision, doc, cfg });
+        if now {
+            for id in &restart {
+                self.stop_turns_on(id, BY_RESTART).await;
+                self.backends.stop(id).await;
+                if let Some(b) = self.config().cfg.backend(id).filter(|b| b.managed()) {
+                    self.backends.start(b)?;
+                }
+            }
+        }
+        Ok(json!({"revision": revision, "plan": plan}))
+    }
+
+    // ------------------------------------------------------------ 백엔드
+
+    pub fn active_by_backend(&self) -> HashMap<String, usize> {
+        let mut m = HashMap::new();
+        for r in lock(&self.turns).map.values() {
+            *m.entry(r.backend_id.clone()).or_insert(0) += 1;
+        }
+        m
+    }
+    pub fn active_turns(&self) -> usize {
+        lock(&self.turns).map.len()
+    }
+    pub async fn stop_turns_on(&self, backend: &str, reason: u8) {
+        let v: Vec<Running> = lock(&self.turns).map.values().filter(|r| r.backend_id == backend).cloned().collect();
+        for r in &v {
+            r.stop(reason);
+        }
+        for r in &v {
+            r.finished().await;
+        }
+    }
+    /// 호출할 주소. 관리형은 실행 중인 엔진의 포트를 쓴다.
+    pub fn endpoint(&self, b: &Backend) -> RpcResult<Endpoint> {
+        let r = b.resolved();
+        if b.adapter == "mock" {
+            return Ok(Endpoint::Mock(r));
+        }
+        let base_url = if b.managed() {
+            match self.backends.get(&b.id).filter(|i| i.status().state == "ready") {
+                Some(i) => i.base_url(),
+                None => return Err(RpcError::unavailable(format!("백엔드가 실행 중이 아닙니다: {}", b.name))),
+            }
+        } else {
+            config::text(&r, "base_url").to_string()
+        };
+        let auth = match config::text(&r, "auth_secret") {
+            "" => None,
+            n => Some(self.secrets.get(n).ok_or_else(|| RpcError::unavailable("백엔드의 인증 비밀값이 등록되지 않았습니다"))?),
+        };
+        Ok(Endpoint::Http(HttpEndpoint {
+            base_url,
+            chat: config::text(&r, "api") == "chat_completions",
+            auth,
+            connect_timeout: Duration::from_millis(config::int(&r, "connect_timeout_ms").max(1) as u64),
+            idle_timeout: Duration::from_millis(config::int(&r, "idle_timeout_ms").max(1) as u64),
+        }))
+    }
+    /// 관리형 백엔드가 준비될 때까지 기다린다. auto_start 면 시작한다.
+    pub async fn ensure_ready(&self, b: &Backend) -> RpcResult<()> {
+        if !b.managed() {
+            return Ok(());
+        }
+        let auto = b.resolved()["auto_start"] == true;
+        for _ in 0..3 {
+            let inst = match self.backends.get(&b.id).filter(|i| i.running()) {
+                Some(i) => i,
+                None if auto => self.backends.start(b)?,
+                None => break,
+            };
+            let s = inst.wait(|s| s != "starting" && s != "stopping").await;
+            match s.state {
+                "ready" => return Ok(()),
+                "failed" => return Err(RpcError::unavailable(s.error.unwrap_or_else(|| "백엔드를 시작하지 못했습니다".into()))),
+                _ => {}
+            }
+        }
+        Err(RpcError::unavailable(format!("백엔드가 실행 중이 아닙니다: {}", b.name)))
+    }
+    /// 유휴 정지와, 설정에서 사라진 엔진 정리
+    pub async fn housekeeping(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = self.shutdown.cancelled() => return,
+            }
+            let c = self.config();
+            for id in self.backends.running().into_keys() {
+                let Some(i) = self.backends.get(&id).filter(|i| i.status().state == "ready") else { continue };
+                let idle = c.cfg.backend(&id).filter(|b| b.managed()).map(|b| config::int(&b.resolved(), "idle_stop_s"));
+                let expired = match idle {
+                    None => true,
+                    Some(0) => false,
+                    Some(s) => now_ms() - i.last_used.load(Ordering::Relaxed) > s * 1000,
+                };
+                // 턴 등록과 겹치지 않게 같은 잠금 안에서 확인하고 정지를 건다
+                let stop = {
+                    let t = lock(&self.turns);
+                    expired && !t.map.values().any(|r| r.backend_id == id)
+                };
+                if stop {
+                    self.backends.stop(&id).await;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 턴
+
+    pub fn start_turn(self: &Arc<Self>, thread_id: &str, client_id: &str, text: &str, catalog_id: &str, effort: &str) -> RpcResult {
+        let thread = self.store.thread(thread_id)?.ok_or_else(|| RpcError::not_found("대화를 찾을 수 없습니다"))?;
+        let mut t = lock(&self.turns);
+        // 재전송은 다른 어떤 검사보다 먼저 기존 결과를 돌려준다
+        if let Some(id) = self.store.find_turn(thread_id, client_id)? {
+            return Ok(json!({"turn_id": id}));
+        }
+        if t.closing {
+            return Err(RpcError::busy("서버가 종료되는 중입니다"));
+        }
+        if t.map.contains_key(thread_id) {
+            return Err(RpcError::busy("이 대화의 작업이 이미 진행 중입니다"));
+        }
+        let c = self.config();
+        let entry = c.cfg.entry(catalog_id).ok_or_else(|| RpcError::invalid("카탈로그에 없는 모델입니다"))?.clone();
+        let eff = entry
+            .efforts
+            .iter()
+            .find(|e| e.id == effort)
+            .ok_or_else(|| RpcError::invalid("이 모델에 없는 effort 입니다"))?
+            .clone();
+        let b = c.cfg.backend(&entry.backend_id).ok_or_else(|| RpcError::invalid("모델의 백엔드가 없습니다"))?.clone();
+        if b.managed() && b.resolved()["auto_start"] != true && !self.backends.get(&b.id).is_some_and(|i| i.running()) {
+            return Err(RpcError::unavailable(format!("백엔드가 꺼져 있습니다: {}", b.name)));
+        }
+        let project = thread["project_id"].as_str().unwrap_or("").to_string();
+        let turn_id = new_id("tn");
+        let seq = match self.store.begin_turn(thread_id, &turn_id, client_id, text, catalog_id, effort, &crate::model::user(text))? {
+            BeginTurn::Existing(id) => return Ok(json!({"turn_id": id})),
+            BeginTurn::Started(s) => s,
+        };
+        let (done_tx, done) = watch::channel(false);
+        let run = Running { turn_id: turn_id.clone(), backend_id: b.id.clone(), cancel: CancellationToken::new(), reason: Default::default(), done };
+        t.map.insert(thread_id.into(), run.clone());
+        drop(t);
+        self.announce(thread_id, seq);
+        self.changed(thread_id);
+        let agent = crate::agent::Agent::new(self.clone(), thread_id.into(), project, run, entry, eff, b);
+        tokio::spawn(async move {
+            agent.run().await;
+            let _ = done_tx.send(true);
+        });
+        Ok(json!({"turn_id": turn_id}))
+    }
+
+    /// 완료 이벤트가 보이는 순간 다음 턴을 시작할 수 있도록 같은 잠금 안에서 처리한다
+    pub fn finish_turn(&self, thread: &str, turn: &str, status: &str, error: Option<String>, usage: Value) {
+        let error = error.map(|e| self.secrets.redact(clip(&e, 4000)));
+        let mut t = lock(&self.turns);
+        let backend = t.map.get(thread).map(|r| r.backend_id.clone());
+        let r = self.store.end_turn(thread, turn, status, &json!({"status": status, "error": error, "usage": usage}));
+        t.map.remove(thread);
+        drop(t);
+        if let Some(b) = backend {
+            self.backends.touch(&b);
+        }
+        match r {
+            Ok(seq) => self.announce(thread, seq),
+            Err(e) => log(format!("턴 마감을 저장하지 못했습니다: {e}")),
+        }
+        self.changed(thread);
+    }
+
+    pub fn running_turn(&self, thread: &str) -> Option<Running> {
+        lock(&self.turns).map.get(thread).cloned()
+    }
+
+    /// 실행 중인 대화가 없을 때만 f 를 실행한다 (삭제와 턴 시작이 겹치지 않게)
+    pub fn when_idle<T>(&self, threads: impl Fn(&str) -> bool, f: impl FnOnce() -> RpcResult<T>) -> RpcResult<T> {
+        let t = lock(&self.turns);
+        if t.map.keys().any(|k| threads(k)) {
+            return Err(RpcError::busy("작업이 진행 중입니다. 먼저 중단하세요"));
+        }
+        f()
+    }
+    pub fn forget_thread(&self, id: &str) {
+        lock(&self.seqs).remove(id);
+    }
+
+    /// 새 턴을 막고 종료를 준비한다. force 가 아니면 진행 중인 턴이 있을 때 거절한다.
+    pub fn close(&self, force: bool) -> RpcResult<()> {
+        let mut t = lock(&self.turns);
+        if !force && !t.map.is_empty() {
+            return Err(RpcError::busy(format!("진행 중인 작업이 {}개 있습니다", t.map.len())));
+        }
+        t.closing = true;
+        Ok(())
+    }
+    pub async fn drain(&self) {
+        let v: Vec<Running> = {
+            let mut t = lock(&self.turns);
+            t.closing = true;
+            t.map.values().cloned().collect()
+        };
+        for r in &v {
+            r.stop(BY_SHUTDOWN);
+        }
+        for r in &v {
+            r.finished().await;
+        }
+        self.backends.stop_all().await;
+    }
+
+    // ------------------------------------------------------------ 승인
+
+    pub fn open_approval(&self, id: &str, thread: &str, turn: &str) -> RpcResult<oneshot::Receiver<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.store.add_approval(id, thread, turn)?;
+        self.store.set_thread_state(thread, "waiting_approval")?;
+        lock(&self.approvals).insert(id.into(), Pending { thread_id: thread.into(), turn_id: turn.into(), tx });
+        Ok(rx)
+    }
+    /// 먼저 꺼낸 쪽만 결정할 수 있다. 기록과 이벤트까지 같은 잠금에서 끝낸다.
+    pub fn resolve_approval(&self, id: &str, decision: &str, reason: Option<&str>) -> RpcResult<()> {
+        let mut m = lock(&self.approvals);
+        let Some(p) = m.remove(id) else {
+            drop(m);
+            return Err(if self.store.approval_exists(id)? {
+                RpcError::conflict("이미 처리된 승인입니다")
+            } else {
+                RpcError::not_found("승인 요청을 찾을 수 없습니다")
+            });
+        };
+        self.store.resolve_approval(id, decision)?;
+        self.store.set_thread_state(&p.thread_id, "running")?;
+        let mut d = json!({"approval_id": id, "decision": decision});
+        if let Some(r) = reason {
+            d["reason"] = json!(r);
+        }
+        self.event(&p.thread_id, &p.turn_id, "approval.resolved", d);
+        drop(m);
+        let _ = p.tx.send(decision.into());
+        self.changed(&p.thread_id);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 시작 시 복구
+
+    /// 이전 데몬이 끝내지 못한 턴을 마감한다. 도구는 다시 실행하지 않는다.
+    pub fn recover(&self) -> RpcResult<()> {
+        for (thread, turn) in self.store.unfinished_turns()? {
+            let mut segs: Vec<(String, String, String)> = vec![]; // (id, 종류, 본문)
+            let mut tools: Vec<String> = vec![];
+            let mut approvals: Vec<String> = vec![];
+            for (kind, d) in self.store.turn_events(&thread, &turn)? {
+                let id = d["item_id"].as_str().unwrap_or("").to_string();
+                let t = d["text"].as_str().unwrap_or("");
+                match kind.as_str() {
+                    "message.delta" | "reasoning.delta" => match segs.iter_mut().find(|s| s.0 == id) {
+                        Some(s) => s.2.push_str(t),
+                        None => segs.push((id, kind.replace(".delta", ""), t.into())),
+                    },
+                    "message.completed" | "reasoning.completed" => segs.retain(|s| s.0 != id),
+                    "tool.started" => tools.push(id),
+                    "tool.completed" => tools.retain(|x| *x != id),
+                    "approval.requested" => approvals.extend(d["approval_id"].as_str().map(String::from)),
+                    "approval.resolved" => approvals.retain(|a| Some(a.as_str()) != d["approval_id"].as_str()),
+                    _ => {}
+                }
+            }
+            for (id, kind, text) in segs {
+                if kind == "message" {
+                    self.store.push_history(&thread, &crate::model::assistant(&text))?;
+                }
+                self.event(&thread, &turn, &format!("{kind}.completed"), json!({"item_id": id, "text": text}));
+            }
+            for a in approvals {
+                self.store.resolve_approval(&a, "deny")?;
+                self.event(&thread, &turn, "approval.resolved", json!({"approval_id": a, "decision": "deny", "reason": "daemon_restart"}));
+            }
+            for id in tools {
+                self.event(&thread, &turn, "tool.completed", json!({"item_id": id, "ok": false, "exit_code": null, "output": "데몬이 재시작되어 중단됐습니다", "truncated": false, "diff": null}));
+            }
+            self.store.end_turn(&thread, &turn, "failed", &json!({"status": "failed", "error": "데몬 재시작", "usage": null}))?;
+        }
+        Ok(())
+    }
+}
+
+fn summarize(old: &Value, new: &Value) -> String {
+    let mut p = vec![];
+    config::diff(old, new, "", &mut p);
+    match p.len() {
+        0 => "변경 없음".into(),
+        n if n <= 3 => format!("변경: {}", p.join(", ")),
+        n => format!("변경 {n}건: {} 외", p[..3].join(", ")),
+    }
+}
+
+/// 이벤트 한 줄이 전송 한도(4 MiB)를 넘지 않게 긴 문자열을 줄인다
+pub fn shrink(v: &mut Value) {
+    fn walk(v: &mut Value, cap: usize) {
+        match v {
+            Value::String(s) if s.len() > cap => *s = clip_middle(s, cap),
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, cap)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, cap)),
+            _ => {}
+        }
+    }
+    let mut cap = 1 << 20;
+    while v.to_string().len() > MAX_LINE - 65536 {
+        walk(v, cap);
+        if cap < 64 {
+            *v = json!({"truncated": true});
+            return;
+        }
+        cap /= 4;
+    }
+}
+
+pub fn unmanaged_status(b: &Backend, active: usize) -> Value {
+    let state = if b.adapter == "mock" { "ready" } else { "unknown" };
+    backend::status_json(&b.id, &backend::Status { state, pid: None, error: None, since: 0 }, active)
+}

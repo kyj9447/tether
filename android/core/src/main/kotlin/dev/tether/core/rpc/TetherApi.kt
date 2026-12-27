@@ -1,0 +1,97 @@
+package dev.tether.core.rpc
+
+import dev.tether.core.model.*
+import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.*
+
+/** 계약 4장의 메서드를 그대로 옮긴 형식 있는 포장. */
+class TetherApi(private val rpc: RpcClient) {
+    private suspend fun call(method: String, timeoutMs: Long = 30_000, params: JsonObjectBuilder.() -> Unit = {}): JsonObject =
+        rpc.request(method, buildJsonObject(params), timeoutMs) as? JsonObject
+            ?: throw RpcException.Remote(-32603, "서버 응답 형식이 잘못됐습니다. ($method)", "internal", emptyList())
+
+    private fun <T> JsonElement.decode(s: DeserializationStrategy<T>): T = try {
+        TetherJson.decodeFromJsonElement(s, this)
+    } catch (e: SerializationException) {
+        throw RpcException.Remote(-32603, "서버 응답을 해석하지 못했습니다.", "internal", emptyList())
+    }
+
+    @Serializable private class Adapters(val adapters: List<Adapter> = emptyList())
+    @Serializable private class History(val items: List<HistoryItem> = emptyList())
+    @Serializable private class Names(val names: List<String> = emptyList())
+    @Serializable private class Statuses(val items: List<BackendStatus> = emptyList())
+    @Serializable private class Lines(val lines: List<String> = emptyList())
+    @Serializable private class Projects(val items: List<Project> = emptyList())
+
+    suspend fun hello(clientVersion: String): Hello = call("system.hello") {
+        put("client", "tether-android"); put("client_version", clientVersion); put("protocol", PROTOCOL_VERSION)
+    }.decode(Hello.serializer())
+    suspend fun status() = call("system.status").decode(SystemStatus.serializer())
+
+    suspend fun adapters() = call("adapter.list").decode(Adapters.serializer()).adapters
+    suspend fun config() = call("config.get").decode(ConfigSnapshot.serializer())
+    suspend fun validate(document: JsonObject) = call("config.validate", 60_000) { put("document", document) }.decode(ValidateResult.serializer())
+    suspend fun apply(baseRevision: Long, document: JsonObject, restartNow: Boolean, force: Boolean) = call("config.apply", 180_000) {
+        put("base_revision", baseRevision); put("document", document); put("restart", if (restartNow) "now" else "next_start")
+        if (force) put("force", true)
+    }.decode(ApplyResult.serializer())
+    suspend fun history(limit: Int = 50) = call("config.history") { put("limit", limit) }.decode(History.serializer()).items
+    suspend fun rollback(revision: Long, restartNow: Boolean, force: Boolean) = call("config.rollback", 180_000) {
+        put("revision", revision); put("restart", if (restartNow) "now" else "next_start")
+        if (force) put("force", true)
+    }.decode(ApplyResult.serializer())
+
+    suspend fun setSecret(name: String, value: String) { call("secret.set") { put("name", name); put("value", value) } }
+    suspend fun secrets() = call("secret.list").decode(Names.serializer()).names
+    suspend fun deleteSecret(name: String) { call("secret.delete") { put("name", name) } }
+
+    suspend fun backendStatus() = call("backend.status").decode(Statuses.serializer()).items
+    suspend fun backendStart(id: String) = call("backend.start", 180_000) { put("id", id) }.str("state") ?: "unknown"
+    suspend fun backendStop(id: String, force: Boolean) = call("backend.stop", 60_000) { put("id", id); put("force", force) }.str("state") ?: "unknown"
+    suspend fun backendTest(id: String, catalogId: String?, level: String) = call("backend.test", 300_000) {
+        put("id", id); put("catalog_id", catalogId); put("level", level)
+    }.decode(TestResult.serializer())
+    suspend fun backendLogs(id: String, limit: Int = 500) = call("backend.logs") { put("id", id); put("limit", limit) }.decode(Lines.serializer()).lines
+
+    suspend fun scan(path: String) = call("catalog.scan", 60_000) { put("path", path) }.decode(Scan.serializer())
+    suspend fun importCodex(path: String, backendId: String) = call("catalog.import_codex") {
+        put("path", path); put("backend_id", backendId)
+    }.decode(ImportResult.serializer())
+
+    suspend fun projects() = call("project.list").decode(Projects.serializer()).items
+    suspend fun createProject(name: String, path: String, createDir: Boolean) = call("project.create") {
+        put("name", name); put("path", path); put("create_dir", createDir)
+    }.decode(Project.serializer())
+    suspend fun updateProject(p: Project) = call("project.update") {
+        put("id", p.id); put("name", p.name); put("approval_policy", p.approvalPolicy)
+        put("default_catalog_id", p.defaultCatalogId); put("default_effort", p.defaultEffort); put("instructions", p.instructions ?: "")
+    }.decode(Project.serializer())
+    suspend fun deleteProject(id: String) { call("project.delete") { put("id", id) } }
+
+    suspend fun listDir(path: String?) = call("fs.list") { if (path != null) put("path", path) }.decode(FsListing.serializer())
+    suspend fun preview(path: String, maxEdge: Int) = call("file.preview", 90_000) { put("path", path); put("max_edge", maxEdge) }.decode(FilePreview.serializer())
+
+    suspend fun threads(projectId: String?, archived: Boolean, limit: Int, cursor: String?) = call("thread.list") {
+        put("project_id", projectId); put("archived", archived); put("limit", limit); put("cursor", cursor)
+    }.decode(ThreadPage.serializer())
+    suspend fun createThread(projectId: String, title: String? = null) = call("thread.create") {
+        put("project_id", projectId); put("title", title)
+    }.decode(ThreadInfo.serializer())
+    suspend fun updateThread(id: String, title: String? = null, archived: Boolean? = null) = call("thread.update") {
+        put("id", id); if (title != null) put("title", title); if (archived != null) put("archived", archived)
+    }.decode(ThreadInfo.serializer())
+    suspend fun deleteThread(id: String) { call("thread.delete") { put("id", id) } }
+
+    suspend fun startTurn(threadId: String, clientId: String, text: String, catalogId: String?, effort: String?): String = call("turn.start") {
+        put("thread_id", threadId); put("client_id", clientId); put("text", text); put("catalog_id", catalogId); put("effort", effort)
+    }.str("turn_id").orEmpty()
+    suspend fun interrupt(threadId: String) { call("turn.interrupt") { put("thread_id", threadId) } }
+    suspend fun respond(approvalId: String, decision: String) { call("approval.respond") { put("approval_id", approvalId); put("decision", decision) } }
+    suspend fun subscribe(threadId: String, afterSeq: Long): Long =
+        call("events.subscribe") { put("thread_id", threadId); put("after_seq", afterSeq) }.long("last_seq") ?: 0
+    suspend fun unsubscribe(threadId: String) { call("events.unsubscribe") { put("thread_id", threadId) } }
+    suspend fun watchThreads() { call("threads.watch") }
+}
