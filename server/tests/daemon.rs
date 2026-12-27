@@ -11,8 +11,18 @@ fn hello_is_required_first() {
     let mut c = Client::raw(&h);
     assert_eq!(c.err("system.status", json!({})), "unsupported_protocol");
     assert_eq!(c.err("system.hello", json!({"client": "t", "client_version": "0", "protocol": 9})), "unsupported_protocol");
+    // 서버보다 낮은 앱은 링크와 함께 거절하고, 같거나 높은 앱은 받는다
+    let hello = |v: &str| json!({"client": "tether-android", "client_version": v, "protocol": 1});
+    let e = c.call("system.hello", hello("0.0.9")).unwrap_err();
+    assert_eq!((&e["data"]["kind"], &e["data"]["server_version"]), (&json!("client_outdated"), &json!(env!("CARGO_PKG_VERSION"))));
+    assert!(e["data"]["update_url"].as_str().unwrap().starts_with("https://"));
+    assert_eq!(c.err("system.status", json!({})), "unsupported_protocol");
+    for v in [env!("CARGO_PKG_VERSION"), "99.0.0"] {
+        assert_eq!(Client::raw(&h).ok("system.hello", hello(v))["active_turns"], 0);
+    }
     let r = c.hello();
     assert_eq!(r["protocol"], 1);
+    assert_eq!(c.ok("system.status", json!({}))["update"]["state"], "disabled");
     let id = r["server_id"].clone();
     assert_eq!(c.err("no.such", json!({})), "not_found");
     assert_eq!(c.err("fs.list", json!({"path": 3})), "invalid_params");

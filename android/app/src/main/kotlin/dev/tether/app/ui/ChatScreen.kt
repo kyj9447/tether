@@ -90,6 +90,8 @@ fun ChatScreen(threadId: String) {
     val projects by session.projects.collectAsStateWithLifecycle()
     val conn by session.conn.collectAsStateWithLifecycle()
     val thread = threads.firstOrNull { it.id == threadId }
+    val app = LocalApp.current
+    LaunchedEffect(threadId) { app.setLastThread(active.id, threadId) }
     val project = projects.firstOrNull { it.id == thread?.projectId }
     val sync by produceState<ThreadSync?>(null, threadId) {
         value = session.open(threadId)

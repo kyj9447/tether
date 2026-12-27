@@ -82,6 +82,19 @@ class ScreenTest {
         show(seeded(), true, Screen.Home, Screen.Chat("t1")); wait("승인 필요"); shot("13-chat-dark")
         rule.onNode(hasScrollAction() and hasAnyDescendant(hasText("명령 실행"))).performScrollToNode(hasText("파일 고치기")); rule.onNodeWithText("파일 고치기").performClick(); shot("14-chat-diff-dark")
     }
+    @Test fun `앱이 서버보다 낮으면 업데이트 링크를 보인다`() {
+        val app = seeded(object : SshConnector { override suspend fun connect(target: SshTarget, credentials: SshCredentials, pinned: HostKey?): SshConnection = throw dev.tether.core.sync.AppOutdatedException("0.1.3", "0.2.0", "https://example.com/app") })
+        show(app, false, Screen.Home); app.onForeground()
+        wait("앱을 업데이트하세요"); rule.onNodeWithText("앱 업데이트").performClick()
+        val i = org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity
+        assertEquals(android.content.Intent.ACTION_VIEW, i.action); assertTrue(i.dataString!!.startsWith("https://"))
+        shot("17-app-outdated-light")
+    }
+    @Test fun `진행 중인 대화가 위에 온다`() {
+        show(seeded(), false, Screen.Home); wait("의존성 정리")
+        fun y(t: String) = rule.onNodeWithText(t).getUnclippedBoundsInRoot().top
+        assertTrue(y("글 목록을 연도별로 묶기") < y("의존성 정리"))
+    }
     @Test fun `모델 고르기`() { show(seeded(), false, Screen.Home, Screen.NewChat()); wait("Qwen"); shot("15-newchat-light"); rule.onNodeWithText("Qwen 코딩 35B").performClick(); wait("모델 관리"); shot("16-models-light") }
     @Test fun `설정`() { show(seeded(), false, Screen.Settings); wait("카탈로그"); shot("20-settings-light") }
     @Test fun `백엔드 양식은 설명에서 나온다`() {

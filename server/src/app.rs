@@ -7,7 +7,7 @@ use crate::store::{BeginTurn, Store};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -70,6 +70,12 @@ pub struct App {
     approvals: Mutex<HashMap<String, Pending>>,
     seqs: Mutex<HashMap<String, watch::Sender<i64>>>,
     pub changes: broadcast::Sender<Arc<str>>,
+    /// hello 를 마친 접속 수
+    clients: AtomicUsize,
+    /// 앱이 업데이트를 요청했다
+    pub update_now: tokio::sync::Notify,
+    update_asked: AtomicBool,
+    update: Mutex<Value>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -108,7 +114,36 @@ impl App {
             approvals: Default::default(),
             seqs: Default::default(),
             changes: broadcast::channel(256).0,
+            clients: Default::default(),
+            update_now: Default::default(),
+            update_asked: Default::default(),
+            update: Mutex::new(json!({"state": "idle", "version": null, "error": null, "checked_at": null})),
         }))
+    }
+
+    // ------------------------------------------------------------ 접속과 업데이트
+
+    pub fn clients(&self) -> usize {
+        self.clients.load(Ordering::Relaxed)
+    }
+    pub fn joined(&self) {
+        self.clients.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn left(&self) {
+        self.clients.fetch_sub(1, Ordering::Relaxed);
+    }
+    pub fn ask_update(&self) {
+        self.update_asked.store(true, Ordering::Relaxed);
+        self.update_now.notify_one();
+    }
+    pub fn update_asked(&self) -> bool {
+        self.update_asked.load(Ordering::Relaxed)
+    }
+    pub fn set_update(&self, v: Value) {
+        *lock(&self.update) = v;
+    }
+    pub fn update_status(&self) -> Value {
+        lock(&self.update).clone()
     }
 
     // ------------------------------------------------------------ 이벤트

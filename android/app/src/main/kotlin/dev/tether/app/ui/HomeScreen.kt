@@ -16,10 +16,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tether.app.ActiveProfile
+import dev.tether.app.BuildConfig
 import dev.tether.app.ProfileForm
+import dev.tether.app.appUpdateUrl
+import dev.tether.app.canUpdate
+import dev.tether.app.serverOutdated
 import dev.tether.core.model.ThreadInfo
 import dev.tether.core.ssh.SshException
 import dev.tether.core.sync.*
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun ConnDot(state: ConnState) {
@@ -40,7 +45,9 @@ fun ConnBanner(active: ActiveProfile) {
             Notice(e.message.orEmpty(), error = true) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     when (e) {
-                        is NotInstalledException, is UnsupportedProtocolException -> SoftButton("서버 설치", { nav.go(Screen.Setup(e is UnsupportedProtocolException)) })
+                        is NotInstalledException -> SoftButton("서버 설치", { nav.go(Screen.Setup()) })
+                        is ServerOutdatedException -> SoftButton("서버 업데이트", { nav.go(Screen.Setup()) })
+                        is AppOutdatedException -> AppUpdateButton(e)
                         is SshException.AuthFailed -> SoftButton("공개키 등록", { active.profile?.let { p -> app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId); nav.go(Screen.RegisterKey(p.keyId, true)) } })
                         is SshException.HostKeyChanged, is SshException.KeyUnusable -> SoftButton("프로필 확인", { nav.go(Screen.Profiles) })
                         is SshException.HostKeyUnknown -> SoftButton("지문 확인", { nav.go(Screen.Setup()) })
@@ -55,6 +62,23 @@ fun ConnBanner(active: ActiveProfile) {
         ConnState.Offline -> StatusStrip("연결되지 않았습니다.", null) { active.session.connection.start() }
         is ConnState.Online -> Unit
     }
+}
+
+@Composable
+fun AppUpdateButton(e: AppOutdatedException) {
+    val context = ctx()
+    appUpdateUrl(e.updateUrl)?.let { url -> SoftButton("앱 업데이트", { openLink(context, url) }, icon = Ico.Download) }
+}
+
+/** 서버가 앱보다 낮을 때의 안내. 연결과 작업은 그대로 쓸 수 있다. */
+@Composable
+fun VersionNotice(active: ActiveProfile) {
+    val nav = LocalNav.current
+    val link = (active.session.conn.collectAsStateWithLifecycle().value as? ConnState.Online)?.link ?: return
+    if (!serverOutdated(link)) return
+    val text = "서버 ${link.hello.serverVersion} 이 앱 ${BuildConfig.VERSION_NAME} 보다 낮습니다."
+    if (link.canUpdate) Notice("$text 작업이 없을 때 서버가 스스로 업데이트합니다.")
+    else Notice("$text 작업이 끝난 뒤 업데이트하세요.") { SoftButton("서버 업데이트", { nav.go(Screen.Setup()) }, icon = Ico.Download) }
 }
 
 @Composable
@@ -80,7 +104,14 @@ fun HomeScreen() {
     var archived by rememberSaveable { mutableStateOf(false) }
     val act = rememberAction()
     if (filter != null && projects.isNotEmpty() && projects.none { it.id == filter }) filter = null
-    val shown = threads.filter { it.archived == archived && (filter == null || it.projectId == filter) }
+    // 진행 중인 대화가 맨 위에 온다.
+    val shown = threads.filter { it.archived == archived && (filter == null || it.projectId == filter) }.sortedByDescending { it.active }
+    LaunchedEffect(active) {
+        if (!active.resumeArmed) return@LaunchedEffect
+        // 다른 화면으로 가거나 오래 걸리면 포기한다. 보고 있던 것을 갑자기 바꾸지 않는다.
+        val id = try { withTimeoutOrNull(15_000) { active.activeThread() } } finally { active.resumeArmed = false }
+        if (id != null && nav.top == Screen.Home) nav.go(Screen.Chat(id))
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -107,6 +138,7 @@ fun HomeScreen() {
         Column(Modifier.padding(pad).fillMaxSize()) {
             Column(Modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
                 ConnBanner(active)
+                VersionNotice(active)
                 if (conn is ConnState.Online) syncError?.let { Notice(it, error = true) { SoftButton("다시 읽기", { act.run { session.refreshAll() } }, busy = act.busy) } }
                 ErrorNotice(act)
             }

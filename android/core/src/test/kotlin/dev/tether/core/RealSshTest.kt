@@ -263,6 +263,49 @@ class RealSshTest {
         s.connection.stop()
     }
 
+    @Test fun `09b 작업 중에 처음 접속한 앱이 지금 상태를 그대로 이어받는다`() = runBlocking {
+        val a = session(); a.online(); scenario(a, "long", 20)
+        val t = thread(a); val one = a.open(t.id); val (m, e) = model(a)
+        a.send(t.id, "길게", m, e)
+        eventually("진행") { one.view.value.lastSeq > 20 }
+        a.connection.stop()
+        // 캐시가 전혀 없는 다른 휴대폰
+        val b = session(); val link = b.online(); assertEquals(1, link.hello.activeTurns)
+        eventually("목록") { b.refreshes.value > 0 }; assertTrue(b.threads.value.first { it.id == t.id }.active)
+        val two = b.open(t.id)
+        eventually("도중 상태") { two.view.value.activeTurn != null && two.view.value.items.any { it is TimelineItem.Assistant && !it.done && it.text.isNotEmpty() } }
+        val at = two.view.value.lastSeq; eventually("이어서 받기") { two.view.value.lastSeq > at + 5 }
+        // 작업 중에는 서버를 바꾸지 않고, 설치 절차도 실패로 끝나지 않는다.
+        assertEquals(version(), (install(bundle()) as InstallOutcome.Ready).version)
+        link.api.interrupt(t.id); eventually("중단") { (two.view.value.items.lastOrNull() as? TimelineItem.TurnEnd)?.status == "interrupted" }
+
+        scenario(b, "tool_shell"); val t2 = thread(b); b.send(t2.id, "승인", m, e)
+        eventually("승인 대기") { b.threads.value.any { it.id == t2.id && it.state == "waiting_approval" } }
+        b.connection.stop()
+        val c = session(); c.online(); val three = c.open(t2.id)
+        fun ask() = three.view.value.items.filterIsInstance<TimelineItem.Tool>().firstOrNull { it.approval?.open == true }?.approval
+        eventually("승인 복원") { ask() != null }
+        c.requireApi().respond(ask()!!.id, "approve")
+        eventually("완료", 20_000) { (three.view.value.items.lastOrNull() as? TimelineItem.TurnEnd)?.status == "completed" }
+        c.connection.stop()
+    }
+
+    private fun version() = ReleaseVerifier(File(installer, "dev-signing.pub").readText()).verify(bundle().manifest, bundle().signature).version
+
+    @Test fun `09c 서버보다 낮은 앱은 링크와 함께 거절된다`() = runBlocking {
+        suspend fun hello(v: String) = connector.connect(target, creds, pin).use { runCatching { openLink(it, v) }.also { r -> r.getOrNull()?.close() } }
+        val e = hello("0.0.9").exceptionOrNull() as AppOutdatedException
+        assertEquals(version(), e.serverVersion); assertTrue(e.updateUrl!!.startsWith("https://")); assertTrue(ConnectionManager.isFatal(e))
+        assertTrue(hello(version()).isSuccess); assertTrue(hello("99.99.0").isSuccess)
+    }
+
+    @Test fun `09d 서버의 더 새 버전은 다시 설치해도 낮추지 않는다`() = runBlocking {
+        val r = connector.connect(target, creds, pin).use {
+            Installer(it, File(installer, "bootstrap.sh").readBytes(), ReleaseVerifier(File(installer, "dev-signing.pub").readText()), "http://127.0.0.1:9", "0.0.9", null, noNet) {}.run(reinstall = true)
+        }
+        assertEquals(InstallOutcome.Ready(version(), true), r)
+    }
+
     @Test fun `10 큰 PNG 는 축소본만 받고 원본은 흘려 받는다`() = runBlocking {
         inside("""python3 - <<'P'
 import zlib,struct,os

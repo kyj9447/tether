@@ -17,6 +17,7 @@ mod secrets;
 mod store;
 mod sys;
 mod tools;
+mod update;
 mod util;
 
 const USAGE: &str = "사용법: tether <명령>

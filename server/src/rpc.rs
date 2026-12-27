@@ -79,6 +79,9 @@ where
         }
         c.handle(&line, &mut jobs).await;
     }
+    if c.hello {
+        app.left();
+    }
     // 이미 받은 요청의 응답은 내보내고 닫는다. 턴은 계속 돈다.
     for (_, h) in c.subs.drain() {
         h.abort();
@@ -182,15 +185,27 @@ impl Conn {
             }
         };
         if !self.hello {
-            let r = if method != "system.hello" {
-                Err(RpcError::new("unsupported_protocol", "먼저 system.hello 를 보내야 합니다"))
+            let text = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
+            let mut kind = "unsupported_protocol";
+            let why = if method != "system.hello" {
+                "먼저 system.hello 를 보내야 합니다".to_string()
             } else if params.get("protocol").and_then(Value::as_i64) != Some(PROTOCOL) {
-                Err(RpcError::new("unsupported_protocol", format!("지원하지 않는 프로토콜입니다. 서버는 {PROTOCOL} 을 씁니다")))
+                format!("지원하지 않는 프로토콜입니다. 서버는 {PROTOCOL} 을 씁니다")
+            } else if text("client") == "tether-android" && version_lt(text("client_version"), VERSION) {
+                kind = "client_outdated";
+                format!("앱 {} 이 서버 {VERSION} 보다 낮아 연결할 수 없습니다. 앱을 업데이트하세요: {APP_URL}", text("client_version"))
             } else {
                 self.hello = true;
-                Ok(self.hello_result())
+                self.app.joined();
+                let _ = self.out.send(reply(id, Ok(self.hello_result()))).await;
+                return;
             };
-            let _ = self.out.send(reply(id, r)).await;
+            // 어느 쪽을 올려야 하는지 앱이 판단할 수 있게 서버의 버전과 앱 주소를 함께 준다
+            let mut e = RpcError::new(kind, why).to_json();
+            for (k, v) in [("protocol", json!(PROTOCOL)), ("server_version", json!(VERSION)), ("update_url", json!(APP_URL))] {
+                e["data"][k] = v;
+            }
+            let _ = self.out.send(json!({"jsonrpc": "2.0", "id": id, "error": e}).to_string().into()).await;
             return;
         }
         match method {
@@ -223,6 +238,10 @@ impl Conn {
                     let _ = out.send(reply(id, r)).await;
                 });
             }
+            "system.update" => {
+                self.app.ask_update();
+                let _ = self.out.send(reply(id, Ok(json!({})))).await;
+            }
             "system.shutdown" => {
                 let r = opt_b(&params, "force").and_then(|f| self.app.close(f == Some(true)));
                 let ok = r.is_ok();
@@ -240,7 +259,8 @@ impl Conn {
 
     fn hello_result(&self) -> Value {
         json!({"protocol": PROTOCOL, "server_version": VERSION, "server_id": self.app.server_id,
-               "capabilities": ["events.replay", "threads.watch", "backend.managed", "catalog.scan", "catalog.import_codex", "file.preview", "system.shutdown"]})
+               "active_turns": self.app.active_turns(),
+               "capabilities": ["events.replay", "threads.watch", "backend.managed", "catalog.scan", "catalog.import_codex", "file.preview", "system.shutdown", "system.update"]})
     }
 
     async fn unsubscribe(&mut self, thread: &str) {
@@ -488,7 +508,7 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
             let (persistence, warnings) = sys::persistence();
             let (total, available) = sys::memory();
             Ok(json!({"uptime_ms": app.started.elapsed().as_millis() as u64, "active_turns": app.active_turns(), "persistence": persistence,
-                      "warnings": warnings, "memory": {"total": total, "available": available}, "gpus": sys::gpus().await}))
+                      "warnings": warnings, "update": app.update_status(), "memory": {"total": total, "available": available}, "gpus": sys::gpus().await}))
         }
         "config.validate" => {
             let doc = p.get("document").cloned().ok_or_else(|| RpcError::invalid("document 가 필요합니다"))?;

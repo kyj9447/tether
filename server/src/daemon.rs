@@ -37,6 +37,7 @@ pub async fn run() -> anyhow::Result<()> {
     std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     log(format!("데몬 시작: 버전 {VERSION}, pid {}", std::process::id()));
     tokio::spawn(app.clone().housekeeping());
+    tokio::spawn(crate::update::run(app.clone()));
 
     use tokio::signal::unix::{signal, SignalKind};
     let (mut term, mut int, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?, signal(SignalKind::hangup())?);
@@ -93,6 +94,15 @@ pub async fn connect(start: bool) -> anyhow::Result<Option<UnixStream>> {
         return Ok(None);
     }
     paths.ensure()?;
+    for _ in 0..600 {
+        if !installing(&paths) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(s) = UnixStream::connect(paths.socket()).await {
+            return Ok(Some(s));
+        }
+    }
     let p2 = paths.clone();
     let _guard = tokio::task::spawn_blocking(move || flock(&p2.start_lock(), true)).await??;
     if let Ok(s) = UnixStream::connect(paths.socket()).await {
@@ -127,6 +137,17 @@ pub async fn connect(start: bool) -> anyhow::Result<Option<UnixStream>> {
             anyhow::bail!("데몬이 응답하지 않습니다. 로그: {}", paths.log().display());
         }
     }
+}
+
+/// 설치 스크립트가 버전을 바꾸는 중인지. 이때 데몬을 띄우면 이전 버전이 되살아나 전환을 방해한다.
+fn installing(paths: &Paths) -> bool {
+    if std::env::var_os("TETHER_INSTALLING").is_some() {
+        return false; // 설치 스크립트가 부른 것
+    }
+    let Ok(owner) = std::fs::read_to_string(paths.share().join("install.lock/owner")) else { return false };
+    let Some((pid, start)) = owner.trim().split_once(' ') else { return false };
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(") ").and_then(|(_, r)| r.split(' ').nth(19)) == Some(start)
 }
 
 fn spawn(paths: &Paths) -> anyhow::Result<Option<std::process::Child>> {

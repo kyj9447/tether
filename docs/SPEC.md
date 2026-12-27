@@ -33,8 +33,14 @@ JSON-RPC 2.0, UTF-8, 한 줄에 JSON 하나(NDJSON), 줄당 최대 4 MiB. stdout
 모든 params 와 result 는 객체.
 
 ### system
-- `system.hello {client, client_version, protocol:1}` → `{protocol:1, server_version, server_id, capabilities:[string]}`. 첫 요청이어야 한다. 아니면 `unsupported_protocol`.
-- `system.status {}` → `{uptime_ms, active_turns, persistence:"systemd-linger"|"systemd"|"background", warnings:[string], memory:{total,available}, gpus:[{name,total,used}]}` (바이트, 모르면 null)
+- `system.hello {client, client_version, protocol:1}` → `{protocol:1, server_version, server_id, active_turns, capabilities:[string]}`. 첫 요청이어야 한다. 아니면 `unsupported_protocol`.
+  - 프로토콜이 다르면 `unsupported_protocol`, 앱(`client:"tether-android"`)이 서버보다 낮은 버전이면 `client_outdated` 로 거절한다. 오류 `data` 에 `{protocol, server_version, update_url}` 를 담는다. 앱은 업데이트 링크를 보여 주고 다시 시도하지 않는다. 거절해도 서버의 작업은 계속된다.
+  - 서버가 앱보다 낮으면 그대로 연결하고, 앱이 `system.update` 를 부른다.
+  - 0.1.2 이하 서버에는 이 검사와 `active_turns`, 오류 부가 정보, `system.update` 가 없다.
+- `system.update {}` → `{}`: 정기 확인을 기다리지 않고 지금 업데이트를 확인한다. 작업이 있으면 끝난 뒤 바꾼다.
+- `system.status {}` → `{uptime_ms, active_turns, persistence:"systemd-linger"|"systemd"|"background", warnings:[string], update:{state:"idle"|"checking"|"current"|"downloading"|"waiting"|"installing"|"failed"|"disabled", version|null, error|null, checked_at|null}, memory:{total,available}, gpus:[{name,total,used}]}` (바이트, 모르면 null)
+
+**정기 업데이트.** 설치된 데몬은 시작 2분 뒤와 그 뒤 6시간마다 최신 릴리스의 `manifest.json` 을 받아 서명을 확인한다. 더 높은 버전이면 파일을 받아 해시를 확인하고, 실행 중인 턴과 접속이 모두 없을 때 `bootstrap.sh` 로 전환한다(앱이 요청했거나 24시간을 기다렸으면 접속은 따지지 않는다). 버전을 낮추지 않으며, 전환에 실패해 되돌린 버전은 24시간 뒤에 다시 시도한다. 상태 폴더에 `no-auto-update` 파일을 두면 끈다.
 
 ### 설정
 - `adapter.list {}` → `{adapters:[Adapter]}`

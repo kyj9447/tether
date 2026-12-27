@@ -219,4 +219,8 @@ fun ago(at: Long, now: Long = System.currentTimeMillis()): String {
 }
 fun dateTime(at: Long): String = java.text.SimpleDateFormat("M월 d일 HH:mm", java.util.Locale.KOREA).format(java.util.Date(at))
 fun duration(ms: Long): String = if (ms < 60_000) "%.1f초".format(ms / 1000.0) else "${ms / 60_000}분 ${ms / 1000 % 60}초"
+fun openLink(context: Context, url: String) {
+    try { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+    catch (_: android.content.ActivityNotFoundException) { shareText(context, url) }
+}
 @Composable fun ctx(): Context = LocalContext.current

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """bootstrap.sh 시험. TETHER_HOME 으로 격리하므로 실제 홈과 systemd 를 건드리지 않는다.
-사용: test_installer.py OLD_BINARY NEW_BINARY   (버전이 다른 두 실제 실행 파일)"""
+사용: test_installer.py OLD_BINARY NEW_BINARY [셸 번호]   (버전이 다른 두 실제 실행 파일. 번호를 주면 그 셸만 시험한다)"""
 import base64, hashlib, http.server, json, os, shutil, signal, socketserver, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
@@ -177,6 +177,98 @@ class T(unittest.TestCase):
         time.sleep(0.5)
         self.good(self.install(NEW))
 
+    # ------------------------------------------------------------ 스스로 업데이트
+
+    def release(self, path, ver=None):
+        """path 를 최신 릴리스로 내놓고, 다음에 설치할 데몬이 그것을 보게 한다."""
+        b = Path(path).read_bytes()
+        t = f"{os.uname().machine}-unknown-linux-musl"
+        m = json.dumps({"schema": 1, "version": ver or version(path), "protocol": 1, "artifacts": [{"target": t, "file": "bin", "sha256": hashlib.sha256(b).hexdigest(), "size": len(b)}]}).encode()
+        f = self.home / "m"
+        f.write_bytes(m)
+        sig = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", os.path.expanduser("~/.config/tether-dev/dev-signing.pem"), "-in", f])
+        Web.files.update({"/r/manifest.json": m, "/r/manifest.json.sig": base64.b64encode(sig), "/r/bin": b})
+        self.env.update(TETHER_UPDATE_URL=self.base + "/r", TETHER_UPDATE_PUB=(HERE / "../../installer/dev-signing.pub").read_text(), TETHER_UPDATE_PERIOD_S="1")
+
+    def bridge(self):
+        p = subprocess.Popen([self.share / "current/tether", "bridge"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
+        p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"system.hello","params":{"client":"tether-android","client_version":"99.0.0","protocol":1}}\n')
+        p.stdin.flush()
+        r = json.loads(p.stdout.readline())
+        return p, r["result"]["server_version"]
+
+    def until(self, what, f, secs=40):
+        end = time.time() + secs
+        while not f():
+            if time.time() > end:
+                self.fail(what)
+            time.sleep(0.2)
+
+    def state(self):
+        r = self.cli("status")  # 전환하는 동안에는 데몬이 잠깐 없다
+        return json.loads(r.stdout)["update"]["state"] if r.returncode == 0 else None
+
+    def test_self_update_waits_for_clients(self):
+        self.release(NEW)
+        self.good(self.install(OLD))
+        p, v = self.bridge()
+        self.assertEqual(v, version(OLD))
+        self.until("받아 두기", lambda: self.state() == "waiting")
+        time.sleep(3)
+        self.assertEqual((self.running(), p.poll()), (version(OLD), None))
+        p.kill()
+        self.until("업데이트", lambda: self.running() == version(NEW))
+        self.assertEqual(list((self.share / "incoming").iterdir()), [])
+        p, v = self.bridge()
+        p.kill()
+        self.assertEqual(v, version(NEW))
+
+    def test_self_update_waits_for_turns_then_survives_reconnects(self):
+        self.release(NEW)
+        self.good(self.install(OLD))
+        d = self.rpc("config.get")
+        d["document"]["backends"][0]["settings"].update(scenario="long", long_tokens=100000)
+        self.rpc("config.apply", {"base_revision": d["revision"], "document": d["document"], "restart": "next_start"})
+        p = self.rpc("project.create", {"name": "p", "path": str(self.home), "create_dir": False})
+        t = self.rpc("thread.create", {"project_id": p["id"], "title": None})
+        self.rpc("turn.start", {"thread_id": t["id"], "client_id": "a", "text": "x", "catalog_id": "mock-chat", "effort": "low"})
+        self.rpc("system.update")
+        time.sleep(4)
+        s = self.rpc("system.status")
+        self.assertEqual((s["active_turns"], s["update"]["state"], self.running()), (1, "waiting", version(OLD)))
+        # 앱처럼 끊길 때마다 곧바로 다시 붙어도 이전 버전이 되살아나지 않는다
+        seen = [self.bridge()]
+        self.rpc("turn.interrupt", {"thread_id": t["id"]})
+        end = time.time() + 40
+        while seen[-1][1] != version(NEW):
+            self.assertLess(time.time(), end)
+            seen[-1][0].stdout.read()
+            seen.append(self.bridge())
+        seen[-1][0].kill()
+        self.assertEqual([v for _, v in seen], [version(OLD), version(NEW)])
+        self.assertEqual(self.running(), version(NEW))
+
+    def test_self_update_rolls_back_once(self):
+        self.good(self.install(OLD))
+        self.cli("shutdown")
+        self.release(self.fake("100.0.0"), "100.0.0")
+        self.good(self.install(OLD))
+        log = self.home / "t 공백/state/update.log"
+        self.until("되돌리기", lambda: log.exists() and "rolled_back\":true" in log.read_text() and self.running() == version(OLD) and self.state() == "failed", 90)
+        n = log.stat().st_mtime
+        time.sleep(4)
+        self.assertEqual((log.stat().st_mtime, self.state(), self.running()), (n, "failed", version(OLD)))
+
+    def test_self_update_rejects_bad_signature_and_old(self):
+        self.release(NEW)
+        Web.files["/r/manifest.json"] = Web.files["/r/manifest.json"].replace(b"99.0.0", b"99.0.1")
+        self.good(self.install(OLD))
+        self.until("거부", lambda: self.state() == "failed")
+        self.assertNotIn("/r/bin", [p for p, _ in Web.log])
+        self.release(OLD)
+        self.until("최신", lambda: self.state() == "current")
+        self.assertEqual(self.running(), version(OLD))
+
     def test_crashed_install_resumes(self):
         self.good(self.install(OLD))
         # 잠금을 쥔 채 죽은 설치, 미완성 폴더, 전환만 끝난 상태
@@ -236,7 +328,7 @@ class T(unittest.TestCase):
 if __name__ == "__main__":
     assert version(OLD) != version(NEW), "버전이 다른 두 파일이 필요합니다"
     suite = unittest.TestSuite()
-    for i, s in enumerate(SHELLS):
+    for s in SHELLS[int(sys.argv[3]):][:1] if len(sys.argv) > 3 else SHELLS:
         c = type("T_" + "_".join(s).replace("--", ""), (T,), {"shell": s})
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(c))
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

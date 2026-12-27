@@ -14,6 +14,7 @@ import dev.tether.app.*
 import dev.tether.app.data.Bundles
 import dev.tether.core.install.StepState
 import dev.tether.core.ssh.SshException
+import dev.tether.core.sync.AppOutdatedException
 
 @Composable
 fun SetupScreen(reinstall: Boolean) {
@@ -75,7 +76,7 @@ fun SetupScreen(reinstall: Boolean) {
 private fun FailedPanel(p: SetupPhase.Failed, onRetry: () -> Unit, onPick: () -> Unit, onEdit: () -> Unit, onRegister: () -> Unit) {
     val changed = p.cause as? SshException.HostKeyChanged
     Panel(color = MaterialTheme.colorScheme.errorContainer) {
-        Text(when { changed != null -> "호스트 키가 바뀌어 차단했습니다"; p.cause is SshException.AuthFailed -> "공개키가 등록되지 않은 것 같습니다"; else -> "진행하지 못했습니다" }, style = MaterialTheme.typography.titleMedium)
+        Text(when { changed != null -> "호스트 키가 바뀌어 차단했습니다"; p.cause is SshException.AuthFailed -> "공개키가 등록되지 않은 것 같습니다"; p.cause is AppOutdatedException -> "앱을 업데이트해야 합니다"; else -> "진행하지 못했습니다" }, style = MaterialTheme.typography.titleMedium)
         if (changed != null) {
             Text("서버를 다시 설치한 적이 없다면 누군가 연결을 가로채는 것일 수 있습니다. 이유를 확인하기 전에는 접속하지 마세요.", style = MaterialTheme.typography.bodyMedium)
             Text("고정: ${changed.pinned.fingerprint}\n지금: ${changed.presented.fingerprint}", style = Mono)
@@ -83,6 +84,7 @@ private fun FailedPanel(p: SetupPhase.Failed, onRetry: () -> Unit, onPick: () ->
             SoftButton("프로필 편집", onEdit)
         } else {
             Text(p.message, style = MaterialTheme.typography.bodyMedium)
+            (p.cause as? AppOutdatedException)?.let { AppUpdateButton(it) }
             if (p.cause is SshException.AuthFailed) BigButton("공개키 등록하기", onRegister)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SoftButton("다시 시도", onRetry, icon = Ico.Refresh)

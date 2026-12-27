@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 sealed class RpcException(message: String, cause: Throwable? = null) : Exception(message, cause) {
     /** 서버가 명시적으로 거절했다. 요청은 적용되지 않았다. */
-    class Remote(val code: Int, message: String, val kind: String, val issues: List<Issue>) : RpcException(message)
+    class Remote(val code: Int, message: String, val kind: String, val issues: List<Issue>, val data: JsonObject = JsonObject(emptyMap())) : RpcException(message)
     /** 응답을 받기 전에 끊겼거나 시간이 지났다. 서버에서 실행됐는지 알 수 없다. */
     class OutcomeUnknown(message: String, cause: Throwable? = null) : RpcException(message, cause)
 }
@@ -129,7 +129,7 @@ class RpcClient(
     private fun remoteError(err: JsonObject): RpcException.Remote {
         val data = err.obj("data")
         val issues = runCatching { TetherJson.decodeFromJsonElement(ListSerializer(Issue.serializer()), data["issues"]!!) }.getOrDefault(emptyList())
-        return RpcException.Remote(err.int("code") ?: err.long("code")?.toInt() ?: 0, err.str("message") ?: "서버 오류", data.str("kind") ?: "internal", issues)
+        return RpcException.Remote(err.int("code") ?: err.long("code")?.toInt() ?: 0, err.str("message") ?: "서버 오류", data.str("kind") ?: "internal", issues, data)
     }
 
     fun close(cause: Throwable? = null) {

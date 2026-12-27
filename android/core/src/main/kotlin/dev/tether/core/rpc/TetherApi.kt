@@ -26,6 +26,8 @@ class TetherApi(private val rpc: RpcClient) {
     @Serializable private class Lines(val lines: List<String> = emptyList())
     @Serializable private class Projects(val items: List<Project> = emptyList())
 
+    /** 서버에게 지금 업데이트를 확인하게 한다. 작업이 있으면 끝난 뒤 바꾼다. */
+    suspend fun requestUpdate() { call("system.update") }
     suspend fun hello(clientVersion: String): Hello = call("system.hello") {
         put("client", "tether-android"); put("client_version", clientVersion); put("protocol", PROTOCOL_VERSION)
     }.decode(Hello.serializer())

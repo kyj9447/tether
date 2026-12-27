@@ -41,6 +41,10 @@ class TetherSession(
     private val _syncError = MutableStateFlow<String?>(null)
     val syncError: StateFlow<String?> = _syncError
 
+    private val _refreshes = MutableStateFlow(0)
+    /** 서버에서 목록을 끝까지 받은 횟수. 0 이면 [threads] 는 지난번에 저장해 둔 것이다. */
+    val refreshes: StateFlow<Int> = _refreshes
+
     private val syncs = java.util.concurrent.ConcurrentHashMap<String, ThreadSync>()
     private val holders = HashMap<String, Int>()
     private val syncLock = Mutex()
@@ -136,6 +140,7 @@ class TetherSession(
         refreshProjects(api); refreshConfig(api); refreshThreads(api)
         _adapters.value = api.adapters()
         store.putCache("adapters", TetherJson.encodeToString(ListSerializer(Adapter.serializer()), _adapters.value))
+        _refreshes.update { it + 1 }
     }
 
     suspend fun refreshProjects(api: TetherApi = requireApi()) {

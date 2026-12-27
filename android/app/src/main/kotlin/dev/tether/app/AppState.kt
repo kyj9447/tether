@@ -94,6 +94,7 @@ class AppState(val context: Context, private val db: AppDb, box: SecretBox, val 
     fun deleteProfile(id: String) {
         if (_active.value?.id == id) { _active.value?.close(); _active.value = null }
         profiles.delete(id)
+        prefs.edit().remove("thread/$id").apply()
         File(context.cacheDir, "images/$id").deleteRecursively()
         profiles.profiles.value.firstOrNull()?.let { activate(it.id) }
     }
@@ -123,8 +124,19 @@ class AppState(val context: Context, private val db: AppDb, box: SecretBox, val 
         }
     }
 
+    /** 이 프로필에서 마지막으로 본 대화. 앱을 다시 켰을 때 이어서 연다. */
+    fun lastThread(profile: String): String? = prefs.getString("thread/$profile", null)
+    fun setLastThread(profile: String, thread: String) = prefs.edit().putString("thread/$profile", thread).apply()
+
     fun asset(name: String): ByteArray = context.assets.open(name).use { it.readBytes() }
 }
+
+fun serverOutdated(l: Link) = Version.lower(l.hello.serverVersion, BuildConfig.SERVER_VERSION)
+val Link.canUpdate get() = "system.update" in hello.capabilities
+
+/** 앱을 받을 수 있는 페이지. 앱에 정해 둔 저장소를 먼저 쓰고, 없으면 서버가 알려 준 https 주소를 쓴다. */
+fun appUpdateUrl(fromServer: String?): String? =
+    BuildConfig.RELEASE_BASE_URL.takeIf { it.endsWith("/download") }?.let { it.removeSuffix("/download") + "/latest" } ?: fromServer?.takeIf { it.startsWith("https://") }
 
 /** 지금 쓰고 있는 프로필의 연결·대화·설정 초안·이미지. */
 class ActiveProfile(val id: String, private val app: AppState, store: EventStore) {
@@ -154,6 +166,25 @@ class ActiveProfile(val id: String, private val app: AppState, store: EventStore
     /** 화면이 닫혀도 끝까지 가야 하는 보내기 작업. */
     fun launchSend(block: suspend () -> Unit) { scope.launch { block() } }
     fun release(threadId: String) { scope.launch { session.release(threadId) } }
+
+    /** 앱을 켜고 처음 목록을 볼 때 한 번만, 서버에서 진행 중인 대화로 데려간다. */
+    var resumeArmed = true
+    /** 이어서 볼 대화: 마지막에 보던 것이 진행 중이면 그것, 아니면 하나뿐인 진행 중 대화. */
+    suspend fun activeThread(): String? {
+        session.refreshes.first { it > 0 }
+        val on = session.threads.value.filter { it.active && !it.archived }
+        return (on.firstOrNull { it.id == app.lastThread(id) } ?: on.singleOrNull())?.id
+    }
+
+    /** 서버가 앱보다 낮으면 알린다. 스스로 올릴 수 있는 서버에는 바로 요청한다. */
+    init {
+        scope.launch {
+            session.conn.collect { c ->
+                val l = (c as? ConnState.Online)?.link ?: return@collect
+                if (serverOutdated(l) && l.canUpdate) try { l.api.requestUpdate() } catch (_: RpcException) {}
+            }
+        }
+    }
 
     init { scope.launch(Dispatchers.IO) { images.trim(300L * 1024 * 1024) } }
 
@@ -266,10 +297,12 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
                 }.run(reinstall)
             } catch (e: CancellationException) { throw e } catch (e: Exception) { fail(e.message ?: "설치에 실패했습니다.", e); return }
         }
+        var deferred = false
         val version = when (outcome) {
             is InstallOutcome.NeedBundle -> { _state.update { it.copy(phase = SetupPhase.NeedBundle) }; return }
             is InstallOutcome.Failed -> { fail(outcome.message, code = outcome.code); return }
             is InstallOutcome.Ready -> outcome.version
+            is InstallOutcome.Deferred -> { deferred = true; outcome.installed }
         }
 
         _state.update { it.copy(phase = SetupPhase.Running("서버와 대화하는 중"), hello = it.hello.copy(state = StepState.RUNNING)) }
@@ -277,8 +310,9 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
         val s = withTimeoutOrNull(45_000) { active.session.conn.first { c -> c is ConnState.Online || c is ConnState.Blocked } }
         val link = (s as? ConnState.Online)?.link
         if (link == null) {
-            val why = (s as? ConnState.Blocked)?.cause?.message ?: (active.session.conn.value as? ConnState.Waiting)?.error ?: "서버가 응답하지 않습니다."
-            _state.update { it.copy(hello = it.hello.copy(state = StepState.ERROR, message = why)) }; fail(why); return
+            val cause = (s as? ConnState.Blocked)?.cause
+            val why = cause?.message ?: (active.session.conn.value as? ConnState.Waiting)?.error ?: "서버가 응답하지 않습니다."
+            _state.update { it.copy(hello = it.hello.copy(state = StepState.ERROR, message = why)) }; fail(why, cause); return
         }
         _state.update { it.copy(hello = it.hello.copy(state = StepState.OK, message = "서버 ${link.hello.serverVersion}"), selfTest = it.selfTest.copy(state = StepState.RUNNING)) }
 
@@ -293,7 +327,8 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
                 _state.update { it.copy(selfTest = it.selfTest.copy(state = if (r.ok) StepState.OK else StepState.ERROR, message = bad?.let { b -> "${b.name}: ${b.detail.orEmpty()}" } ?: "응답 정상")) }
                 if (!r.ok) { fail("가짜 모델 시험에 실패했습니다. ${bad?.detail.orEmpty()}"); return }
             }
-            val note = runCatching { link.api.status().warnings.joinToString("\n") }.getOrNull()?.ifBlank { null }
+            val note = (listOfNotNull("서버가 작업 중이라 버전을 바꾸지 않고 연결했습니다. 작업은 그대로 이어집니다.".takeIf { deferred }) +
+                runCatching { link.api.status().warnings }.getOrDefault(emptyList())).joinToString("\n").ifBlank { null }
             active.profile?.let { app.profiles.save(it.copy(setupDone = true)) }
             _state.update { it.copy(phase = SetupPhase.Done(version, note)) }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {

@@ -4,6 +4,18 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// 버전이 낮아 거절한 앱에 알려 주는 주소
+pub const APP_URL: &str = "https://github.com/kyj9447/tether/releases/latest";
+
+/// `a < b` 인지. 숫자 세 자리만 비교하고, 읽을 수 없으면 false.
+pub fn version_lt(a: &str, b: &str) -> bool {
+    let p = |v: &str| {
+        let n: Vec<u64> = v.split(['-', '+']).next()?.split('.').map(str::parse).collect::<Result<_, _>>().ok()?;
+        (n.len() == 3).then_some(n)
+    };
+    matches!((p(a), p(b)), (Some(a), Some(b)) if a < b)
+}
+
 /// 릴리스 스크립트가 TETHER_VERSION 으로 덮어쓸 수 있다
 pub const VERSION: &str = match option_env!("TETHER_VERSION") {
     Some(v) => v,
@@ -96,6 +108,13 @@ impl Paths {
     pub fn ensure(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.state)?;
         std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700))
+    }
+    /// 설치 스크립트가 실행 파일을 두는 곳
+    pub fn share(&self) -> PathBuf {
+        match self.isolated {
+            true => self.state.with_file_name("share"),
+            false => home_dir().join(".local/share/tether"),
+        }
     }
     pub fn socket(&self) -> PathBuf {
         self.state.join("daemon.sock")

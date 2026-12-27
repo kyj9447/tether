@@ -18,12 +18,14 @@ val TetherJson: Json = Json {
     namingStrategy = JsonNamingStrategy.SnakeCase
 }
 
-@Serializable data class Hello(val protocol: Int, val serverVersion: String = "", val serverId: String = "", val capabilities: List<String> = emptyList())
+@Serializable data class Hello(val protocol: Int, val serverVersion: String = "", val serverId: String = "", val activeTurns: Int = 0, val capabilities: List<String> = emptyList())
 @Serializable data class MemoryInfo(val total: Long? = null, val available: Long? = null)
 @Serializable data class GpuInfo(val name: String = "", val total: Long? = null, val used: Long? = null)
+/** 서버가 스스로 하는 업데이트의 상태. 0.1.2 이하 서버에는 없다. */
+@Serializable data class UpdateStatus(val state: String = "idle", val version: String? = null, val error: String? = null, val checkedAt: Long? = null)
 @Serializable data class SystemStatus(
     val uptimeMs: Long = 0, val activeTurns: Int = 0, val persistence: String = "background",
-    val warnings: List<String> = emptyList(), val memory: MemoryInfo? = null, val gpus: List<GpuInfo> = emptyList(),
+    val warnings: List<String> = emptyList(), val update: UpdateStatus? = null, val memory: MemoryInfo? = null, val gpus: List<GpuInfo> = emptyList(),
 )
 
 @Serializable data class FieldOption(val value: JsonElement, val label: String = "")
@@ -77,7 +79,10 @@ val TetherJson: Json = Json {
 @Serializable data class ThreadInfo(
     val id: String, val projectId: String, val title: String? = null, val state: String = "idle", val lastSeq: Long = 0,
     val updatedAt: Long = 0, val catalogId: String? = null, val effort: String? = null, val archived: Boolean = false,
-)
+) {
+    /** 서버에서 작업 중이거나 승인을 기다린다. */
+    val active get() = state == "running" || state == "waiting_approval"
+}
 @Serializable data class ThreadPage(val items: List<ThreadInfo> = emptyList(), val nextCursor: String? = null)
 
 @Serializable data class ThreadEvent(

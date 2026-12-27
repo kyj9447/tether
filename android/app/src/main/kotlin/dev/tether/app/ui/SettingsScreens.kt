@@ -70,10 +70,13 @@ fun ServerStatusScreen() {
     val s = rememberLoaded(conn is ConnState.Online) { active.session.requireApi().status() }
     Page("서버 상태", actions = { IconButton({ s.reload() }) { Icon(Ico.Refresh, "새로 고침") } }) {
         ConnBanner(active)
+        VersionNotice(active)
         s.error?.let { if (conn is ConnState.Online) Notice(it, error = true) }
         s.value?.let { v ->
             v.warnings.forEach { Notice(it) }
             Panel {
+                (conn as? ConnState.Online)?.link?.hello?.let { Pair2("버전", it.serverVersion) }
+                v.update?.let { u -> Pair2("자동 업데이트", updateLabel(u)) }
                 Pair2("실행 시간", duration(v.uptimeMs)); Pair2("진행 중인 작업", "${v.activeTurns}개")
                 Pair2("유지 방식", when (v.persistence) { "systemd-linger" -> "systemd (로그아웃해도 유지)"; "systemd" -> "systemd (로그아웃하면 멈출 수 있음)"; else -> "백그라운드 프로세스" })
                 Pair2("메모리", "${bytes(v.memory?.available)} 사용 가능 / ${bytes(v.memory?.total)}")
@@ -82,8 +85,18 @@ fun ServerStatusScreen() {
         }
         SoftButton("업데이트 확인 및 설치", { nav.go(Screen.Setup()) }, Modifier.fillMaxWidth(), Ico.Download)
         SoftButton("서버 프로그램 다시 설치", { nav.go(Screen.Setup(true)) }, Modifier.fillMaxWidth())
-        Hint("진행 중인 작업이 있으면 버전을 바꾸지 않습니다. 새 버전이 정상 동작하지 않으면 이전 버전으로 되돌립니다.")
+        Hint("서버는 6시간마다 새 버전을 확인합니다. 진행 중인 작업이 있으면 버전을 바꾸지 않습니다. 새 버전이 정상 동작하지 않으면 이전 버전으로 되돌립니다.")
     }
+}
+private fun updateLabel(u: UpdateStatus) = when (u.state) {
+    "disabled" -> "꺼짐"
+    "checking" -> "확인하는 중"
+    "current" -> "최신 버전" + (u.checkedAt?.let { " (${ago(it)} 확인)" } ?: "")
+    "downloading" -> "${u.version} 받는 중"
+    "waiting" -> "${u.version} 준비됨, 작업과 접속이 없을 때 설치"
+    "installing" -> "${u.version} 설치 중"
+    "failed" -> "실패: ${u.error.orEmpty()}"
+    else -> "곧 확인"
 }
 @Composable fun Pair2(k: String, v: String) = Row(Modifier.fillMaxWidth()) { Hint(k, Modifier.width(110.dp)); Text(v, style = MaterialTheme.typography.bodyMedium) }
 

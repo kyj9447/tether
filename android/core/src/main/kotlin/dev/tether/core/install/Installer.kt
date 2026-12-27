@@ -1,6 +1,7 @@
 package dev.tether.core.install
 
 import dev.tether.core.model.TetherJson
+import dev.tether.core.model.Version
 import dev.tether.core.model.bool
 import dev.tether.core.model.str
 import dev.tether.core.ssh.SshConnection
@@ -37,6 +38,8 @@ sealed interface InstallOutcome {
     data class Ready(val version: String, val alreadyInstalled: Boolean) : InstallOutcome
     /** 저장소 주소가 없고 번들도 없다. 사용자가 파일을 골라야 한다. */
     data object NeedBundle : InstallOutcome
+    /** 서버가 작업 중이라 지금 버전을 그대로 두었다. 작업이 끝난 뒤 다시 부르면 된다. */
+    data class Deferred(val installed: String) : InstallOutcome
     data class Failed(val step: InstallStep, val code: String, val message: String) : InstallOutcome
 }
 
@@ -56,11 +59,21 @@ class Installer(
 ) {
     private class StepFailure(val step: InstallStep, val code: String, message: String) : Exception(message)
 
+    /** 서버에 더 새 버전이 있으면 [reinstall] 이어도 낮추지 않는다. */
     suspend fun run(reinstall: Boolean = false): InstallOutcome {
+        var before: String? = null
+        fun failed(r: StepFailure): InstallOutcome {
+            val kept = before
+            if (r.code != "busy" || kept == null) return InstallOutcome.Failed(r.step, r.code, r.message ?: "설치 실패")
+            skipFrom(InstallStep.ACTIVATE, "작업이 진행 중이라 $kept 유지")
+            return InstallOutcome.Deferred(kept)
+        }
+        fun newer(installed: String?, target: String) = installed != null && (Version.compare(installed, target) ?: 0) > 0
         try {
             val probe = step(InstallStep.PROBE) { probe() }
             onProgress(StepProgress(InstallStep.PROBE, StepState.OK, "${probe.os} ${probe.arch}" + (probe.installedVersion?.let { ", 설치된 버전 $it" } ?: "")))
             val installed = probe.installedVersion
+            before = installed
             val base = releaseBaseUrl.trim().trimEnd('/')
             if (bundle == null && base.isEmpty()) {
                 if (installed == null || reinstall) return InstallOutcome.NeedBundle
@@ -70,6 +83,10 @@ class Installer(
             if (!reinstall && installed != null && bundle == null && installed == serverVersion) {
                 skipFrom(InstallStep.MANIFEST, "이미 설치됨")
                 return InstallOutcome.Ready(installed, true)
+            }
+            if (bundle == null && newer(installed, serverVersion)) {
+                skipFrom(InstallStep.MANIFEST, "서버에 더 새 버전이 있음")
+                return InstallOutcome.Ready(installed!!, true)
             }
             val target = probe.target ?: throw StepFailure(InstallStep.PROBE, "unsupported", "지원하지 않는 서버입니다: ${probe.os} ${probe.arch} (Linux x86_64, aarch64 만 지원)")
             if (!probe.sha256) throw StepFailure(InstallStep.PROBE, "no_sha256", "서버에 SHA-256 도구가 없습니다.")
@@ -82,6 +99,10 @@ class Installer(
             val manifest = step(InstallStep.SIGNATURE) { verifier.verify(bytes, sig) }
             if (bundle == null && manifest.version != serverVersion) throw StepFailure(InstallStep.SIGNATURE, "version", "요청한 버전과 다른 배포본입니다: ${manifest.version}")
             onProgress(StepProgress(InstallStep.SIGNATURE, StepState.OK, "버전 ${manifest.version}"))
+            if (newer(installed, manifest.version)) {
+                skipFrom(InstallStep.DOWNLOAD, "서버에 더 새 버전이 있음")
+                return InstallOutcome.Ready(installed!!, true)
+            }
             if (!reinstall && installed == manifest.version) {
                 skipFrom(InstallStep.DOWNLOAD, "이미 설치됨")
                 return InstallOutcome.Ready(installed, true)
@@ -92,7 +113,7 @@ class Installer(
                 val r = install(manifest.version, art, "--url", "$base/v${manifest.version}/${art.file}")
                 if (r == null) return InstallOutcome.Ready(manifest.version, false)
                 // 서버가 인터넷에 못 나가는 경우만 앱이 대신 받아 올린다. 무결성 실패는 넘기지 않는다.
-                if (r.code != "download_failed" && r.code != "no_downloader") return InstallOutcome.Failed(r.step, r.code, r.message ?: "설치 실패")
+                if (r.code != "download_failed" && r.code != "no_downloader") return failed(r)
                 onProgress(StepProgress(InstallStep.DOWNLOAD, StepState.RUNNING, "서버가 직접 받지 못해 앱이 받아서 전송합니다."))
             }
             val source = step(InstallStep.DOWNLOAD) {
@@ -110,7 +131,7 @@ class Installer(
             val r = install(manifest.version, art, "--file", remote)
             // 성공했거나 내용이 틀린 파일은 남겨 두지 않는다. 그 외 실패는 다시 시도할 때 재사용한다.
             if (r == null || r.code in setOf("hash_mismatch", "size_mismatch")) runCatching { ssh.removeRemote(remote) }
-            return if (r == null) InstallOutcome.Ready(manifest.version, false) else InstallOutcome.Failed(r.step, r.code, r.message ?: "설치 실패")
+            return if (r == null) InstallOutcome.Ready(manifest.version, false) else failed(r)
         } catch (e: StepFailure) {
             onProgress(StepProgress(e.step, StepState.ERROR, e.message.orEmpty()))
             return InstallOutcome.Failed(e.step, e.code, e.message.orEmpty())

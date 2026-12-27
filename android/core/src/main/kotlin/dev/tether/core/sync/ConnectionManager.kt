@@ -2,6 +2,9 @@ package dev.tether.core.sync
 
 import dev.tether.core.model.Hello
 import dev.tether.core.model.PROTOCOL_VERSION
+import dev.tether.core.model.Version
+import dev.tether.core.model.int
+import dev.tether.core.model.str
 import dev.tether.core.rpc.RpcClient
 import dev.tether.core.rpc.RpcException
 import dev.tether.core.rpc.TetherApi
@@ -25,7 +28,11 @@ import kotlin.random.Random
 const val BRIDGE_COMMAND = "~/.local/share/tether/current/tether bridge"
 
 class NotInstalledException : Exception("서버에 Tether 가 설치되어 있지 않습니다.")
-class UnsupportedProtocolException(message: String) : Exception(message)
+/** 앱이 서버보다 낮아 연결하지 않는다. 앱을 올려야 한다. */
+class AppOutdatedException(val appVersion: String, val serverVersion: String?, val updateUrl: String?) :
+    Exception("앱 $appVersion 이 서버${serverVersion?.let { " $it" }.orEmpty()} 보다 낮아 연결할 수 없습니다. 앱을 업데이트하세요. 서버의 작업은 계속됩니다.")
+/** 서버가 너무 오래되어 이 앱과 말이 통하지 않는다. */
+class ServerOutdatedException(server: String?) : Exception("서버${server?.let { " $it" }.orEmpty()} 가 오래되어 이 앱과 연결할 수 없습니다. 서버를 업데이트하세요.")
 
 class Link(val ssh: SshConnection, val rpc: RpcClient, val api: TetherApi, val hello: Hello) {
     fun close() { rpc.close(); ssh.close() }
@@ -58,7 +65,8 @@ suspend fun openLink(ssh: SshConnection, clientVersion: String, command: String 
     val api = TetherApi(rpc)
     try {
         val hello = api.hello(clientVersion)
-        if (hello.protocol != PROTOCOL_VERSION) throw UnsupportedProtocolException("서버 프로토콜(${hello.protocol})을 이 앱이 지원하지 않습니다.")
+        if (hello.protocol != PROTOCOL_VERSION) throw if (hello.protocol > PROTOCOL_VERSION) AppOutdatedException(clientVersion, hello.serverVersion, null) else ServerOutdatedException(hello.serverVersion)
+        if (Version.lower(clientVersion, hello.serverVersion)) throw AppOutdatedException(clientVersion, hello.serverVersion, null)
         return Link(ssh, rpc, api, hello)
     } catch (e: Throwable) {
         // 채널이 이미 끝났다면 종료 코드가 조금 늦게 도착할 수 있다.
@@ -69,7 +77,12 @@ suspend fun openLink(ssh: SshConnection, clientVersion: String, command: String 
         throw when {
             e is CancellationException -> e
             status == 127 || status == 126 -> NotInstalledException()
-            e is RpcException.Remote && e.kind == "unsupported_protocol" -> UnsupportedProtocolException(e.message ?: "프로토콜 버전이 맞지 않습니다.")
+            e is RpcException.Remote && e.kind in setOf("client_outdated", "unsupported_protocol") -> {
+                val server = e.data.str("server_version")
+                // 부가 정보를 주지 않는 0.1.2 이하 서버는 앱보다 오래된 것이다.
+                if (e.kind == "client_outdated" || (e.data.int("protocol") ?: 0) > PROTOCOL_VERSION) AppOutdatedException(clientVersion, server, e.data.str("update_url"))
+                else ServerOutdatedException(server)
+            }
             status > 0 -> SshException.Protocol("서버 프로그램이 종료되었습니다 (코드 $status). ${err.takeLast(300)}".trim(), e)
             else -> e
         }
@@ -146,6 +159,6 @@ class ConnectionManager(
 
     companion object {
         fun isFatal(e: Throwable) = e is SshException.HostKeyUnknown || e is SshException.HostKeyChanged || e is SshException.AuthFailed ||
-            e is SshException.KeyUnusable || e is SshException.PassphraseNeeded || e is NotInstalledException || e is UnsupportedProtocolException
+            e is SshException.KeyUnusable || e is SshException.PassphraseNeeded || e is NotInstalledException || e is AppOutdatedException || e is ServerOutdatedException
     }
 }

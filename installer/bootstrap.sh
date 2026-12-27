@@ -263,7 +263,7 @@ start_current() {
     if [ "$USE_SYSTEMD" = yes ]; then
         systemctl --user reset-failed tether.service >/dev/null 2>&1
     fi
-    "$SHARE/current/tether" daemon --detach >&2
+    TETHER_INSTALLING=1 "$SHARE/current/tether" daemon --detach >&2
 }
 
 point_current() { # versions 아래 폴더 이름
