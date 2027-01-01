@@ -19,6 +19,8 @@ import kotlinx.coroutines.CancellationException
 
 val LocalApp = staticCompositionLocalOf<AppState> { error("AppState") }
 val LocalNav = staticCompositionLocalOf<Navigator> { error("Navigator") }
+/** 이 화면이 놓인 깊이. 전환 중인 이전 화면은 nav 가 아니라 자기 깊이를 봐야 한다. */
+val LocalDepth = compositionLocalOf { 1 }
 val LocalProfile = compositionLocalOf<ActiveProfile> { error("ActiveProfile") }
 
 fun describe(e: Throwable): String = when (e) {
@@ -47,17 +49,17 @@ class Loaded<T>(initial: T?) {
 @Composable
 fun Page(title: String, back: Boolean = true, actions: @Composable RowScope.() -> Unit = {}, bottom: @Composable () -> Unit = {}, scroll: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
     val nav = LocalNav.current
-    PageFrame(title, if (back && nav.stack.size > 1) ({ nav.back() }) else null, actions, bottom, scroll, content)
+    PageFrame(title, if (back && LocalDepth.current > 1) ({ nav.back() }) else null, actions, bottom, scroll, content)
 }
 
-/** 앱의 두 뿌리. 키는 연결에 속하지 않으므로 따로 관리한다. */
+/** 앱의 뿌리들. 키와 앱 설정은 연결에 속하지 않으므로 따로 둔다. */
 @Composable
 fun RootTabs(current: Screen) {
     val nav = LocalNav.current; val c = Tok.color
     Column(Modifier.background(c.bg)) {
         Hairline()
         Row(Modifier.fillMaxWidth().selectableGroup()) {
-            listOf(Triple(Screen.Connections, "연결", Ico.Server), Triple(Screen.Keys(), "키 관리", Ico.Key)).forEach { (s, name, icon) ->
+            listOf(Triple(Screen.Connections, "연결", Ico.Server), Triple(Screen.Keys(), "키 관리", Ico.Key), Triple(Screen.AppSettings, "설정", Ico.Settings)).forEach { (s, name, icon) ->
                 val on = s == current; val ink = if (on) c.ink else c.faint
                 Row(Modifier.weight(1f).selectable(on, role = Role.Tab) { if (!on) { if (s == Screen.Connections) nav.reset(s) else nav.reset(Screen.Connections, s) } }.heightIn(min = Tok.size.bar), Arrangement.Center, Alignment.CenterVertically) {
                     Icon(icon, null, Modifier.size(Tok.size.icon), tint = ink); Spacer(Modifier.width(Tok.space.md))

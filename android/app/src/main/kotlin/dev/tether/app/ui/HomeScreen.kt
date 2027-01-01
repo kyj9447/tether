@@ -59,9 +59,9 @@ fun ConnBanner(active: ActiveProfile) {
                 }
             }
         }
-        is ConnState.Waiting -> StatusStrip("연결이 끊겼습니다. 서버의 작업은 계속됩니다.", c.error) { active.session.connection.start() }
+        is ConnState.Waiting -> StatusStrip("연결 끊김. 서버 작업은 계속됨", c.error) { active.session.connection.start() }
         is ConnState.Connecting -> if (c.attempt > 1) StatusStrip("다시 연결하는 중…", null, null)
-        ConnState.Offline -> StatusStrip("연결되지 않았습니다.", null) { active.session.connection.start() }
+        ConnState.Offline -> StatusStrip("연결 안 됨", null) { active.session.connection.start() }
         is ConnState.Online -> Unit
     }
 }
@@ -78,9 +78,9 @@ fun VersionNotice(active: ActiveProfile) {
     val nav = LocalNav.current
     val link = (active.session.conn.collectAsStateWithLifecycle().value as? ConnState.Online)?.link ?: return
     if (!serverOutdated(link)) return
-    val text = "서버 ${link.hello.serverVersion} 이 앱 ${BuildConfig.VERSION_NAME} 보다 낮습니다."
-    if (link.canUpdate) Notice("$text 작업이 없을 때 서버가 스스로 업데이트합니다.")
-    else Notice("$text 작업이 끝난 뒤 업데이트하세요.") { SoftButton("서버 업데이트", { nav.go(Screen.Setup()) }, icon = Ico.Download) }
+    val text = "서버 ${link.hello.serverVersion} < 앱 ${BuildConfig.VERSION_NAME}"
+    if (link.canUpdate) Notice("$text\n작업이 없을 때 자동 업데이트")
+    else Notice(text) { SoftButton("서버 업데이트", { nav.go(Screen.Setup()) }, icon = Ico.Download) }
 }
 
 @Composable
@@ -133,7 +133,7 @@ fun HomeScreen() {
                 if (conn is ConnState.Online) syncError?.let { Notice(it, error = true) { SoftButton("다시 읽기", { act.run { session.refreshAll() } }, busy = act.busy) } }
                 ErrorNotice(act)
             }
-            if (projects.isEmpty()) Empty("첫 워크스페이스를 만드세요", "워크스페이스는 서버의 폴더 하나입니다. 모델은 그 폴더에서 파일을 읽고 고칩니다.", "워크스페이스 만들기", conn is ConnState.Online) { nav.go(Screen.EditProject(null)) }
+            if (projects.isEmpty()) Empty("워크스페이스 없음", "", "워크스페이스 만들기", conn is ConnState.Online) { nav.go(Screen.EditProject(null)) }
             else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Tok.space.xxxl)) {
                 groups.forEach { (p, list) ->
                     val open = p.id !in closed
@@ -142,7 +142,7 @@ fun HomeScreen() {
                         // 진행 중인 것은 접지 않는다
                         val shown = if (p.id in all) list else list.take(maxOf(FEW, list.count { it.active }))
                         items(shown, key = { it.id }) { t -> ThreadRow(t, pending.any { it.threadId == t.id && it.state != PendingState.ACCEPTED }, act) { nav.go(Screen.Chat(t.id)) } }
-                        if (list.isEmpty()) item(key = "e${p.id}") { Hint(if (archived) "보관한 세션이 없습니다" else "아직 세션이 없습니다", Modifier.padding(start = Tok.size.indent, bottom = Tok.space.md)) }
+                        if (list.isEmpty()) item(key = "e${p.id}") { Hint(if (archived) "보관한 세션 없음" else "세션 없음", Modifier.padding(start = Tok.size.indent, bottom = Tok.space.md)) }
                         if (shown.size < list.size) item(key = "m${p.id}") { TextBtn({ all = all + p.id }, Modifier.padding(start = Tok.size.indent - Tok.space.lg)) { Text("이전 세션 ${list.size - shown.size}개 더 보기") } }
                     }
                 }
@@ -213,5 +213,5 @@ fun ThreadMenu(t: ThreadInfo, open: Boolean, onDismiss: () -> Unit, act: Action,
         var title by remember { mutableStateOf(t.title.orEmpty()) }
         Confirm("세션 이름", "", "저장", { act.run { session.renameThread(t.id, title.trim()) } }, { rename = false }) { Field("이름", title, { title = it }) }
     }
-    if (remove) Confirm("세션을 지울까요?", "서버에 있는 세션 기록까지 지웁니다. 워크스페이스 파일은 그대로 남습니다.", "삭제", { act.run { session.deleteThread(t.id); onGone() } }, { remove = false }, danger = true)
+    if (remove) Confirm("세션을 지울까요?", "서버의 기록도 삭제. 파일은 유지", "삭제", { act.run { session.deleteThread(t.id); onGone() } }, { remove = false }, danger = true)
 }

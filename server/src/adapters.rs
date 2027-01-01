@@ -58,19 +58,19 @@ fn connection_fields() -> Vec<Field> {
     vec![
         f("api", "enum", "API 형식", "연결", json!("responses"), "엔진이 지원하는 호출 방식")
             .options(&[("responses", "Responses (/v1/responses)"), ("chat_completions", "Chat Completions (/v1/chat/completions)")]),
-        f("auth_secret", "secret", "인증 비밀값", "연결", Value::Null, "Bearer 인증에 쓸 비밀값의 이름. 값 자체는 서버에만 저장됩니다"),
+        f("auth_secret", "secret", "인증 비밀값", "연결", Value::Null, "Bearer 인증에 쓸 비밀값의 이름"),
         f("connect_timeout_ms", "int", "연결 제한 시간(ms)", "시간 제한", json!(5000), "").range(100.0, 120_000.0),
-        f("idle_timeout_ms", "int", "무응답 제한 시간(ms)", "시간 제한", json!(600_000), "이 시간 동안 아무 데이터도 오지 않으면 실패로 봅니다")
+        f("idle_timeout_ms", "int", "무응답 제한 시간(ms)", "시간 제한", json!(600_000), "")
             .range(1000.0, 86_400_000.0),
     ]
 }
 
 fn lifecycle_fields() -> Vec<Field> {
     vec![
-        f("port", "int", "내부 포트", "실행", json!(0), "엔진이 127.0.0.1 에 여는 포트. 0 이면 자동으로 고릅니다").range(0.0, 65535.0).restart(),
-        f("auto_start", "bool", "필요할 때 자동 시작", "실행", json!(true), "대화를 보낼 때 꺼져 있으면 자동으로 시작합니다"),
-        f("idle_stop_s", "int", "유휴 자동 정지(초)", "실행", json!(0), "이 시간 동안 쓰지 않으면 정지합니다. 0 이면 끄지 않습니다").range(0.0, 604_800.0),
-        f("start_timeout_s", "int", "시작 제한 시간(초)", "시간 제한", json!(600), "모델을 읽어 준비될 때까지 기다리는 시간").range(1.0, 7200.0),
+        f("port", "int", "내부 포트", "실행", json!(0), "0 이면 자동").range(0.0, 65535.0).restart(),
+        f("auto_start", "bool", "필요할 때 자동 시작", "실행", json!(true), ""),
+        f("idle_stop_s", "int", "유휴 자동 정지(초)", "실행", json!(0), "0 이면 끄지 않음").range(0.0, 604_800.0),
+        f("start_timeout_s", "int", "시작 제한 시간(초)", "시간 제한", json!(600), "").range(1.0, 7200.0),
     ]
 }
 
@@ -104,21 +104,21 @@ fn slots() -> Field {
 }
 /// 연산 장치. 엔진이 실제로 쓸 수 있는 것만 보여 준다.
 fn device(o: &[(&'static str, &'static str)]) -> Field {
-    f("device", "enum", "연산 장치", "연산", json!(o[0].0), "모델을 계산할 장치").options(o).restart()
+    f("device", "enum", "연산 장치", "연산", json!(o[0].0), "").options(o).restart()
 }
 const GPU: (&str, &str) = ("gpu", "GPU");
 /// 모델에 따라 없을 수도 있는 고정값
 fn extra(key: &'static str, label: &'static str) -> Field {
-    f(key, "fixed", label, "모델", Value::Null, "모델을 받을 때 정해집니다").restart()
+    f(key, "fixed", label, "모델", Value::Null, "").restart()
 }
 fn ctx(default: i64) -> Field {
-    f("context_per_slot", "int", "슬롯당 컨텍스트(토큰)", "컨텍스트", json!(default), "요청 하나가 쓸 수 있는 최대 컨텍스트. 슬롯 수만큼 메모리를 예약합니다")
+    f("context_per_slot", "int", "슬롯당 컨텍스트(토큰)", "컨텍스트", json!(default), "메모리는 슬롯 수만큼 사용")
         .range(1024.0, 16_777_216.0)
         .restart()
 }
 /// 내려받을 때 서버가 채우는 값. 앱은 보여 주기만 한다.
 fn fixed(key: &'static str, label: &'static str) -> Field {
-    f(key, "fixed", label, "모델", Value::Null, "모델을 받을 때 정해집니다").req().restart()
+    f(key, "fixed", label, "모델", Value::Null, "").req().restart()
 }
 
 fn engines() -> Vec<Adapter> {
@@ -139,12 +139,12 @@ fn engines() -> Vec<Adapter> {
                 device(&[("auto", "자동 (GPU 우선, 남는 것은 CPU)"), GPU, ("cpu", "CPU 만")]),
                 slots(),
                 ctx(32768),
-                f("gpu_layers", "int", "GPU 레이어 수", "메모리", json!(-1), "-1 이면 엔진이 남은 메모리에 맞추고, 999 면 전부 GPU 에 올립니다")
+                f("gpu_layers", "int", "GPU 레이어 수", "메모리", json!(-1), "-1 자동, 999 전부 GPU")
                     .range(-1.0, 9999.0)
                     .restart(),
                 f("cache_type_k", "enum", "KV 캐시 K 형식", "메모리", json!("f16"), "").options(CACHE_TYPES).restart(),
                 f("cache_type_v", "enum", "KV 캐시 V 형식", "메모리", json!("f16"), "").options(CACHE_TYPES).restart(),
-                f("extra_args", "string_list", "추가 인자", "고급", json!([]), "llama-server 에 그대로 넘길 인자. 셸을 거치지 않습니다").restart(),
+                f("extra_args", "string_list", "추가 인자", "고급", json!([]), "llama-server 인자").restart(),
             ],
         ),
         engine(
@@ -163,7 +163,7 @@ fn engines() -> Vec<Adapter> {
                 device(&[GPU]),
                 slots(),
                 ctx(65536),
-                f("extra_args", "string_list", "추가 인자", "고급", json!([]), "snowllm 에 그대로 넘길 인자. 셸을 거치지 않습니다").restart(),
+                f("extra_args", "string_list", "추가 인자", "고급", json!([]), "snowllm 인자").restart(),
             ],
         ),
         engine(
@@ -195,14 +195,14 @@ fn media() -> Adapter {
         managed: false,
         media: true,
         test: false,
-        description: "이미지·영상 생성. 대화하는 모델이 도구로 부릅니다",
+        description: "이미지·영상 생성",
         fields: vec![
             fixed("model_dir", "모델 폴더"),
             fixed("checkpoint", "체크포인트"),
             device(&[GPU, ("cpu", "CPU (매우 느림)")]),
-            f("width", "int", "기본 가로(px)", "생성", json!(0), "0 이면 모델에 맞는 크기").range(0.0, 2048.0),
-            f("height", "int", "기본 세로(px)", "생성", json!(0), "0 이면 모델에 맞는 크기").range(0.0, 2048.0),
-            f("steps", "int", "생성 단계", "생성", json!(0), "0 이면 모델의 권장값. 늘리면 느려집니다").range(0.0, 100.0),
+            f("width", "int", "기본 가로(px)", "생성", json!(0), "0 이면 자동").range(0.0, 2048.0),
+            f("height", "int", "기본 세로(px)", "생성", json!(0), "0 이면 자동").range(0.0, 2048.0),
+            f("steps", "int", "생성 단계", "생성", json!(0), "0 이면 권장값").range(0.0, 100.0),
             f("timeout_s", "int", "제한 시간(초)", "시간 제한", json!(3600), "").range(10.0, 86_400.0),
         ],
     }

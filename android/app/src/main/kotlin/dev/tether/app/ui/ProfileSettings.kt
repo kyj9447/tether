@@ -42,7 +42,6 @@ fun ProfileListScreen() {
     val list = doc?.let(ConfigDoc::profiles).orEmpty(); val ids = list.mapNotNull { it.str("id") }
     Page("프로파일", bottom = { DraftBar() }) {
         ConnBanner(active)
-        if (list.isEmpty()) Hint("모델을 설치하면 프로파일이 하나 생깁니다.") else Hint("세션에서 고를 때 이 순서로 보입니다.")
         if (list.isNotEmpty()) ListPanel { list.forEachIndexed { i, p ->
             if (i > 0) Line()
             Row2(p.str("name") ?: ids[i], listOfNotNull(ConfigDoc.modelOf(doc!!, p)?.str("name"), "기본".takeIf { doc.str("default_profile_id") == ids[i] }, "숨김".takeIf { p.bool("hidden") == true }).joinToString(", "), trailing = {
@@ -68,7 +67,7 @@ fun ProfileScreen(id: String) {
     val nav = LocalNav.current; val active = LocalProfile.current; val session = active.session; val doc = currentDoc(active)
     val adapters by session.adapters.collectAsStateWithLifecycle(); val conn by session.conn.collectAsStateWithLifecycle(); val online = conn is ConnState.Online
     val p = doc?.let { ConfigDoc.profile(it, id) }; val m = p?.let { ConfigDoc.modelOf(doc, it) }
-    if (p == null || m == null) { Page("프로파일") { Hint("삭제된 프로파일입니다.") }; return }
+    if (p == null || m == null) { Page("프로파일") { Hint("삭제된 프로파일") }; return }
     val adapter = adapters.firstOrNull { it.id == m.str("engine") }; val media = adapter?.media == true
     val at = "/profiles/${doc.objects("profiles").indexOf(p)}"; val under = "/models/${doc.objects("models").indexOf(m)}"
     val check = rememberLoaded(doc, online) { delay(600); if (online) session.requireApi().validate(doc) else null }
@@ -81,7 +80,7 @@ fun ProfileScreen(id: String) {
         ConnBanner(active)
         Hint("${m.str("name")}, ${adapter?.name ?: m.str("engine").orEmpty()}")
         if (!media) RunPanel(id, p, m)
-        Field("별명", p.str("name").orEmpty(), { set("name", JsonPrimitive(it)) }, error = err("name"), help = if (media) "이미지 도구에서 이 이름으로 고릅니다." else "세션과 서브에이전트에서 이 이름으로 고릅니다.")
+        Field("별명", p.str("name").orEmpty(), { set("name", JsonPrimitive(it)) }, error = err("name"))
         if (!media) Toggle("기본 프로파일", doc.str("default_profile_id") == id, { if (it) active.draft.edit { d -> ConfigDoc.setDefault(d, id) } })
 
         val own = p.obj("settings"); val merged = ConfigDoc.settings(doc, p)
@@ -91,16 +90,15 @@ fun ProfileScreen(id: String) {
                 AdapterForm.check(f, merged) ?: (AdapterForm.issuesAt(issues, "$at/settings/${f.key}") + AdapterForm.issuesAt(issues, "$under/settings/${f.key}")).firstOrNull()?.message,
                 m.int("max_context")?.takeIf { f.key == "context_per_slot" }?.let { "이 모델의 최대 ${tokens(it)}" }) { set("settings", it) } } }
         }
-        if (adapter == null) Notice("서버가 이 백엔드의 설정을 설명하지 않아 고칠 수 없습니다.") else fields(adapter) { it.group in MAIN_GROUPS }
+        if (adapter == null) Notice("이 백엔드는 설정을 바꿀 수 없음") else fields(adapter) { it.group in MAIN_GROUPS }
         if (!media) {
             Row(horizontalArrangement = Arrangement.spacedBy(Tok.space.md)) {
                 NumberField("자동 압축 시점 (토큰)", p["compact_at"], Modifier.weight(1f), error = err("compact_at")) { set("compact_at", it) }
                 NumberField("최대 출력 (토큰)", p["max_output_tokens"], Modifier.weight(1f), error = err("max_output_tokens")) { set("max_output_tokens", it) }
             }
-            Hint("대화가 압축 시점을 넘으면 앞부분을 요약해 컨텍스트를 비웁니다.")
             val levels = m.objects("thinking"); val allowed = p.strings("thinking")
             Label("허용 thinking")
-            if (levels.size < 2) Hint("이 모델은 thinking 을 조절할 수 없습니다.")
+            if (levels.size < 2) Hint("thinking 조절 미지원")
             else {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(Tok.space.md)) { levels.forEach { l ->
                     val t = l.str("id")!!; val on = t in allowed
@@ -119,20 +117,20 @@ fun ProfileScreen(id: String) {
         SoftButton(if (more) "고급 설정 접기" else "고급 설정", { more = !more }, Modifier.fillMaxWidth(), if (more) Ico.Up else Ico.Down)
         if (more) {
             if (!media) {
-                Toggle("목록에서 숨기기", p.bool("hidden") == true, { set("hidden", JsonPrimitive(it)) }, "이미 쓰고 있는 세션에서는 계속 쓸 수 있습니다.")
+                Toggle("목록에서 숨기기", p.bool("hidden") == true, { set("hidden", JsonPrimitive(it)) })
                 val s = p.obj("sampling")
                 Row(horizontalArrangement = Arrangement.spacedBy(Tok.space.md)) {
                     NumberField("temperature", s["temperature"], Modifier.weight(1f), decimal = true, help = "비우면 기본값", error = err("sampling/temperature")) { set("sampling", s.with("temperature", it)) }
                     NumberField("top_p", s["top_p"], Modifier.weight(1f), decimal = true, help = "비우면 기본값", error = err("sampling/top_p")) { set("sampling", s.with("top_p", it)) }
                 }
-                Field("지침", p.str("instructions").orEmpty(), { set("instructions", JsonPrimitive(it)) }, lines = 3, maxLines = 10, help = "이 프로파일을 쓰는 모든 세션에 함께 전달합니다.")
+                Field("지침", p.str("instructions").orEmpty(), { set("instructions", JsonPrimitive(it)) }, lines = 3, maxLines = 10)
             }
             if (adapter != null) fields(adapter) { it.group !in MAIN_GROUPS }
         }
         val shown = setOf("name", "compact_at", "max_output_tokens", "default_thinking", "sampling/temperature", "sampling/top_p").map { "$at/$it" }
         IssueList(mine.filter { i -> i.path !in shown && adapter?.fields.orEmpty().none { i.path.startsWith("$at/settings/${it.key}") } || !i.isError && i.path in shown }, doc)
     }
-    if (remove) Confirm("프로파일을 지울까요?", "모델과 다른 프로파일은 그대로 남습니다. 검토 후 적용하기 전까지는 서버에 반영되지 않습니다.", "삭제", { nav.back(); active.draft.edit { ConfigDoc.removeProfile(it, id) } }, { remove = false }, danger = true)
+    if (remove) Confirm("프로파일을 지울까요?", "모델은 유지. 적용해야 서버에 반영", "삭제", { nav.back(); active.draft.edit { ConfigDoc.removeProfile(it, id) } }, { remove = false }, danger = true)
 }
 
 /** 적용된 설정으로 켜고 끄고 시험한다. */
@@ -143,19 +141,19 @@ private fun RunPanel(id: String, p: JsonObject, m: JsonObject) {
     val st = status.value?.firstOrNull { it.id == id }; val applied = server?.document?.let { ConfigDoc.profile(it, id) }
     var result by remember { mutableStateOf<TestResult?>(null) }; var stopBusy by remember { mutableStateOf(false) }; var logs by remember { mutableStateOf(false) }
     fun stop(force: Boolean) = act.run { try { session.requireApi().stopProfile(id, force) } catch (e: RpcException.Remote) { if (e.kind == "busy") stopBusy = true else throw e }; status.reload() }
-    if (applied == null) { Hint("적용하면 켜고 시험할 수 있습니다."); return }
+    if (applied == null) { Hint("적용 후 사용 가능"); return }
     Panel {
         val running = st?.state in listOf("ready", "starting")
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(stateLabel(st?.state), style = Tok.text.subhead)
-                Hint(listOfNotNull(st?.since?.takeIf { it > 0 }?.let { ago(it) }, st?.activeTurns?.takeIf { it > 0 }?.let { "작업 ${it}개 진행 중" }).joinToString(", ").ifEmpty { "대화를 보내면 자동으로 켜집니다" })
+                Hint(listOfNotNull(st?.since?.takeIf { it > 0 }?.let { ago(it) }, st?.activeTurns?.takeIf { it > 0 }?.let { "작업 ${it}개 진행 중" }).joinToString(", ").ifEmpty { "대화 시 자동 시작" })
             }
             if (running) SoftButton("중지", { stop(false) }, enabled = online && !act.busy)
             else SoftButton("시작", { act.run { session.requireApi().startProfile(id); status.reload() } }, enabled = online, busy = act.busy)
         }
-        if (applied != p || ConfigDoc.model(server!!.document, m.str("id")) != m) Hint("바꾼 설정은 적용한 뒤에 쓰입니다.")
-        else if (server?.pendingRestart.orEmpty().contains(id)) Hint("껐다 켜야 적용되는 변경이 있습니다.")
+        if (applied != p || ConfigDoc.model(server!!.document, m.str("id")) != m) Hint("적용 안 된 변경 있음")
+        else if (server?.pendingRestart.orEmpty().contains(id)) Hint("재시작 필요")
         st?.error?.let { Notice(it, error = true) }; ErrorNotice(act)
         Row(horizontalArrangement = Arrangement.spacedBy(Tok.space.md)) {
             TextBtn({ test.run {
@@ -176,11 +174,11 @@ private fun RunPanel(id: String, p: JsonObject, m: JsonObject) {
         if (logs) {
             val l = rememberLoaded(id) { session.requireApi().profileLogs(id) }
             l.error?.let { Notice(it, error = true) }
-            l.value?.let { v -> if (v.isEmpty()) Hint("로그가 없습니다.") else SelectionContainer { CodeBox(v.takeLast(200).joinToString("\n") { it.take(1000) }, wrap = false) } }
+            l.value?.let { v -> if (v.isEmpty()) Hint("로그 없음") else SelectionContainer { CodeBox(v.takeLast(200).joinToString("\n") { it.take(1000) }, wrap = false) } }
             TextBtn({ l.reload() }) { Text("새로 고침") }
         }
     }
-    if (stopBusy) Confirm("진행 중인 작업이 있습니다", "중지하면 진행 중인 작업이 실패합니다.", "강제 중지", { stop(true) }, { stopBusy = false }, danger = true)
+    if (stopBusy) Confirm("진행 중인 작업이 있습니다", "중지하면 작업이 실패합니다.", "강제 중지", { stop(true) }, { stopBusy = false }, danger = true)
 }
 
 /** 서버가 알려 준 설명으로 그리는 입력칸. 값은 [merged] 에서 읽고 바꾼 것만 [own] 에 쓴다. */

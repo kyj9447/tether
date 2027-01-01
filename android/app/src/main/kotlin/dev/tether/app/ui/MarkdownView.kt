@@ -26,7 +26,7 @@ const val MAX_INLINE_CODE_LINES = 200
 
 @Composable
 fun annotated(spans: List<MdSpan>): AnnotatedString {
-    val link = Tok.color.fill; val codeBg = Tok.color.bubble
+    val link = Tok.color.link; val codeBg = Tok.color.bubble
     return remember(spans, link, codeBg) {
         buildAnnotatedString {
             for (s in spans) {

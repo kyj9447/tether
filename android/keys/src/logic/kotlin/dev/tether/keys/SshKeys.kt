@@ -28,9 +28,9 @@ sealed interface KeyImportResult {
 }
 
 enum class KeyKind(val id: String, val label: String, val detail: String) {
-    ED25519("ed25519", "Ed25519", "권장. 짧고 빠르며 안전합니다."),
-    ECDSA_P256("ecdsa-p256", "ECDSA P-256", "Ed25519 를 지원하지 않는 서버용."),
-    RSA_4096("rsa-4096", "RSA 4096", "아주 오래된 서버용. 만드는 데 시간이 걸립니다."),
+    ED25519("ed25519", "Ed25519", "권장"),
+    ECDSA_P256("ecdsa-p256", "ECDSA P-256", "Ed25519 미지원 서버용"),
+    RSA_4096("rsa-4096", "RSA 4096", "아주 오래된 서버용"),
 }
 
 object SshKeys {

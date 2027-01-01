@@ -10,6 +10,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import dev.tether.design.ThemeChoice
+import dev.tether.design.ThemeMode
 import dev.tether.app.data.*
 import dev.tether.core.image.LinkImageRemote
 import dev.tether.core.image.RemoteImages
@@ -57,7 +59,7 @@ data class ProfileForm(val id: String? = null, val name: String = "", val host: 
         cloudflare && ('.' !in host || host.any { it == '/' || it == ':' }) -> "Cloudflare Tunnel 의 호스트 이름만 입력하세요. 예: ssh.example.com"
         !cloudflare && (port.toIntOrNull() ?: 0) !in 1..65535 -> "포트는 1~65535 사이의 숫자입니다."
         user.isBlank() || user.any { it.isWhitespace() || it == '@' } -> "사용자 이름을 입력하세요."
-        keyId == null -> "SSH 키를 고르세요. 키는 키 관리에서 만들거나 가져옵니다."
+        keyId == null -> "SSH 키를 고르세요."
         else -> null
     }
 }
@@ -68,6 +70,9 @@ class AppState(val context: Context, private val db: AppDb, box: SecretBox, val 
     val profiles = ProfileRepo(db)
     val registrar = RemoteKeyRegistrar(connector, keys)
     private val prefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
+    /** 앱의 색. 연결에 속하지 않는다. */
+    var theme by mutableStateOf(ThemeChoice(runCatching { ThemeMode.valueOf(prefs.getString("theme", "")!!) }.getOrDefault(ThemeMode.SYSTEM), prefs.getInt("theme_main", 0), prefs.getInt("theme_sub", 0)))
+        private set
     private val _active = MutableStateFlow<ActiveProfile?>(null)
     val active: StateFlow<ActiveProfile?> = _active
     var form by mutableStateOf(ProfileForm())
@@ -79,6 +84,11 @@ class AppState(val context: Context, private val db: AppDb, box: SecretBox, val 
         val id = prefs.getString("profile", null)
         (profiles.get(id) ?: profiles.profiles.value.firstOrNull())?.let { activate(it.id) }
         form = newForm()
+    }
+
+    fun chooseTheme(t: ThemeChoice) {
+        theme = t
+        prefs.edit().putString("theme", t.mode.name).putInt("theme_main", t.main).putInt("theme_sub", t.sub).apply()
     }
 
     /** 새 연결의 첫 값. 쓰던 키가 있으면 골라 둔다: 지금 연결의 키, 다른 연결의 키, 마지막에 만든 키 순서. */
@@ -338,7 +348,7 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
             val status = link.api.status()
             val models = ConfigDoc.models(active.session.refreshConfig(link.api).document).size
             _state.update { it.copy(selfTest = it.selfTest.copy(state = StepState.OK, message = "메모리 ${status.memory?.available?.let { n -> "${n shr 30} GB 사용 가능" } ?: "확인 안 됨"}")) }
-            val note = (listOfNotNull("서버가 작업 중이라 버전을 바꾸지 않고 연결했습니다. 작업은 그대로 이어집니다.".takeIf { deferred }) + status.warnings).joinToString("\n").ifBlank { null }
+            val note = (listOfNotNull("작업 중이라 서버 업데이트는 미룸".takeIf { deferred }) + status.warnings).joinToString("\n").ifBlank { null }
             active.profile?.let { app.profiles.save(it.copy(setupDone = true)) }
             _state.update { it.copy(phase = SetupPhase.Done(version, note, models)) }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {

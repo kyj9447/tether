@@ -80,7 +80,7 @@ fun MonitorScreen() {
         m.npu?.let { n -> Usage("NPU", n.name, samples.map { it.npu?.percent }) }
         Label("실행 중인 모델")
         val live = m.instances.filter { it.state != "stopped" && it.state != "failed" }
-        if (live.isEmpty() && m.media == null) Hint("켜져 있는 모델이 없습니다.")
+        if (live.isEmpty() && m.media == null) Hint("켜진 모델 없음")
         live.forEach { InstancePanel(it) }
         m.media?.let { Panel { Text("이미지·영상 생성 중", style = Tok.text.subhead); Pair2("메모리", bytes(it.memory)) } }
         m.disk?.let { Hint("저장 공간 ${bytes(it.free)} 남음 / ${bytes(it.total)}") }
@@ -94,7 +94,7 @@ private fun InstancePanel(i: MonitorInstance) = Panel {
         Hint(if (i.activeTurns > 0) "작업 ${i.activeTurns}개" else stateLabel(i.state))
     }
     val mem = i.memory; val about = if (mem.measured && mem.splitMeasured) "" else "약 "
-    if (mem.total == null) Hint("메모리를 알 수 없습니다.")
+    if (mem.total == null) Hint("메모리 정보 없음")
     else {
         Pair2("모델", mem.model?.let { about + bytes(it) } ?: "알 수 없음"); Pair2("KV 캐시", mem.kv?.let { about + bytes(it) } ?: "알 수 없음")
         mem.other?.takeIf { it > 0 }?.let { Pair2("그 밖", bytes(it)) }
@@ -123,7 +123,7 @@ private fun MemoryPanel(m: Monitor) {
         }
         Hairline()
         Row { Text("Tether 합계", Modifier.weight(1f), style = Tok.text.subhead); Text(bytes(s.tether), style = Tok.text.subhead) }
-        if (s.estimated) Hint("백엔드가 나눠 알려 주지 않아 모델과 KV 캐시는 계산한 값입니다.")
+        if (s.estimated) Hint("모델과 KV 캐시는 추정값")
     }
 }
 

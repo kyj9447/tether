@@ -67,7 +67,7 @@ fun keyLine(k: KeyInfo) = algorithmLabel(k.algorithm) + (if (k.generated) ", 이
 private fun KeyList(h: KeysHost) {
     val keys by h.keys.keys.collectAsStateWithLifecycle()
     PageFrame("키 관리", if (h.backFromList) h.back else null, bottom = { if (!h.backFromList) h.tabs() }) {
-        if (keys.isEmpty()) Hint("저장된 키가 없습니다. 새로 만들거나 이미 서버에 등록된 키를 가져오세요.")
+        if (keys.isEmpty()) Hint("저장된 키 없음")
         ListPanel {
             keys.forEach { k ->
                 val n = h.uses.count { it.keyId == k.id }
@@ -77,7 +77,6 @@ private fun KeyList(h: KeysHost) {
             Row2("새 키 만들기", icon = Ico.Add) { h.go(KeysRoute.New) }; Line()
             Row2("기존 키 가져오기", icon = Ico.Download) { h.go(KeysRoute.Import) }
         }
-        Hint("개인키는 Android Keystore 로 암호화해 이 휴대폰에만 저장하며, 꺼내 보거나 내보낼 수 없습니다.")
     }
 }
 
@@ -87,7 +86,7 @@ private fun KeyDetail(id: String, h: KeysHost) {
     val context = ctx(); val act = rememberAction()
     val keys by h.keys.keys.collectAsStateWithLifecycle()
     var rename by remember { mutableStateOf(false) }; var remove by remember { mutableStateOf(false) }
-    val k = keys.firstOrNull { it.id == id } ?: run { PageFrame("키", h.back) { Hint("삭제된 키입니다.") }; return }
+    val k = keys.firstOrNull { it.id == id } ?: run { PageFrame("키", h.back) { Hint("삭제된 키") }; return }
     val users = h.uses.filter { it.keyId == id }
     PageFrame(k.name, h.back) {
         ErrorNotice(act)
@@ -102,10 +101,10 @@ private fun KeyDetail(id: String, h: KeysHost) {
             SoftButton("복사", { copyText(context, k.publicKeyLine) }, icon = Ico.Copy); SoftButton("공유", { shareText(context, k.publicKeyLine) }, icon = Ico.Share)
         }
         Label("사용하는 연결")
-        if (users.isEmpty()) Hint("없습니다.") else ListPanel { users.forEachIndexed { i, p -> if (i > 0) Line(); Row2(p.name, p.address.takeIf { it != p.name }) } }
+        if (users.isEmpty()) Hint("없음") else ListPanel { users.forEachIndexed { i, p -> if (i > 0) Line(); Row2(p.name, p.address.takeIf { it != p.name }) } }
         Label("관리")
         ListPanel {
-            Row2("서버에 등록", "등록 명령을 보거나, 이미 접속되는 서버에 바로 등록합니다") { h.go(KeysRoute.Register(id)) }; Line()
+            Row2("서버에 등록", null) { h.go(KeysRoute.Register(id)) }; Line()
             Row2("이름 바꾸기") { rename = true }; Line()
             Row2("키 삭제") { remove = true }
         }
@@ -115,8 +114,8 @@ private fun KeyDetail(id: String, h: KeysHost) {
         Confirm("키 이름 바꾸기", "", "저장", { act.run { h.keys.rename(id, name, k.comment) } }, { rename = false }) { Field("이름", name, { name = it }) }
     }
     if (remove) {
-        if (users.isNotEmpty()) Confirm("사용 중인 키입니다", "다음 연결이 이 키로 접속합니다.\n\n${users.joinToString("\n") { "• ${it.name} (${it.address})" }}\n\n먼저 연결 편집에서 다른 키를 고르거나 연결을 지우세요.", "확인", {}, { remove = false }, cancel = null)
-        else Confirm("'${k.name}' 키를 지울까요?", "지운 개인키는 되살릴 수 없습니다. 서버에 등록된 공개키는 그대로 남습니다.", "삭제", { act.run { h.keys.delete(id); h.back() } }, { remove = false }, danger = true)
+        if (users.isNotEmpty()) Confirm("사용 중인 키입니다", "${users.joinToString("\n") { "• ${it.name} (${it.address})" }}\n\n연결 편집에서 먼저 다른 키를 고르세요.", "확인", {}, { remove = false }, cancel = null)
+        else Confirm("'${k.name}' 키를 지울까요?", "되살릴 수 없습니다. 서버의 공개키는 유지", "삭제", { act.run { h.keys.delete(id); h.back() } }, { remove = false }, danger = true)
     }
 }
 
@@ -136,14 +135,13 @@ private fun NewKey(h: KeysHost) {
                 }
             }
         }
-        Field("키 이름", name, { name = it }, placeholder = "내 키", help = "이 휴대폰에서만 보입니다.")
-        Field("공개키 주석", comment, { comment = it }, help = "서버의 authorized_keys 에 남는 메모입니다. 나중에 바꿀 수 있습니다.")
+        Field("키 이름", name, { name = it }, placeholder = "내 키")
+        Field("공개키 주석", comment, { comment = it })
         ErrorNotice(act)
         BigButton(if (act.busy) "만드는 중…" else "키 만들기", { act.run {
             val k = h.keys.generate(kind, name, comment)
             h.replace(KeysRoute.Register(k.id))
         } }, busy = act.busy)
-        Hint("키는 이 휴대폰에서 만들어지고 개인키는 밖으로 나가지 않습니다.")
     }
 }
 
@@ -184,14 +182,13 @@ private fun ImportKey(h: KeysHost) {
     LaunchedEffect(file) { file?.let { submit(it.second, it.first) } }
 
     PageFrame("기존 키 가져오기", h.back) {
-        Text("서버에 이미 등록해 둔 개인키를 가져옵니다. OpenSSH 형식의 Ed25519, ECDSA, RSA 키를 지원합니다.", style = Tok.text.note, color = Tok.color.sub)
         Field("키 이름 (선택)", name, { name = it }, placeholder = "가져온 키")
         SoftButton(file?.first ?: "파일에서 고르기", { picker.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), Ico.Folder, enabled = !act.busy)
         if (file == null) Field("또는 붙여넣기", text, { text = it; needPass = false; problem = null }, lines = 5, maxLines = 8, code = true, secret = true, placeholder = "-----BEGIN OPENSSH PRIVATE KEY-----")
         else TextBtn({ file = null; needPass = false; problem = null }) { Text("파일 대신 붙여넣기") }
         if (needPass) {
-            Field("키 암호", pass, { pass = it }, secret = true, mask = PasswordVisualTransformation(), help = "이 휴대폰에서 키를 푸는 데만 쓰며 서버로 보내지 않습니다.")
-            Toggle("키 암호 저장", savePass, { savePass = it }, "끄면 앱을 새로 켤 때마다 묻습니다. 저장할 때는 키와 같이 암호화합니다.")
+            Field("키 암호", pass, { pass = it }, secret = true, mask = PasswordVisualTransformation())
+            Toggle("키 암호 저장", savePass, { savePass = it }, "끄면 앱을 켤 때마다 입력")
         }
         problem?.let { Notice(it, error = true) }
         ErrorNotice(act)
@@ -205,7 +202,7 @@ private fun RegisterKey(keyId: String, h: KeysHost) {
     val context = ctx(); val act = rememberAction()
     val keys by h.keys.keys.collectAsStateWithLifecycle()
     val key = keys.firstOrNull { it.id == keyId }
-    if (key == null) { PageFrame("공개키 등록", h.back) { Hint("삭제된 키입니다.") }; return }
+    if (key == null) { PageFrame("공개키 등록", h.back) { Hint("삭제된 키") }; return }
     var comment by remember(keyId) { mutableStateOf(key.comment) }
     val line = SshKeys.withComment(key.publicKeyLine, comment)
     val command = remember(line) { KeyRegistration.command(line) }
@@ -228,13 +225,12 @@ private fun RegisterKey(keyId: String, h: KeysHost) {
         }
         Panel {
             Text("서버에서 실행할 명령", style = Tok.text.subhead)
-            Hint("접속할 계정으로 서버에 로그인해 한 번 실행하세요. 여러 번 실행해도 한 줄만 추가되고 기존 키는 그대로 둡니다.")
+            Hint("접속할 계정으로 한 번 실행")
             SelectionContainer { CodeBox(command) }
             SoftButton("명령 복사", { copyText(context, command) }, icon = Ico.Copy)
         }
         if (others.isNotEmpty()) Panel {
             Text("이미 접속되는 서버에 바로 등록", style = Tok.text.subhead)
-            Hint("기존 키로 접속해 이 공개키를 추가하고, 새 키로 로그인되는지 확인합니다.")
             others.forEach { p -> SoftButton("${p.name} (${p.address})", { target = p }, Modifier.fillMaxWidth(), enabled = !act.busy) }
             if (act.busy) Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(Tok.space.md)); Hint(progress.orEmpty()) }
             ErrorNotice(act)
@@ -242,7 +238,7 @@ private fun RegisterKey(keyId: String, h: KeysHost) {
                 val view = remember { BringIntoViewRequester() }
                 LaunchedEffect(p, o) { withFrameNanos {}; view.bringIntoView() }
                 Box(Modifier.bringIntoViewRequester(view)) {
-                Notice((if (o == KeyRegistration.Outcome.ADDED) "등록했고 새 키로 로그인되는 것까지 확인했습니다." else "이미 등록되어 있고 이 키로 로그인됩니다.") + "\n'${p.name}' 연결을 이 키로 바꾸려면 연결 편집에서 고르세요. 기존 공개키는 서버에 그대로 남습니다.")
+                Notice((if (o == KeyRegistration.Outcome.ADDED) "등록 완료, 로그인 확인됨" else "이미 등록됨, 로그인 확인됨") + "\n이 키를 쓰려면 '${p.name}' 연결 편집에서 선택")
                 }
             }
         }
@@ -257,7 +253,7 @@ private fun RegisterKey(keyId: String, h: KeysHost) {
             }
         }, { target = null }) {
             Text("계정: ${p.address}"); Text("추가할 공개키:"); Text(key.fingerprint, style = Tok.text.code)
-            Hint("~/.ssh/authorized_keys 끝에 한 줄을 추가합니다. 기존 줄은 지우거나 고치지 않습니다.")
+            Hint("~/.ssh/authorized_keys 에 한 줄 추가. 기존 키는 유지")
         }
     }
 }

@@ -25,6 +25,13 @@ class TokensTest {
     @Test fun `글자는 바탕에서 읽힌다`() {
         fun lum(c: androidx.compose.ui.graphics.Color) = listOf(c.red, c.green, c.blue).map { if (it <= .04045f) it / 12.92 else Math.pow((it + .055) / 1.055, 2.4) }.let { .2126 * it[0] + .7152 * it[1] + .0722 * it[2] }
         fun ratio(a: androidx.compose.ui.graphics.Color, b: androidx.compose.ui.graphics.Color) = listOf(lum(a), lum(b)).sortedDescending().let { (it[0] + .05) / (it[1] + .05) }
+        val steps = listOf(0, 64, 110, 128, 150, 200, 255); val some = steps.flatMap { r -> steps.flatMap { g -> steps.map { b -> androidx.compose.ui.graphics.Color(r, g, b) } } }
+        for ((i, sub) in some.withIndex()) for (main in listOf(sub, some[(i * 37) % some.size])) {
+            val t = customTokens(main, sub); val at = "$main / $sub"
+            for (bg in listOf(t.bg, t.sheet, t.panel, t.bubble)) for (ink in listOf(t.ink, t.sub, t.faint, t.error, t.link)) assertTrue("$at $ink ${ratio(ink, bg)}", ratio(ink, bg) >= 4.2)
+            assertTrue(at, ratio(t.onFill, t.fill) >= 4.5); assertTrue(at, ratio(t.fill, t.bg) >= 1.3); assertTrue(at, ratio(t.onError, t.error) >= 4.5)
+            assertTrue(at, ratio(t.addInk, t.addBg) >= 4.2); assertTrue(at, ratio(t.removeInk, t.removeBg) >= 4.2)
+        }
         for (t in listOf(LightTokens, DarkTokens)) {
             for (bg in listOf(t.bg, t.sheet, t.panel)) for (ink in listOf(t.ink, t.sub, t.faint, t.error)) assertTrue("${t.dark} $ink / $bg = ${ratio(ink, bg)}", ratio(ink, bg) >= 4.2)
             assertTrue(ratio(t.onFill, t.fill) >= 7); assertTrue(ratio(t.addInk, t.addBg) >= 4.5); assertTrue(ratio(t.removeInk, t.removeBg) >= 4.5)

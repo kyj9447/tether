@@ -37,17 +37,17 @@ fun SetupScreen(reinstall: Boolean) {
         active.profile?.let { Hint(if (it.address.startsWith(it.name)) it.address else "${it.name}, ${it.address}") }
         when (val p = s.phase) {
             is SetupPhase.ConfirmHost -> Panel(accent = Tok.color.ink) {
-                Text("처음 접속하는 서버입니다", style = Tok.text.heading)
-                Text("아래 지문이 서버의 것과 같은지 확인하세요. 확인하면 이 키를 고정하고, 나중에 바뀌면 접속을 차단합니다.", style = Tok.text.note)
+                Text("처음 접속하는 서버", style = Tok.text.heading)
+                Text("지문이 서버와 같은지 확인하세요.", style = Tok.text.note)
                 Text("${algorithmLabel(p.key.type)}\n${p.key.fingerprint}", style = Tok.text.code)
-                Hint("서버에서 확인: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub")
+                Hint("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub")
                 BigButton("지문이 맞습니다", { active.setup.confirmHost(p.key) })
                 TextBtn({ active.setup.cancel(); nav.back() }) { Text("취소") }
             }
             is SetupPhase.NeedPassphrase -> PassphrasePanel(p.keyId) { active.setup.start(reinstall) }
             is SetupPhase.NeedBundle -> Panel {
-                Text("설치 파일이 필요합니다", style = Tok.text.heading)
-                Text("이 앱에는 아직 배포 저장소 주소가 없습니다. 배포 묶음의 파일들(manifest.json, manifest.json.sig, tether-…)을 함께 고르거나, 이들을 담은 zip 하나를 고르세요. 서명을 확인한 뒤 SFTP 로 올립니다.", style = Tok.text.note)
+                Text("설치 파일 필요", style = Tok.text.heading)
+                Text("manifest.json, manifest.json.sig, tether-… 또는 이를 담은 zip", style = Tok.text.note)
                 ErrorNotice(act)
                 BigButton("설치 파일 고르기", { picker.launch(arrayOf("*/*")) }, busy = act.busy)
             }
@@ -55,8 +55,8 @@ fun SetupScreen(reinstall: Boolean) {
                 active.profile?.let { pr -> nav.go(Screen.Keys(KeysRoute.Register(pr.keyId))) }
             })
             is SetupPhase.Done -> Panel(accent = Tok.color.ink) {
-                Text("준비가 끝났습니다", style = Tok.text.heading)
-                Text(if (p.models > 0) "서버 ${p.version} 이 실행 중입니다. 바로 대화를 시작할 수 있습니다." else "서버 ${p.version} 이 실행 중입니다. 다음은 이 서버에 맞는 백엔드를 고르고, 거기에 모델을 설치하는 단계입니다.", style = Tok.text.note)
+                Text("준비 완료", style = Tok.text.heading)
+                Text(if (p.models > 0) "서버 ${p.version}" else "서버 ${p.version}. 백엔드와 모델 설치 필요", style = Tok.text.note)
                 p.note?.let { Hint(it) }
                 if (p.models == 0) BigButton("백엔드 추가", { active.setup.cancel(); nav.reset(Screen.Connections, Screen.Home, Screen.Settings, Screen.AddBackend) })
                 TextBtn({ active.setup.cancel(); nav.reset(Screen.Connections, Screen.Home) }, Modifier.fillMaxWidth()) { Text("워크스페이스로") }
@@ -81,9 +81,9 @@ private fun FailedPanel(p: SetupPhase.Failed, onRetry: () -> Unit, onPick: () ->
     Panel(accent = Tok.color.error) {
         Text(when { changed != null -> "호스트 키가 바뀌어 차단했습니다"; p.cause is SshException.AuthFailed -> "공개키가 등록되지 않은 것 같습니다"; p.cause is AppOutdatedException -> "앱을 업데이트해야 합니다"; else -> "진행하지 못했습니다" }, color = Tok.color.error, style = Tok.text.heading)
         if (changed != null) {
-            Text("서버를 다시 설치한 적이 없다면 누군가 연결을 가로채는 것일 수 있습니다. 이유를 확인하기 전에는 접속하지 마세요.", style = Tok.text.note)
+            Text("서버를 다시 설치한 적이 없다면 접속하지 마세요. 누군가 연결을 가로채는 것일 수 있습니다.", style = Tok.text.note)
             Text("고정: ${changed.pinned.fingerprint}\n지금: ${changed.presented.fingerprint}", style = Tok.text.code)
-            Hint("바뀐 것이 확실하면 연결 편집에서 고정을 해제할 수 있습니다.")
+            Hint("고정 해제: 연결 편집")
             SoftButton("연결 편집", onEdit)
         } else {
             Text(p.message, style = Tok.text.note)
@@ -94,7 +94,6 @@ private fun FailedPanel(p: SetupPhase.Failed, onRetry: () -> Unit, onPick: () ->
                 if (p.cause is SshException) SoftButton("연결 편집", onEdit)
                 if (p.code == "missing" || p.code == "no_artifact" || p.code == "error" || p.code == "size") SoftButton("다른 파일", onPick)
             }
-            if (p.code != null) Hint("끝난 단계는 건너뛰고 이어서 진행합니다.")
         }
     }
 }
@@ -105,7 +104,7 @@ fun PassphrasePanel(keyId: String, onUnlocked: () -> Unit) {
     var pass by remember { mutableStateOf("") }
     Panel {
         Text("'${app.keys.get(keyId)?.name}' 키의 암호", style = Tok.text.heading)
-        Field("키 암호", pass, { pass = it }, secret = true, mask = PasswordVisualTransformation(), help = "키를 푸는 데만 쓰며 서버로 보내지 않습니다.")
+        Field("키 암호", pass, { pass = it }, secret = true, mask = PasswordVisualTransformation())
         ErrorNotice(act)
         BigButton("잠금 해제", { act.run { if (app.keys.unlock(keyId, pass)) { pass = ""; onUnlocked() } else throw IllegalArgumentException("키 암호가 맞지 않습니다.") } }, enabled = pass.isNotEmpty(), busy = act.busy)
     }

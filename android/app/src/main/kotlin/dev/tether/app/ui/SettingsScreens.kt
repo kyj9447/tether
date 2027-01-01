@@ -31,7 +31,7 @@ fun DraftBar() {
     if (draft != null) Column {
         Hairline()
         Row(Modifier.fillMaxWidth().padding(horizontal = Tok.space.xl, vertical = Tok.space.md), verticalAlignment = Alignment.CenterVertically) {
-            Text("아직 적용하지 않은 변경이 있습니다", Modifier.weight(1f), style = Tok.text.note)
+            Text("적용 안 된 변경", Modifier.weight(1f), style = Tok.text.note)
             FillBtn({ nav.go(Screen.Review) }) { Text("검토") }
         }
     }
@@ -64,7 +64,7 @@ fun SettingsScreen() {
     val host = rememberLoaded(online) { if (online) active.session.requireApi().host() else null }
     Page("${active.profile?.name ?: "연결"} 설정", bottom = { DraftBar() }) {
         ConnBanner(active)
-        if ((config?.pendingRestart).orEmpty().isNotEmpty()) Notice("껐다 켜야 적용되는 프로파일: ${config!!.pendingRestart.joinToString { id -> doc?.let { ConfigDoc.profile(it, id)?.str("name") } ?: id }}")
+        if ((config?.pendingRestart).orEmpty().isNotEmpty()) Notice("재시작 필요: ${config!!.pendingRestart.joinToString { id -> doc?.let { ConfigDoc.profile(it, id)?.str("name") } ?: id }}")
         JobsPanel()
         Label("SSH 연결")
         ListPanel {
@@ -80,7 +80,7 @@ fun SettingsScreen() {
                 val n = models.count { it.str("engine") == id }; val e = engines?.firstOrNull { it.id == id }
                 Row2(e?.name ?: engineName(id, adapters), listOfNotNull("모델 ${n}개", e?.installed?.version, "업데이트 있음".takeIf { e?.outdated == true }).joinToString(", "), Ico.Folder) { nav.go(Screen.Backend(id)) }; Line()
             }
-            Row2("백엔드 추가", if (ids.isEmpty()) "이 서버에서 쓸 수 있는 백엔드를 골라 설치합니다" else null, Ico.Add) { nav.go(Screen.AddBackend) }
+            Row2("백엔드 추가", null, Ico.Add) { nav.go(Screen.AddBackend) }
         }
         Label("프로파일")
         ListPanel {
@@ -112,10 +112,9 @@ fun ServerStatusScreen() {
                 Pair2("유지 방식", when (v.persistence) { "systemd-linger" -> "systemd (로그아웃해도 유지)"; "systemd" -> "systemd (로그아웃하면 멈출 수 있음)"; else -> "백그라운드 프로세스" })
             }
         }
-        s.value?.takeIf { it.persistence != "systemd-linger" }?.let { Hint("로그아웃해도 작업이 유지되게 하려면 README 의 서버 사전 준비를 마친 뒤 아래에서 서버 프로그램을 다시 설치하세요.") }
+        s.value?.takeIf { it.persistence != "systemd-linger" }?.let { Hint("로그아웃하면 작업이 멈출 수 있음. README 의 서버 사전 준비 2번 후 재설치") }
         SoftButton("업데이트 확인 및 설치", { nav.go(Screen.Setup()) }, Modifier.fillMaxWidth(), Ico.Download)
         SoftButton("서버 프로그램 다시 설치", { nav.go(Screen.Setup(true)) }, Modifier.fillMaxWidth())
-        Hint("서버는 6시간마다 새 버전을 확인합니다. 진행 중인 작업이 있으면 버전을 바꾸지 않습니다. 새 버전이 정상 동작하지 않으면 이전 버전으로 되돌립니다.")
     }
 }
 private fun updateLabel(u: UpdateStatus) = when (u.state) {
@@ -140,9 +139,9 @@ fun HfTokenScreen() {
     var v by remember { mutableStateOf("") }
     Page("Hugging Face 토큰") {
         ConnBanner(active)
-        Hint("공개 모델은 토큰 없이 받을 수 있습니다. 이용 동의가 필요한 모델만 Hugging Face 에서 동의한 뒤 읽기(read) 토큰을 넣으세요.")
+        Hint("이용 동의가 필요한 모델용 읽기(read) 토큰")
         Pair2("상태", when (set.value) { true -> "저장됨"; false -> "없음"; null -> "확인 중" })
-        Field(if (set.value == true) "새 토큰" else "토큰", v, { v = it.trim() }, secret = true, mask = PasswordVisualTransformation(), placeholder = "hf_…", help = "서버에만 저장되며 다시 볼 수 없습니다.")
+        Field(if (set.value == true) "새 토큰" else "토큰", v, { v = it.trim() }, secret = true, mask = PasswordVisualTransformation(), placeholder = "hf_…")
         ErrorNotice(act)
         BigButton("저장", { act.run { active.session.requireApi().setSecret(HF_TOKEN, v); v = ""; set.reload() } }, enabled = online && v.isNotEmpty(), busy = act.busy)
         if (set.value == true) SoftButton("토큰 삭제", { act.run { active.session.requireApi().deleteSecret(HF_TOKEN); set.reload() } }, Modifier.fillMaxWidth(), Ico.Delete, enabled = online && !act.busy)
@@ -155,13 +154,13 @@ fun PlanView(plan: Plan, doc: JsonObject?) {
     fun name(id: String) = doc?.let { ConfigDoc.profile(it, id)?.str("name") } ?: id
     Panel {
         Text("적용 계획", style = Tok.text.heading)
-        if (plan.immediate.isEmpty() && plan.restartRequired.isEmpty()) Hint("바뀌는 항목이 없습니다.")
+        if (plan.immediate.isEmpty() && plan.restartRequired.isEmpty()) Hint("변경 없음")
         if (plan.immediate.isNotEmpty()) { Text("바로 적용", style = Tok.text.label); plan.immediate.take(30).forEach { Hint(pointerLabel(it, doc)) } }
         plan.restartRequired.forEach { r ->
             Text("${name(r.profileId)} 재시작 필요", style = Tok.text.label, color = Tok.color.ink)
             r.pointers.forEach { Hint(pointerLabel(it, doc)) }
         }
-        if (plan.affectedTurns > 0) Notice("지금 진행 중인 작업 ${plan.affectedTurns}개가 영향을 받습니다.")
+        if (plan.affectedTurns > 0) Notice("진행 중인 작업 ${plan.affectedTurns}개에 영향")
         if (plan.memory.isNotEmpty()) {
             Text("예상 메모리", style = Tok.text.label)
             plan.memory.forEach { m -> Column { Text("${name(m.profileId)}: ${if (m.estimatedBytes == null) "알 수 없음" else "약 " + bytes(m.estimatedBytes)}", style = Tok.text.note); if (m.basis.isNotBlank()) Hint(m.basis) } }
@@ -200,7 +199,7 @@ fun ReviewScreen() {
     val act = rememberAction()
     var now by remember { mutableStateOf(false) }; var conflict by remember { mutableStateOf(false) }; var busy by remember { mutableStateOf(false) }; var discard by remember { mutableStateOf(false) }
     val d = draft
-    if (d == null) { Page("변경 검토") { Hint("적용할 변경이 없습니다.") }; return }
+    if (d == null) { Page("변경 검토") { Hint("변경 없음") }; return }
     val check = rememberLoaded(d.document, conn is ConnState.Online) { delay(150); session.requireApi().validate(d.document) }
     fun apply(force: Boolean) = act.run {
         try {
@@ -218,19 +217,19 @@ fun ReviewScreen() {
     }) {
         ConnBanner(active)
         ErrorNotice(act)
-        if (conn !is ConnState.Online) Hint("검사와 적용은 서버에 연결된 뒤에 할 수 있습니다. 변경은 이 휴대폰에 보관됩니다.")
+        if (conn !is ConnState.Online) Hint("연결 후 적용 가능")
         else if (check.error != null) Notice(check.error!!, error = true) { SoftButton("다시 검사", { check.reload() }) }
         else if (v == null) Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(Tok.space.md)); Text("검사하는 중") }
         else {
-            if (!v.ok) Hint("오류를 고쳐야 적용할 수 있습니다.", color = Tok.color.error)
+            if (!v.ok) Hint("오류 수정 필요", color = Tok.color.error)
             IssueList(v.issues, d.document)
             PlanView(v.plan, d.document)
-            if (v.plan.restartRequired.isNotEmpty()) Toggle("모델을 지금 재시작", now, { now = it }, if (now) "모델을 다시 불러오는 동안 대화할 수 없습니다." else "끄면 다음에 시작할 때 적용됩니다.")
+            if (v.plan.restartRequired.isNotEmpty()) Toggle("모델을 지금 재시작", now, { now = it }, if (now) null else "다음 시작 때 적용")
         }
     }
-    if (busy) Confirm("진행 중인 작업이 있습니다", "지금 재시작하면 진행 중인 작업이 중단됩니다.", "중단하고 적용", { apply(true) }, { busy = false }, danger = true)
-    if (conflict) Confirm("서버 설정이 그사이 바뀌었습니다", "다른 곳에서 버전 ${config?.revision} 으로 바뀌었습니다. 계속하면 내 편집본이 서버 설정 전체를 덮어씁니다. 다시 검사한 뒤 적용할 수 있습니다.", "내 변경으로 계속", { config?.let { active.draft.rebase(it.revision) }; check.reload() }, { conflict = false }, danger = true)
-    if (discard) Confirm("변경을 버릴까요?", "서버에 적용된 설정으로 돌아갑니다.", "버리기", { active.draft.discard(); nav.back() }, { discard = false }, danger = true)
+    if (busy) Confirm("진행 중인 작업이 있습니다", "재시작하면 작업이 중단됩니다.", "중단하고 적용", { apply(true) }, { busy = false }, danger = true)
+    if (conflict) Confirm("서버 설정이 그사이 바뀌었습니다", "계속하면 서버 설정(버전 ${config?.revision}) 전체를 내 편집본으로 덮어씁니다.", "내 변경으로 계속", { config?.let { active.draft.rebase(it.revision) }; check.reload() }, { conflict = false }, danger = true)
+    if (discard) Confirm("변경을 버릴까요?", "", "버리기", { active.draft.discard(); nav.back() }, { discard = false }, danger = true)
 }
 
 @Composable
@@ -245,12 +244,11 @@ fun HistoryScreen() {
     Page("변경 기록") {
         ConnBanner(active); ErrorNotice(act)
         items.error?.takeIf { conn is ConnState.Online }?.let { Notice(it, error = true) }
-        if (draft != null) Hint("되돌려도 아직 적용하지 않은 편집본은 남습니다.")
         if (items.value?.isNotEmpty() == true) ListPanel { items.value!!.forEachIndexed { i, h ->
             if (i > 0) Line()
             Row2("버전 ${h.revision}", dateTime(h.createdAt) + (h.summary.ifBlank { null }?.let { "\n$it" } ?: ""), trailing = { if (h.revision == config?.revision) Badge("현재") else TextBtn({ target = h }, enabled = !act.busy) { Text("되돌리기") } })
         } }
     }
-    target?.let { h -> Confirm("버전 ${h.revision} 설정으로 되돌릴까요?", "그때의 설정으로 새 버전을 만듭니다. 기록은 지워지지 않습니다.", "되돌리기", { roll(h, false) }, { target = null }) { Toggle("필요하면 모델 재시작", restart, { restart = it }) } }
-    busy?.let { h -> Confirm("진행 중인 작업이 있습니다", "재시작하면 진행 중인 작업이 중단됩니다.", "중단하고 되돌리기", { roll(h, true) }, { busy = null }, danger = true) }
+    target?.let { h -> Confirm("버전 ${h.revision} 설정으로 되돌릴까요?", "", "되돌리기", { roll(h, false) }, { target = null }) { Toggle("필요하면 모델 재시작", restart, { restart = it }) } }
+    busy?.let { h -> Confirm("진행 중인 작업이 있습니다", "재시작하면 작업이 중단됩니다.", "중단하고 되돌리기", { roll(h, true) }, { busy = null }, danger = true) }
 }

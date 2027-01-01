@@ -114,7 +114,7 @@ fun ChatScreen(threadId: String, sub: Screen.Subagent? = null) {
             Header(sub?.let { "서브에이전트: ${it.name}" } ?: thread?.title?.ifBlank { null } ?: "새 세션", { nav.back() }, sub = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     ConnDot(conn); Spacer(Modifier.width(Tok.space.sm))
-                    Hint(if (conn is ConnState.Online && view.sync == SyncState.SYNCING) "기록을 맞추는 중" else listOfNotNull(project?.name, connLabel(conn).takeIf { conn !is ConnState.Online }).joinToString(", "))
+                    Hint(if (conn is ConnState.Online && view.sync == SyncState.SYNCING) "동기화 중" else listOfNotNull(project?.name, connLabel(conn).takeIf { conn !is ConnState.Online }).joinToString(", "))
                 }
             }) { Box { IconBtn({ menu = true }) { Icon(Ico.More, "메뉴") }; thread?.let { ThreadMenu(it, menu, { menu = false }, act) { nav.popTo { s -> s is Screen.Home } } } } }
         },
@@ -123,7 +123,7 @@ fun ChatScreen(threadId: String, sub: Screen.Subagent? = null) {
                 ConnBanner(active)
                 if (view.sync == SyncState.ERROR) Notice(view.error.orEmpty(), error = true) { SoftButton("다시 맞추기", { act.run { sync?.retry() } }) }
                 ErrorNotice(act); ErrorNotice(stop)
-                if (sub != null) Hint("서브에이전트의 작업 기록입니다. 지시는 원래 세션에서 합니다.", Modifier.padding(Tok.space.xs))
+                if (sub != null) Hint("서브에이전트 기록", Modifier.padding(Tok.space.xs))
                 if (sub == null && view.queue.isNotEmpty()) QueuePanel(threadId, view.queue, running, online = conn is ConnState.Online)
                 if (sub == null) Composer(threadId, thread, project, running, stopping = stop.busy, onStop = { stop.run { session.requireApi().interrupt(threadId) } }) { text, profile, thinking -> active.launchSend { session.send(threadId, text, profile, thinking) } }
             }
@@ -171,7 +171,7 @@ private fun RowView(r: ChatRow, onOpenText: (String, String) -> Unit, projectPat
             val p = r.pending
             if (p != null) when (p.state) {
                 PendingState.SENDING, PendingState.ACCEPTED -> Hint("보내는 중…", Modifier.padding(top = Tok.space.xs))
-                PendingState.UNKNOWN -> Hint("전달됐는지 확인하는 중입니다. 다시 연결되면 자동으로 이어집니다.", Modifier.padding(top = Tok.space.xs))
+                PendingState.UNKNOWN -> Hint("전달 확인 중", Modifier.padding(top = Tok.space.xs))
                 PendingState.FAILED -> FailedSend(p, session)
             }
         }
@@ -182,7 +182,7 @@ private fun RowView(r: ChatRow, onOpenText: (String, String) -> Unit, projectPat
         }
         is ChatRow.Thinking -> ThinkingRow(r.item)
         is ChatRow.Tool -> Column(verticalArrangement = Arrangement.spacedBy(Tok.space.md)) { ToolRow(r.item, onOpenText, session, projectId); r.images.forEach { RemoteImage(it, "") }; r.item.files.filter { it.video }.forEach { VideoRow(it.path) } }
-        is ChatRow.Compacted -> Divided("대화를 요약해 문맥을 줄였습니다 (${tokens(r.before.toInt())} → ${tokens(r.after.toInt())} 토큰)")
+        is ChatRow.Compacted -> Divided("대화 요약 (${tokens(r.before.toInt())} → ${tokens(r.after.toInt())} 토큰)")
         is ChatRow.End -> EndRow(r.item)
         is ChatRow.Working -> Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(Tok.space.md)); Hint("작업 중") }
     }
@@ -194,12 +194,12 @@ private fun QueuePanel(threadId: String, queue: List<QueuedMessage>, running: Bo
     val active = LocalProfile.current; val act = rememberAction(); val c = Tok.color
     Column {
         Column(Modifier.heightIn(max = Tok.size.queueMax).verticalScroll(rememberScrollState()).rule(c.faint)) {
-            Hint(if (running) "대기열 ${queue.size}개. 지금 작업이 끝나면 차례로 실행합니다." else "대기열 ${queue.size}개. 작업이 멈춰 기다리고 있습니다.")
+            Hint(if (running) "대기열 ${queue.size}개" else "대기열 ${queue.size}개, 멈춤")
             ErrorNotice(act)
             queue.forEach { q -> key(q.clientId) { Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(q.text, style = Tok.text.note, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (q.steered) Hint("지금 단계가 끝나면 전달합니다")
+                    if (q.steered) Hint("곧 전달")
                 }
                 val on = online && !act.busy
                 if (!q.steered) TextBtn({ act.run { active.session.requireApi().steer(threadId, q.clientId) } }, enabled = on) { Text(if (running) "Steer" else "지금 실행") }
@@ -233,8 +233,8 @@ private fun EndRow(e: TimelineItem.TurnEnd) {
     val stats = listOfNotNull(e.durationMs?.let(::duration), e.inputTokens?.let { "입력 ${tokens(it.toInt())}" }, e.outputTokens?.let { "출력 ${tokens(it.toInt())}" }).joinToString(", ")
     when (e.status) {
         "completed" -> Hint(stats, color = Tok.color.faint)
-        "interrupted" -> Divided("중단했습니다" + if (stats.isEmpty()) "" else " ($stats)")
-        else -> Notice("작업이 실패했습니다.\n${e.error.orEmpty()}".trim(), error = true)
+        "interrupted" -> Divided("중단됨" + if (stats.isEmpty()) "" else " ($stats)")
+        else -> Notice("작업 실패\n${e.error.orEmpty()}".trim(), error = true)
     }
 }
 
@@ -310,7 +310,7 @@ private val SHOWN_ARGUMENTS = setOf("content", "old_string", "new_string")
 private fun Proposed(t: TimelineItem.Tool, limit: Int, onOpenText: (String, String) -> Unit) {
     val lines = remember(t.arguments) { Diff.proposed(t.arguments.str("content"), t.arguments.str("old_string"), t.arguments.str("new_string")) }
     if (lines != null) {
-        if (lines.isEmpty()) Hint("빈 파일을 씁니다.") else DiffView(lines.take(limit))
+        if (lines.isEmpty()) Hint("빈 파일") else DiffView(lines.take(limit))
         if (lines.size > limit || lines.any { it.text.length > 2000 }) TextBtn({ onOpenText("변경 내용", lines.joinToString("\n") { it.text }) }) { Text("전체 보기 (${lines.size}줄)") }
     }
     if (argument(t) == null) return
@@ -338,7 +338,7 @@ private fun OutputView(output: String, running: Boolean, truncated: Boolean, onO
         SelectionContainer { CodeBox(text, wrap = false) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (lines.size > n || text.length < output.length - 1) TextBtn({ onOpenText("출력", output) }) { Text("전체 보기 (${lines.size}줄)") }
-            if (truncated) Hint("서버가 긴 출력을 잘랐습니다.")
+            if (truncated) Hint("긴 출력 일부 생략")
         }
     }
 }
@@ -362,7 +362,7 @@ private fun ApprovalButtons(t: TimelineItem.Tool, session: TetherSession?) {
     fun answer(d: String) = act.run {
         try { session?.requireApi()?.respond(id, d) } catch (e: RpcException.Remote) { if (e.kind != "conflict") throw e } // 이미 처리됨: 곧 이벤트가 온다
     }
-    if (t.name == "shell") Hint("이 명령은 워크스페이스 폴더에서 시작하지만 서버 계정의 모든 권한으로 실행됩니다.", color = Tok.color.ink)
+    if (t.name == "shell") Hint("서버 계정의 모든 권한으로 실행", color = Tok.color.ink)
     ErrorNotice(act)
     Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(Tok.space.md)) {
         LineBtn({ answer("deny") }, Modifier.weight(1f), enabled = !act.busy) { Text("거부") }
@@ -452,7 +452,7 @@ private fun ProfileSheet(doc: JsonObject?, pick: Pair<JsonObject, JsonObject?>?,
     ModalBottomSheet(onDismiss, shape = Tok.shape.sheetTop, containerColor = Tok.color.bg, tonalElevation = Tok.space.none, dragHandle = null) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(top = Tok.space.lg, bottom = Tok.space.xl)) {
             val list = doc?.let(ConfigDoc::chat).orEmpty().filter { it.bool("hidden") != true || it.str("id") == pick?.first?.str("id") }
-            if (list.isEmpty()) { Hint("아직 설치한 모델이 없습니다.", Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.lg)); BigButton("백엔드와 모델 설치", { onDismiss(); nav.go(Screen.Settings) }, Modifier.padding(horizontal = Tok.space.xl)) }
+            if (list.isEmpty()) { Hint("설치한 모델 없음", Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.lg)); BigButton("백엔드와 모델 설치", { onDismiss(); nav.go(Screen.Settings) }, Modifier.padding(horizontal = Tok.space.xl)) }
             list.forEach { p ->
                 val id = p.str("id")!!; val on = id == pick?.first?.str("id"); val levels = ConfigDoc.thinking(doc!!, p)
                 Row(Modifier.fillMaxWidth().clickable { onPick(id, p.str("default_thinking")) }.padding(horizontal = Tok.space.xl, vertical = Tok.space.lg), verticalAlignment = Alignment.CenterVertically) {
@@ -499,6 +499,6 @@ fun NewChatScreen(projectId: String?) {
                 Row2(p.name, p.path + (p.git?.branch?.let { "\n$it" + if (p.git?.dirty == true) ", 변경 있음" else "" } ?: ""), Ico.Folder, trailing = { Mark(p.id == project?.id) }) { chosen = p.id }
             }
         }
-        if (project?.approvalPolicy == "full") Notice("이 워크스페이스는 승인 없이 모든 명령을 실행하도록 설정돼 있습니다.")
+        if (project?.approvalPolicy == "full") Notice("모두 자동 승인")
     }
 }

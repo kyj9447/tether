@@ -87,12 +87,11 @@ fun AddBackendScreen() {
                 SoftButton("설치 (약 ${e.needGib} GB)", { act.run { session.mergeJob(session.requireApi().installEngine(e.id, variant)) } }, icon = Ico.Download, enabled = online && !busy && !act.busy, busy = busy)
             }
         } } }
-        if (ok.isEmpty()) Notice("이 서버에서 쓸 수 있는 백엔드가 없습니다.")
+        if (ok.isEmpty()) Notice("쓸 수 있는 백엔드 없음")
         if (no.isNotEmpty()) {
             TextBtn({ others = !others }) { Text(if (others) "쓸 수 없는 백엔드 접기" else "이 서버에서 쓸 수 없는 백엔드 ${no.size}개") }
             if (others) no.forEach { e -> Panel { Text(e.name, style = Tok.text.heading); Hint(e.description); e.reason?.let { Notice(it) } } }
         }
-        Hint("백엔드는 서버의 사용자 폴더에 설치합니다.")
     }
 }
 
@@ -101,7 +100,7 @@ fun AddBackendScreen() {
 private fun PrepareHint(e: Engine) {
     if (!e.prepare) return
     val context = ctx()
-    Notice(if (e.supported) "지금은 CPU 로만 실행할 수 있습니다. GPU 를 쓰려면 서버 사전 준비가 필요합니다." else "${e.reason.orEmpty()}. 서버 사전 준비를 마친 뒤 새로 고치세요.") {
+    Notice(if (e.supported) "지금은 CPU 전용. GPU 는 서버 사전 준비 필요" else e.reason.orEmpty()) {
         SoftButton("서버 사전 준비 보기", { openLink(context, PREPARE_URL) })
     }
 }
@@ -123,7 +122,7 @@ fun BackendScreen(id: String) {
         ConnBanner(active); ErrorNotice(act); engines.error?.takeIf { online }?.let { Notice(it, error = true) }
         JobsPanel()
         Label("모델")
-        if (models.isEmpty()) Hint("아직 이 백엔드에 설치한 모델이 없습니다.")
+        if (models.isEmpty()) Hint("설치한 모델 없음")
         else ListPanel { models.forEachIndexed { i, m ->
             if (i > 0) Line()
             val n = ConfigDoc.profilesOf(doc!!, m.str("id")!!).size; val f = files.value?.firstOrNull { it.key == m.str("id") }
@@ -157,12 +156,12 @@ fun BackendScreen(id: String) {
             if (e.supported && e.variants.size > 1) Choice("실행 방식", e.variants.map { it to variantLabel(it) + if (it == e.recommended) " (추천)" else "" }, variant ?: e.installed?.variant ?: e.recommended, { variant = it })
             val change = variant != null && variant != e.installed?.variant
             if (e.supported && (e.installed == null || e.outdated || change)) SoftButton(when { e.installed == null -> "설치 (약 ${e.needGib} GB)"; change -> "바꾸기"; else -> "업데이트" }, { act.run { session.mergeJob(session.requireApi().installEngine(e.id, variant)) } }, icon = Ico.Download, enabled = online && !busy && !act.busy, busy = busy)
-            if (e.installed != null && e.models > 0) Hint("모델을 모두 지워야 백엔드를 지울 수 있습니다.")
+            if (e.installed != null && e.models > 0) Hint("모델을 모두 지워야 삭제 가능")
             TextBtn({ openLink(context, e.homepage) }, contentPadding = Tok.pad.none) { Text("프로젝트 페이지") }
         }
     }
-    if (remove) Confirm("${e?.name} 을 지울까요?", "백엔드 파일만 지웁니다. 필요하면 다시 설치할 수 있습니다.", "삭제", { act.run { session.requireApi().removeEngine(id); nav.back() } }, { remove = false }, danger = true)
-    drop?.let { m -> Confirm("받은 파일을 지울까요?", "${m.name} 의 파일을 서버에서 지웁니다.", "삭제", { act.run { session.requireApi().removeModel(m.key, false); files.reload() } }, { drop = null }, danger = true) }
+    if (remove) Confirm("${e?.name} 을 지울까요?", "", "삭제", { act.run { session.requireApi().removeEngine(id); nav.back() } }, { remove = false }, danger = true)
+    drop?.let { m -> Confirm("받은 파일을 지울까요?", m.name, "삭제", { act.run { session.requireApi().removeModel(m.key, false); files.reload() } }, { drop = null }, danger = true) }
 }
 
 /** 정해 둔 배포처 모두에서 이 백엔드와 서버에 맞는 모델을 찾는다. */
@@ -185,14 +184,13 @@ fun FindModelScreen(engine: String) {
         found.value?.warnings?.forEach { Notice(it) }
         if (found.loading) Waiting("배포처에서 이 서버에 맞는 모델을 찾는 중")
         val items = (found.value?.items.orEmpty() + extra).distinctBy { it.source to it.id }
-        if (found.value != null && !found.loading && items.isEmpty()) Hint("이 서버에 맞는 모델이 없습니다. 다른 이름으로 찾아보세요.")
+        if (found.value != null && !found.loading && items.isEmpty()) Hint("맞는 모델 없음")
         if (items.isNotEmpty()) ListPanel { items.forEachIndexed { i, m ->
             if (i > 0) Line()
             Row2(m.name.ifBlank { m.id }, listOfNotNull(sourceName(m.source), m.author.ifBlank { null }, m.params?.let(::paramCount), m.downloads?.let { "받은 횟수 ${count(it)}" }, fitLabel(m.fit), "동의 필요".takeIf { m.gated }, "도구 사용 안 됨".takeIf { m.tools == false }).joinToString(", ")) { nav.go(Screen.ModelFiles(engine, m.source, m.id)) }
         } }
         ErrorNotice(more)
         cursor?.let { c -> SoftButton("더 보기", { more.run { val p = session.requireApi().searchModels(engine, query.trim(), c); extra = extra + p.items; cursor = p.nextCursor } }, Modifier.fillMaxWidth(), busy = more.busy) }
-        Hint("서버 메모리보다 커서 실행할 수 없는 모델은 목록에서 뺐습니다.")
     }
 }
 private fun count(n: Long) = when { n >= 100_000_000 -> "%.1f억".format(n / 1e8); n >= 10_000 -> "%.1f만".format(n / 1e4); else -> "$n" }
@@ -214,10 +212,9 @@ fun ModelFilesScreen(engine: String, source: String, id: String) {
             f.context?.let { Pair2("최대 컨텍스트", tokens(it)) }; f.license?.let { Pair2("라이선스", it) }
             f.url?.let { TextBtn({ openLink(context, it) }, contentPadding = Tok.pad.none) { Text("모델 설명 보기") } }
         }
-        if (f.gated) Notice("이용 동의가 필요한 모델입니다. ${sourceName(source)} 에서 동의하고 토큰을 저장해야 받을 수 있습니다.") { SoftButton("토큰 넣기", { nav.go(Screen.HfToken) }) }
-        if (f.tools == false) Notice("이 모델은 도구 사용을 지원하지 않아 파일을 읽거나 고치는 작업에는 맞지 않습니다.")
+        if (f.gated) Notice("${sourceName(source)} 이용 동의와 토큰 필요") { SoftButton("토큰 넣기", { nav.go(Screen.HfToken) }) }
+        if (f.tools == false) Notice("도구 사용 미지원. 파일 작업 불가")
         Label("크기 고르기")
-        if (f.variants.size > 1) Hint("같은 모델을 압축한 정도입니다. 클수록 정확하고 메모리를 더 씁니다.")
         val pick = chosen ?: f.variants.firstOrNull { it.recommended }?.id ?: f.variants.firstOrNull { it.fit == "ok" }?.id
         val short = f.variants.filter { it.recommended || it.installed || it.id == pick }.ifEmpty { f.variants }
         ListPanel { (if (all) f.variants else short).forEachIndexed { i, v ->
@@ -225,17 +222,16 @@ fun ModelFilesScreen(engine: String, source: String, id: String) {
             Row2(v.label, listOfNotNull(bytes(v.bytes), "추천".takeIf { v.recommended }, "받음".takeIf { v.installed }, fitLabel(v.fit)).joinToString(", "), trailing = { Mark(v.id == pick) }) { chosen = v.id }
         } }
         if (!all && short.size < f.variants.size) TextBtn({ all = true }) { Text("다른 크기 ${f.variants.size - short.size}개 보기") }
-        if (f.variants.isEmpty()) Notice("이 모델에는 서버에서 실행할 수 있는 크기가 없습니다.")
-        if (f.hidden > 0) Hint("서버 메모리보다 큰 ${f.hidden}개는 뺐습니다.")
+        if (f.variants.isEmpty()) Notice("실행할 수 있는 크기 없음")
+        if (f.hidden > 0) Hint("메모리보다 큰 ${f.hidden}개 제외")
         val v = f.variants.firstOrNull { it.id == pick }
-        if (v?.fit == "slow") Notice("메모리에 다 들어가지 않습니다. 일부를 디스크에서 읽어 느릴 수 있습니다.")
-        if (v?.fit == "busy") Notice("지금은 메모리가 부족합니다. 실행할 때 쓰지 않는 다른 모델을 내려 자리를 만들지만, 다른 프로그램이 쓰는 메모리는 직접 비워야 합니다.")
-        if (draft != null) Notice("적용하지 않은 설정 변경이 있습니다. 먼저 적용하거나 버리세요.") { SoftButton("변경 검토", { nav.go(Screen.Review) }) }
+        if (v?.fit == "slow") Notice("메모리 부족. 디스크에서 읽어 느릴 수 있음")
+        if (v?.fit == "busy") Notice("지금은 메모리 부족. 다른 프로그램을 정리해야 할 수 있음")
+        if (draft != null) Notice("적용 안 된 변경을 먼저 적용하거나 버리세요.") { SoftButton("변경 검토", { nav.go(Screen.Review) }) }
         ErrorNotice(act)
-        BigButton(if (v?.installed == true) "이미 받은 모델입니다" else "설치" + (v?.let { " (${bytes(it.bytes)})" } ?: ""), {
+        BigButton(if (v?.installed == true) "설치됨" else "설치" + (v?.let { " (${bytes(it.bytes)})" } ?: ""), {
             act.run { session.mergeJob(session.requireApi().installModel(engine, source, id, v!!.id)); nav.popTo { it is Screen.Backend }; if (nav.top !is Screen.Backend) nav.replace(Screen.Backend(engine)) }
         }, enabled = online && v != null && !v.installed && v.fit != "no" && draft == null, busy = act.busy)
-        Hint("서버가 직접 받으므로 휴대폰 데이터를 쓰지 않습니다. 앱을 닫아도 계속됩니다. 서버에 똑같은 파일이 이미 있으면 다시 받지 않고 그것을 씁니다.")
     }
 }
 
@@ -248,7 +244,7 @@ fun ModelScreen(key: String) {
     val files = rememberLoaded(online) { session.requireApi().models().firstOrNull { it.key == key } }
     var remove by remember { mutableStateOf(false) }; var removeBusy by remember { mutableStateOf(false) }
     val m = doc?.let { ConfigDoc.model(it, key) }
-    if (m == null) { Page("모델") { Hint("삭제된 모델입니다.") }; return }
+    if (m == null) { Page("모델") { Hint("삭제된 모델") }; return }
     val media = adapters.firstOrNull { it.id == m.str("engine") }?.media == true; val profiles = ConfigDoc.profilesOf(doc, key)
     fun delete(force: Boolean) = del.run {
         try { session.requireApi().removeModel(key, force); session.refreshConfig(); nav.back() } catch (e: RpcException.Remote) { if (e.kind == "busy" && !force) removeBusy = true else throw e }
@@ -262,7 +258,6 @@ fun ModelScreen(key: String) {
             Pair2("기능", if (media) "이미지·영상 생성" else listOfNotNull("도구".takeIf { m.bool("tools") == true }, "이미지 보기".takeIf { m.bool("vision") == true }, "생각".takeIf { m.objects("thinking").size > 1 }).joinToString(", ").ifEmpty { "대화" })
         }
         Label("프로파일")
-        Hint(if (media) "모든 세션이 이미지·영상 도구로 이 프로파일을 부릅니다." else "같은 모델을 어떤 조건으로 쓸지 정합니다. 세션과 서브에이전트에서 별명으로 고릅니다.")
         if (profiles.isNotEmpty()) ListPanel { profiles.forEachIndexed { i, p ->
             if (i > 0) Line()
             val id = p.str("id")!!
@@ -275,6 +270,6 @@ fun ModelScreen(key: String) {
             nav.go(Screen.Profile(id))
         }, Modifier.fillMaxWidth(), Ico.Add, enabled = profiles.isNotEmpty())
     }
-    if (remove) Confirm("모델을 지울까요?", "모델 파일과 프로파일 ${profiles.size}개를 지웁니다. 다른 곳에서 함께 쓰는 파일은 남깁니다. 세션 기록은 남습니다.", "삭제", { delete(false) }, { remove = false }, danger = true)
-    if (removeBusy) Confirm("진행 중인 작업이 있습니다", "지우면 이 모델을 쓰는 작업이 중단됩니다.", "중단하고 삭제", { delete(true) }, { removeBusy = false }, danger = true)
+    if (remove) Confirm("모델을 지울까요?", "프로파일 ${profiles.size}개도 함께 삭제. 세션 기록은 유지", "삭제", { delete(false) }, { remove = false }, danger = true)
+    if (removeBusy) Confirm("진행 중인 작업이 있습니다", "지우면 작업이 중단됩니다.", "중단하고 삭제", { delete(true) }, { removeBusy = false }, danger = true)
 }

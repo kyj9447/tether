@@ -14,6 +14,8 @@ sealed interface Screen {
     @Serializable data object Connections : Screen
     /** 키 관리. 안의 화면은 :keys 모듈이 정한다. */
     @Serializable data class Keys(val route: KeysRoute = KeysRoute.List) : Screen
+    /** 연결과 무관한 앱 자체의 설정. */
+    @Serializable data object AppSettings : Screen
     @Serializable data class Setup(val reinstall: Boolean = false) : Screen
     @Serializable data object Home : Screen
     @Serializable data class NewChat(val projectId: String? = null) : Screen

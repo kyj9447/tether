@@ -1,17 +1,24 @@
 package dev.tether.app
 
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterExitState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tether.app.ui.*
 import dev.tether.design.*
@@ -21,12 +28,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = (application as TetherApplication).state
+        paintWindow(app.theme.tokens(resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES))
         setContent {
-            val dark = androidx.compose.foundation.isSystemInDarkTheme()
-            // 테마가 바뀌면 상태 표시줄 글자색도 따라간다.
-            LaunchedEffect(dark) { enableEdgeToEdge() }
-            TetherTheme(dark) { TetherRoot(app) }
+            val dark = isSystemInDarkTheme(); val theme = app.theme
+            val colors = remember(theme, dark) { theme.tokens(dark) }
+            LaunchedEffect(colors) { paintWindow(colors) }
+            TetherTheme(colors) { TetherRoot(app) }
         }
+    }
+
+    /** 시스템 막대의 글자색과 화면이 뜨기 전의 바탕도 고른 테마를 따른다. */
+    private fun paintWindow(c: ColorTokens) {
+        val bg = c.bg.toArgb(); val bar = SystemBarStyle.auto(bg, bg) { c.dark }
+        enableEdgeToEdge(bar, bar)
+        window.setBackgroundDrawable(ColorDrawable(bg))
     }
 }
 
@@ -47,11 +62,16 @@ fun RootWith(app: AppState, nav: Navigator) {
     val holder = rememberSaveableStateHolder()
     CompositionLocalProvider(LocalApp provides app, LocalNav provides nav, LocalErrorText provides ::describe) {
         Box(Modifier.fillMaxSize().background(Tok.color.bg)) {
-            val screen = nav.top
-            val a = active
-            key(a, screen) {
-                holder.SaveableStateProvider("${a?.id}:${nav.stack.size}:$screen") {
-                    if (a != null) CompositionLocalProvider(LocalProfile provides a) { Show(screen) } else Show(screen)
+            AnimatedContent(Place(active, nav.top, nav.stack.size), transitionSpec = { screenMotion(initialState, targetState) }, contentKey = { it.key }, label = "screen") { v ->
+                val a = v.active
+                Box(Modifier.fillMaxSize().leaving(transition.targetState == EnterExitState.PostExit)) {
+                    key(a) {
+                        holder.SaveableStateProvider(v.key) {
+                            CompositionLocalProvider(LocalDepth provides v.depth) {
+                                if (a != null) CompositionLocalProvider(LocalProfile provides a) { Show(v.screen) } else Show(v.screen)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -66,6 +86,7 @@ private fun Show(s: Screen) {
         Screen.EditConnection -> EditConnectionScreen()
         Screen.Connections -> ConnectionsScreen()
         is Screen.Keys -> Keys(s.route)
+        Screen.AppSettings -> AppSettingsScreen()
         else -> if (!ready) ConnectionsScreen() else when (s) {
             is Screen.Setup -> SetupScreen(s.reinstall)
             Screen.Home -> HomeScreen()
@@ -100,5 +121,5 @@ private fun Keys(route: KeysRoute) {
     val profiles by app.profiles.profiles.collectAsStateWithLifecycle()
     KeysSection(route, KeysHost(app.keys, app.registrar, profiles.map { p -> KeyUse(p.id, p.name, p.address, p.keyId, p.target, p.pin?.takeIf { p.setupDone }) },
         go = { nav.go(Screen.Keys(it)) }, replace = { nav.replace(Screen.Keys(it)) }, back = nav::back,
-        backFromList = nav.stack.size > 2, tabs = { RootTabs(Screen.Keys()) }))
+        backFromList = LocalDepth.current > 2, tabs = { RootTabs(Screen.Keys()) }))
 }

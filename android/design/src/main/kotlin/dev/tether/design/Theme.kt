@@ -50,10 +50,26 @@ private val type = Typography(
 )
 private val shapes = Shapes(extraSmall = Tok.shape.box, small = Tok.shape.box, medium = Tok.shape.sheet, large = Tok.shape.sheet, extraLarge = Tok.shape.sheet)
 
+enum class ThemeMode { SYSTEM, LIGHT, DARK, CUSTOM }
+
+/** 사용자가 고른 테마. 색은 ARGB 이고 0 이면 아직 고르지 않은 것이다. */
+data class ThemeChoice(val mode: ThemeMode = ThemeMode.SYSTEM, val main: Int = 0, val sub: Int = 0) {
+    val mainColor get() = if (main == 0) Swatches.main.first() else Color(main)
+    val subColor get() = if (sub == 0) Swatches.sub.first() else Color(sub)
+    fun tokens(systemDark: Boolean) = when (mode) {
+        ThemeMode.SYSTEM -> if (systemDark) DarkTokens else LightTokens
+        ThemeMode.LIGHT -> LightTokens
+        ThemeMode.DARK -> DarkTokens
+        ThemeMode.CUSTOM -> customTokens(mainColor, subColor)
+    }
+}
+
 @Composable
-fun TetherTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val c = if (dark) DarkTokens else LightTokens
-    MaterialTheme(colorScheme = remember(dark) { material(c) }, typography = type, shapes = shapes) {
+fun TetherTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) = TetherTheme(if (dark) DarkTokens else LightTokens, content)
+
+@Composable
+fun TetherTheme(c: ColorTokens, content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = remember(c) { material(c) }, typography = type, shapes = shapes) {
         CompositionLocalProvider(LocalColors provides c, LocalIndication provides Press(c.press), content = content)
     }
 }
