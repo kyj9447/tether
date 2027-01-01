@@ -9,7 +9,11 @@ SSH 전용 로컬 모델 코딩 에이전트. 앱은 인터페이스이고 대�
 - 앱과 서버의 연결은 SSH뿐이다. 데몬은 TCP 포트를 열지 않는다. 포트 포워딩도 쓰지 않는다.
 - SSH 인증은 publickey 만. password / keyboard-interactive 는 코드·설정·UI 어디에도 없다.
 - 호스트 키: 첫 접속 때 SHA256 지문을 사용자가 확인, 이후 변경되면 차단.
-- sudo 미사용. 모두 사용자 홈에 설치. 푸시 알림 없음.
+- 데몬과 설치 스크립트는 sudo 를 쓰지 않는다. 모두 사용자 홈에 설치. 푸시 알림 없음.
+- 관리자 권한이 꼭 필요한 일(장치 권한, 메모리 고정, 시스템 패키지, linger)은 그 일을 할 때 앱이 명령을 보여 주고 sudo 암호를 받아 별도 SSH 채널에서 한 번 실행한다.
+  - 실행할 수 있는 작업은 앱의 `AdminTasks` 에 정해져 있다. 서버는 작업 이름(`fixes`)만 보내며, 서버가 보낸 문자열은 root 로 실행하지 않는다.
+  - 암호는 sudo 의 표준 입력으로만 보낸다. 데몬을 거치지 않고, 저장하거나 기록하지 않는다. SSH 로그인에는 쓰지 않는다.
+  - 지금 계정에 sudo 가 없으면 같은 서버(주소와 호스트 키가 같음)의 다른 연결로 인증할 수 있다.
 - SSH 가 끊겨도 작업은 계속된다. 재접속하면 누락·중복 없이 이어진다.
 - 모델이 꺼져 있어도 모든 설정과 검사가 된다.
 - 비밀값은 서버에만 저장하고 API 로 다시 내보내지 않는다. 로그에도 남기지 않는다.
@@ -69,7 +73,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 
 ### 백엔드와 모델
 백엔드는 `llama_cpp`, `halogen`, `snowllm`, `flm`(NPU), `sdcpp`(이미지·영상)로, 배포처는 `huggingface`, `modelscope` 로 정해져 있다. 설치 스크립트는 실행 파일에 들어 있다. 이름·주소·실행 파일을 직접 적는 항목은 없다.
-- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, hint|null, warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유, `hint` 는 관리자가 실행할 명령이다.
+- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, hint|null, fixes:[string], warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유, `hint` 는 사람이 읽는 명령 안내, `fixes` 는 앱이 sudo 로 처리할 수 있는 작업 이름(`gpu`, `npu`, `memlock`, `pkg:<패키지>`)이다. `supported` 가 true 인데 `fixes` 가 있으면 GPU 를 더 쓸 수 있다는 뜻이다.
 - `engine.install {id, variant?}` → `{job:Job}`. 이미 있으면 최신 버전으로 바꾼다.
 - `engine.remove {id}` → `{}` (쓰는 모델이 있으면 `conflict`)
 - `model.search {engine, query, cursor?}` → `{items:[{id, name, author, source, downloads, likes, updated_at, gated, official, tools|null, params:int|null, fit|null}], next_cursor, warnings:[string]}`. 그 백엔드가 지원하는 배포처를 모두 찾아 섞는다. 호스트 메모리에 들어가지 않는 모델은 뺀다. 한 배포처가 실패하면 나머지만 주고 `warnings` 에 적는다. `snowllm`, `flm`, `sdcpp` 는 정해진 목록이다.

@@ -7,7 +7,8 @@ probe)
 	gfx | grep -qx 110501 || no "AMD Strix Halo(Ryzen AI Max, gfx1151) 전용입니다"
 	kfd_ok
 	r=$(runtime)
-	[ -n "$r" ] || no "podman 이나 docker 가 필요합니다" "sudo apt install podman"
+	[ -n "$r" ] || pkg "podman 이나 docker 가 필요합니다" podman
+	ready
 	out supported 1
 	out variant "$r"
 	out recommended "$r"

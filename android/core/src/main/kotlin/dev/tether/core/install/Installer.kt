@@ -59,7 +59,8 @@ class Installer(
     private val serverVersion: String,
     private val bundle: ReleaseBundle?,
     private val downloader: Downloader,
-    private val onProbe: (Probe) -> Unit = {},
+    /** 설치를 시작하기 전에 부른다. 여기서 던진 예외는 그대로 나간다. */
+    private val onProbe: suspend (Probe) -> Unit = {},
     private val onProgress: (StepProgress) -> Unit,
 ) {
     private class StepFailure(val step: InstallStep, val code: String, message: String) : Exception(message)

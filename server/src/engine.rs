@@ -102,6 +102,8 @@ struct Probe {
     supported: bool,
     reason: Option<String>,
     hint: Option<String>,
+    /// 관리자가 해 주면 풀리는 작업의 이름. 명령은 앱이 갖고 있다
+    fixes: Vec<String>,
     warning: Option<String>,
     variants: Vec<String>,
     recommended: String,
@@ -117,7 +119,8 @@ async fn probe(paths: &Paths, e: &Engine) -> Probe {
     Probe {
         reason: one("reason").or_else(|| (!supported).then(|| "서버 환경을 확인하지 못했습니다".into())),
         supported,
-        hint: one("hint"),
+        hint: Some(get("hint").join("\n")).filter(|h| !h.is_empty()),
+        fixes: get("fix"),
         warning: one("warning"),
         variants: get("variant"),
         recommended: one("recommended").unwrap_or_default(),
@@ -168,7 +171,7 @@ pub async fn list(app: &App) -> Value {
             let inst = installed(&app.paths, e.id);
             json!({"id": e.id, "name": name(e.id), "description": crate::adapters::find(e.id).map_or("", |a| a.description),
                    "homepage": e.homepage, "source": e.source, "license": e.license, "need_gib": e.need_gib,
-                   "supported": p.supported, "reason": p.reason, "hint": p.hint, "warning": p.warning, "media": crate::adapters::find(e.id).is_some_and(|a| a.media), "variants": p.variants, "recommended": p.recommended,
+                   "supported": p.supported, "reason": p.reason, "hint": p.hint, "fixes": p.fixes, "warning": p.warning, "media": crate::adapters::find(e.id).is_some_and(|a| a.media), "variants": p.variants, "recommended": p.recommended,
                    "installed": inst.map(|(v, k)| json!({"version": v, "variant": k})),
                    "latest": l.ok().and_then(Result::ok), "models": models})
         }
@@ -181,7 +184,7 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     let e = find(id).map_err(|e| anyhow::anyhow!(e.message))?;
     ctx.step(format!("{} 설치 준비", name(id)));
     let p = probe(&app.paths, e).await;
-    anyhow::ensure!(p.supported, "{}{}", p.reason.unwrap_or_default(), p.hint.map(|h| format!(" ({h})")).unwrap_or_default());
+    anyhow::ensure!(p.supported, "{}{}", p.reason.unwrap_or_default(), p.hint.map(|h| format!(" ({})", h.replace('\n', ", "))).unwrap_or_default());
     let had = installed(&app.paths, id);
     let kind = variant.map(String::from).or(had.as_ref().map(|h| h.1.clone())).filter(|k| p.variants.contains(k)).unwrap_or(p.recommended);
     let version = latest(id).await.map_err(|e| anyhow::anyhow!("최신 버전을 확인하지 못했습니다: {}", hub::why(&e)))?;

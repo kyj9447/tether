@@ -111,6 +111,7 @@ fun ServerStatusScreen() {
                 Pair2("유지 방식", when (v.persistence) { "systemd-linger" -> "systemd (로그아웃해도 유지)"; "systemd" -> "systemd (로그아웃하면 멈출 수 있음)"; else -> "백그라운드 프로세스" })
             }
         }
+        s.value?.takeIf { it.persistence != "systemd-linger" }?.let { Hint("로그아웃해도 작업이 유지되게 하려면 아래에서 서버 프로그램을 다시 설치하세요. 관리자 권한이 필요하면 그때 암호를 묻습니다.") }
         SoftButton("업데이트 확인 및 설치", { nav.go(Screen.Setup()) }, Modifier.fillMaxWidth(), Ico.Download)
         SoftButton("서버 프로그램 다시 설치", { nav.go(Screen.Setup(true)) }, Modifier.fillMaxWidth())
         Hint("서버는 6시간마다 새 버전을 확인합니다. 진행 중인 작업이 있으면 버전을 바꾸지 않습니다. 새 버전이 정상 동작하지 않으면 이전 버전으로 되돌립니다.")

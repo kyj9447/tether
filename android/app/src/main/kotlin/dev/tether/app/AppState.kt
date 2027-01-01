@@ -11,6 +11,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.tether.app.data.*
+import dev.tether.core.admin.*
 import dev.tether.core.image.LinkImageRemote
 import dev.tether.core.image.RemoteImages
 import dev.tether.core.install.*
@@ -73,6 +74,14 @@ class AppState(val context: Context, private val db: AppDb, box: SecretBox, val 
     init {
         val id = prefs.getString("profile", null)
         (profiles.get(id) ?: profiles.profiles.value.firstOrNull())?.let { activate(it.id) }
+        form = newForm()
+    }
+
+    /** 새 연결의 첫 값. 쓰던 키가 있으면 골라 둔다: 지금 연결의 키, 다른 연결의 키, 마지막에 만든 키 순서. */
+    fun newForm(): ProfileForm {
+        val have = keys.keys.value.map { it.id }
+        val used = listOfNotNull(_active.value?.profile) + profiles.profiles.value.reversed()
+        return ProfileForm(keyId = used.map { it.keyId }.firstOrNull { it in have } ?: have.lastOrNull())
     }
 
     fun activate(id: String) {
@@ -156,6 +165,7 @@ class ActiveProfile(val id: String, private val app: AppState, store: EventStore
     val images = RemoteImages(File(app.context.cacheDir, "images/$id"), scope, LinkImageRemote({ link?.api }, { link?.ssh }))
     val draft = ConfigDraft(session, store, scope)
     val setup = SetupController(app, this, ::openSsh)
+    val admin = AdminController(app, this)
     /** 대화별로 쓰다 만 글. */
     val composer = ConcurrentHashMap<String, String>()
     /** composer 를 화면 밖에서 바꿨을 때 올린다. */
@@ -238,11 +248,54 @@ class ConfigDraft(private val session: TetherSession, private val store: EventSt
     }
 }
 
+/** 관리자 권한이 필요한 작업을 SSH 안에서 sudo 로 한 번 실행한다. 암호는 어디에도 남기지 않는다. 화면을 떠나도 끝까지 간다. */
+class AdminController(private val app: AppState, private val active: ActiveProfile) {
+    data class State(val running: Boolean = false, val log: List<String> = emptyList(), val error: String? = null)
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state
+
+    /** 같은 서버에 접속하는 연결들. 지금 계정에 sudo 가 없으면 다른 계정으로 인증할 수 있다. */
+    fun accounts(): List<Profile> {
+        val me = active.profile ?: return emptyList()
+        return listOf(me) + app.profiles.profiles.value.filter { it.id != me.id && it.user != me.user && it.pin != null && it.pin == me.pin && it.host == me.host && it.port == me.port }.distinctBy { it.user }
+    }
+    fun tasks(ids: List<String>) = active.profile?.let { AdminTasks.of(ids, it.user) }.orEmpty()
+    fun reset() { if (!_state.value.running) _state.value = State() }
+
+    /** [then] 은 권한을 얻은 뒤 이어서 할 일이다. 실패하면 이유가 남고 다시 시도할 수 있다. */
+    fun start(ids: List<String>, account: Profile, password: ByteArray, then: suspend () -> Unit) {
+        val tasks = tasks(ids)
+        if (_state.value.running || tasks.isEmpty()) { password.fill(0); return }
+        _state.value = State(running = true)
+        active.scope.launch {
+            val error = try {
+                val r = app.connector.connect(account.target, app.keys.credentials(account.keyId), account.pin).use { ssh ->
+                    Admin.run(ssh, AdminTasks.script(tasks), password) { l -> _state.update { it.copy(log = (it.log + l.take(300)).takeLast(200)) } }
+                }
+                when (r) {
+                    AdminResult.Ok -> { then(); null }
+                    AdminResult.WrongPassword -> "${account.user} 계정의 암호가 맞지 않습니다. 이 계정에 암호가 없다면 sudo 를 쓸 수 있는 다른 계정으로 해야 합니다."
+                    AdminResult.PasswordNeeded -> "${account.user} 계정의 암호를 입력하세요."
+                    AdminResult.NotAllowed -> "${account.user} 계정은 sudo 를 쓸 수 없습니다. sudo 를 쓸 수 있는 계정으로 해야 합니다."
+                    is AdminResult.Failed -> r.message
+                }
+            } catch (e: CancellationException) { _state.update { it.copy(running = false, error = "중단했습니다.") }; throw e
+            } catch (e: Exception) { e.message ?: "실행하지 못했습니다." } finally { password.fill(0) }
+            _state.update { it.copy(running = false, error = error) }
+        }
+    }
+}
+
+/** 설치 전에 로그아웃해도 유지되는 설정이 필요하다. */
+private class NeedLinger : Exception()
+
 sealed interface SetupPhase {
     data object Idle : SetupPhase
     data class Running(val label: String) : SetupPhase
     data class ConfirmHost(val key: HostKey) : SetupPhase
     data object NeedBundle : SetupPhase
+    /** 관리자 권한이 필요하다. 건너뛰어도 설치는 된다. */
+    data object NeedAdmin : SetupPhase
     data class NeedPassphrase(val keyId: String) : SetupPhase
     data class Failed(val message: String, val cause: Throwable? = null, val code: String? = null) : SetupPhase
     data class Done(val version: String, val note: String?, val models: Int = 0) : SetupPhase
@@ -267,9 +320,11 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
     private var job: Job? = null
+    private var skipAdmin = false
 
-    fun start(reinstall: Boolean = false) {
+    fun start(reinstall: Boolean = false, skipAdmin: Boolean = false) {
         if (job?.isActive == true) return
+        this.skipAdmin = skipAdmin
         _state.value = State(SetupPhase.Running("접속하는 중"))
         job = active.scope.launch { run(reinstall) }
     }
@@ -297,10 +352,16 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
             try {
                 val bundle = Bundles.picked(app.context) ?: if (BuildConfig.RELEASE_BASE_URL.isEmpty()) Bundles.fromAssets(app.context) else null
                 Installer(ssh, app.asset("installer/bootstrap.sh"), ReleaseVerifier(app.asset("installer/signing.pub").toString(Charsets.US_ASCII)),
-                    BuildConfig.RELEASE_BASE_URL, BuildConfig.SERVER_VERSION, bundle, HttpDownloader(File(app.context.cacheDir, "release")), { p -> _state.update { it.copy(host = p.host()) } }) { p ->
+                    BuildConfig.RELEASE_BASE_URL, BuildConfig.SERVER_VERSION, bundle, HttpDownloader(File(app.context.cacheDir, "release")), { p ->
+                        _state.update { it.copy(host = p.host()) }
+                        // 권한 없이 되면 조용히 지나가고, 안 되면 설치하기 전에 묻는다.
+                        val ask = !skipAdmin && p.systemdUser && !p.linger && (reinstall || active.profile?.setupDone != true)
+                        if (ask && ssh.exec(AdminTasks.LINGER_CHECK).exitCode != 0) throw NeedLinger()
+                    }) { p ->
                     _state.update { s -> s.copy(steps = s.steps.map { if (it.step == p.step) p else it }) }
                 }.run(reinstall)
-            } catch (e: CancellationException) { throw e } catch (e: Exception) { fail(e.message ?: "설치에 실패했습니다.", e); return }
+            } catch (e: CancellationException) { throw e } catch (e: NeedLinger) { _state.update { it.copy(phase = SetupPhase.NeedAdmin) }; return
+            } catch (e: Exception) { fail(e.message ?: "설치에 실패했습니다.", e); return }
         }
         var deferred = false
         val version = when (outcome) {

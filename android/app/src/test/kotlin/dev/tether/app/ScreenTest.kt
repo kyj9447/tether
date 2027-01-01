@@ -132,9 +132,29 @@ class ScreenTest {
     @Test fun `연결이 없어도 프로파일을 본다`() { show(seeded(), true, Screen.Settings, Screen.Profiles); wait("빠른 답변"); shot("27-profiles-offline-dark") }
     @Test fun `맞는 백엔드를 먼저, 못 쓰는 것은 이유를 보인다`() {
         val server = FakeServer(); val app = seeded(server); show(app, false, Screen.Home, Screen.AddBackend); app.onForeground(); wait("설치됨, 관리하기"); wait("workstation")
-        rule.onAllNodesWithText("halogen").assertCountEquals(0); rule.onNodeWithText("이 서버에서 쓸 수 없는 백엔드 2개").performScrollTo().performClick(); wait("gfx1151"); shot("45-add-backend-light")
+        rule.onAllNodesWithText("halogen").assertCountEquals(0); rule.onNodeWithText("이 서버에서 쓸 수 없는 백엔드 1개").performScrollTo().performClick(); wait("gfx1151"); shot("45-add-backend-light")
         rule.onNodeWithText("설치 (약 20 GB)").performScrollTo().performClick()
         rule.waitUntil(5_000) { server.calls.any { it.first == "engine.install" && it.second["id"].toString() == "\"snowllm\"" } }
+    }
+    @Test fun `권한이 필요한 백엔드는 sudo 암호를 받아 처리하고 이어서 설치한다`() {
+        val server = FakeServer(); val app = seeded(server); val p = app.profiles.profiles.value.single()
+        app.profiles.save(p.copy(id = "p2", name = "관리자", user = "boss")); app.profiles.save(p.copy(id = "p3", name = "다른 서버", user = "x", host = "10.0.0.9"))
+        show(app, false, Screen.Home, Screen.AddBackend); app.onForeground(); wait("FastFlowLM")
+        rule.onNodeWithText("권한 설정하고 설치 (약 1 GB)").performScrollTo().performClick(); wait("관리자 권한이 필요합니다")
+        rule.onNodeWithText("실행할 명령 보기").performScrollTo().performClick(); wait("90-tether-dev.conf")
+        assertEquals(listOf("dev", "boss"), app.active.value!!.admin.accounts().map { it.user })
+        fun enter(t: String) { rule.onNodeWithText("dev 의 sudo 암호").performScrollTo().performTextInput(t); rule.onNodeWithText("관리자 권한으로 실행").performScrollTo().performClick() }
+        enter("wrong"); wait("암호가 맞지 않습니다"); rule.onAllNodesWithText("wrong", substring = true).assertCountEquals(0); shot("47-sudo-light")
+        assertTrue(server.calls.none { it.first == "engine.install" })
+        enter("right"); rule.waitUntil(10_000) { server.calls.any { it.first == "engine.install" && it.second["id"].toString() == "\"flm\"" } }
+        assertEquals(listOf("wrong", "right"), server.passwords.toList()); assertTrue(server.commands.none { "right" in it || "wrong" in it })
+    }
+    @Test fun `저장된 키가 있으면 새 연결에서 골라 둔다`() {
+        val app = seeded(); show(app, false, Screen.Connections)
+        rule.onNodeWithText("SSH 연결 추가").performScrollTo().performClick(); wait("다른 키 사용"); shot("08-new-connection-light")
+        assertEquals(app.profiles.profiles.value.single().keyId, app.form.keyId); assertNull(app.form.id)
+        rule.onAllNodesWithText("새 키 만들기").assertCountEquals(0)
+        rule.onNodeWithText("다른 키 사용").performClick(); wait("키 가져오기"); rule.onNodeWithText("새 키 만들기").assertIsDisplayed()
     }
     @Test fun `모든 배포처에서 찾아 크기를 고르고 설치한다`() {
         val server = FakeServer(); val app = seeded(server); show(app, false, Screen.Home, Screen.Settings, Screen.Backend("llama_cpp"), Screen.FindModel("llama_cpp")); app.onForeground()

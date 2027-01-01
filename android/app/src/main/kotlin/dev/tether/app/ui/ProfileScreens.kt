@@ -38,8 +38,8 @@ fun EditConnectionScreen() {
         val key = keys.firstOrNull { it.id == form.keyId }
         if (key != null) KeySummary(key) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SoftButton("등록 방법", { nav.go(Screen.RegisterKey(key.id, true)) })
-                SoftButton("다른 키", { nav.go(Screen.Keys(true)) })
+                SoftButton("공개키 등록", { nav.go(Screen.RegisterKey(key.id, true)) })
+                SoftButton("다른 키 사용", { nav.go(Screen.Keys(true)) })
             }
         } else {
             Row(Modifier.height(IntrinsicSize.Min), Arrangement.spacedBy(10.dp)) {
@@ -48,6 +48,7 @@ fun EditConnectionScreen() {
             }
             if (keys.isNotEmpty()) SoftButton("저장된 키에서 고르기 (${keys.size})", { nav.go(Screen.Keys(true)) }, Modifier.fillMaxWidth())
         }
+        if (key != null && form.id == null) Hint("이 키의 공개키가 접속할 계정에 등록되어 있어야 합니다.")
         if (existing?.pin != null) Panel {
             Text("고정된 호스트 지문", style = MaterialTheme.typography.titleSmall)
             Text(existing.pin.fingerprint, style = Mono)
@@ -117,13 +118,13 @@ fun ConnectionsScreen() {
                 }
             }
         } }
-        SoftButton("SSH 연결 추가", { app.form = ProfileForm(keyId = null); nav.go(Screen.EditConnection) }, Modifier.fillMaxWidth(), Ico.Add)
+        SoftButton("SSH 연결 추가", { app.form = app.newForm(); nav.go(Screen.EditConnection) }, Modifier.fillMaxWidth(), Ico.Add)
         Hint("백엔드, 모델, 프로파일, 워크스페이스는 연결마다 따로 관리합니다.")
     }
     remove?.let { p ->
         Confirm("'${p.name}' 연결을 지울까요?", "이 휴대폰의 접속 정보와 세션 사본을 지웁니다. 서버의 세션, 모델, 파일은 그대로 남습니다.", "삭제", {
             app.deleteProfile(p.id)
-            if (app.profiles.profiles.value.isEmpty()) { app.form = ProfileForm(); nav.reset(Screen.EditConnection) }
+            if (app.profiles.profiles.value.isEmpty()) { app.form = app.newForm(); nav.reset(Screen.EditConnection) }
         }, { remove = null }, danger = true)
     }
 }

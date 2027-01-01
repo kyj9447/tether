@@ -43,6 +43,11 @@ fun SetupScreen(reinstall: Boolean) {
                 TextButton({ active.setup.cancel(); nav.back() }) { Text("취소") }
             }
             is SetupPhase.NeedPassphrase -> PassphrasePanel(p.keyId) { active.setup.start(reinstall) }
+            is SetupPhase.NeedAdmin -> {
+                AdminPanel(listOf(dev.tether.core.admin.AdminTasks.LINGER), "휴대폰 연결이 끊겨도 서버에서 작업이 이어지게 하려면 관리자 권한이 한 번 필요합니다.") { active.setup.start(reinstall, true) }
+                TextButton({ active.admin.reset(); active.setup.start(reinstall, true) }, Modifier.fillMaxWidth()) { Text("건너뛰기") }
+                Hint("건너뛰면 백그라운드 프로세스로 실행합니다. 서버를 재부팅한 뒤에는 앱이 접속할 때 다시 시작합니다.")
+            }
             is SetupPhase.NeedBundle -> Panel {
                 Text("설치 파일이 필요합니다", style = MaterialTheme.typography.titleMedium)
                 Text("이 앱에는 아직 배포 저장소 주소가 없습니다. 배포 묶음의 파일들(manifest.json, manifest.json.sig, tether-…)을 함께 고르거나, 이들을 담은 zip 하나를 고르세요. 서명을 확인한 뒤 SFTP 로 올립니다.", style = MaterialTheme.typography.bodyMedium)

@@ -5,6 +5,7 @@
 #       --product 가 없으면 데몬이 시험용 가짜 모델을 쓸 수 있다
 #   sshd.sh info  [--name NAME]
 #   sshd.sh stop  [--name NAME]                            컨테이너와 키 삭제
+# TETHER_TEST_BASE 에 다른 배포판 이미지를 주면 그 위에서 시험한다 (예: docker.io/library/ubuntu:26.04)
 # 키는 실행할 때마다 새로 만들며 ~/.cache/tether-dev/server/sshd/<이름>/ 에만 둔다.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +23,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 case $name in ''|*[!A-Za-z0-9_-]*) echo "이름이 잘못됐습니다" >&2; exit 2 ;; esac
-image=localhost/tether-test-sshd
+image=localhost/tether-test-sshd${TETHER_TEST_BASE:+-other}
 ctr=tether-test-sshd-$name
 dir=${TETHER_DEV_CACHE:-$HOME/.cache/tether-dev/server}/sshd/$name
 
@@ -35,7 +36,7 @@ info() {
 case $cmd in
     start)
         podman container exists "$ctr" && { echo "이미 실행 중입니다: $ctr (먼저 stop)" >&2; exit 1; }
-        podman build -q -t $image -f "$here/Containerfile.sshd" "$here" >&2
+        podman build -q ${TETHER_TEST_BASE:+--build-arg BASE=$TETHER_TEST_BASE} -t $image -f "$here/Containerfile.sshd" "$here" >&2
         rm -rf "$dir"
         mkdir -p "$dir/authorized_keys"
         chmod 700 "$dir"

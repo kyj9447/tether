@@ -73,15 +73,16 @@ fun AddBackendScreen() {
         engines.error?.takeIf { online }?.let { Notice(it, error = true) }; ErrorNotice(act)
         JobsPanel()
         if (list == null) { if (engines.loading) Waiting("서버에서 쓸 수 있는 백엔드를 확인하는 중"); return@Page }
-        val (ok, no) = list.partition { it.supported || it.installed != null }
+        val (ok, no) = list.partition { it.supported || it.installed != null || active.admin.tasks(it.fixes).isNotEmpty() }
         ok.forEach { e -> key(e.id) { Panel {
             var variant by remember { mutableStateOf<String?>(null) }
             val busy = jobs.any { it.active && it.kind == "engine" && it.params.str("engine") == e.id }
             Text(e.name, style = MaterialTheme.typography.titleMedium); Hint(e.description)
             e.warning?.let { Notice(it) }
             Hint("${e.source}, ${e.license}")
+            EngineFixes(e, { engines.reload() }, install = e.installed == null)
             if (e.installed != null) SoftButton("설치됨, 관리하기", { nav.go(Screen.Backend(e.id)) }, icon = Ico.Check)
-            else {
+            else if (e.supported) {
                 if (e.variants.size > 1) Choice("실행 방식", e.variants.map { it to variantLabel(it) + if (it == e.recommended) " (추천)" else "" }, variant ?: e.recommended, { variant = it })
                 SoftButton("설치 (약 ${e.needGib} GB)", { act.run { session.mergeJob(session.requireApi().installEngine(e.id, variant)) } }, icon = Ico.Download, enabled = online && !busy && !act.busy, busy = busy)
             }
@@ -91,8 +92,28 @@ fun AddBackendScreen() {
             TextButton({ others = !others }) { Text(if (others) "쓸 수 없는 백엔드 접기" else "이 서버에서 쓸 수 없는 백엔드 ${no.size}개") }
             if (others) no.forEach { e -> Panel { Text(e.name, style = MaterialTheme.typography.titleMedium); Hint(e.description); e.reason?.let { Notice(it) }; e.hint?.let { SelectionContainer { CodeBox(it) } } } }
         }
-        Hint("서버의 사용자 폴더에 설치하며 관리자 권한은 쓰지 않습니다.")
+        Hint("백엔드는 서버의 사용자 폴더에 설치합니다. 관리자 권한은 장치 권한이나 시스템 패키지가 필요할 때만 묻습니다.")
     }
+}
+
+/** 관리자 권한이 있으면 풀리는 문제. 누르면 암호를 받아 처리하고, 못 쓰던 백엔드는 이어서 설치한다. */
+@Composable
+private fun EngineFixes(e: Engine, reload: () -> Unit, install: Boolean) {
+    val active = LocalProfile.current; val session = active.session; var open by remember { mutableStateOf(false) }
+    if (active.admin.tasks(e.fixes).isEmpty()) return
+    if (!open) {
+        if (!e.supported) Hint(e.reason.orEmpty()) else Hint("지금은 CPU 로만 실행할 수 있습니다.")
+        SoftButton(if (e.supported) "GPU 사용 설정" else if (install) "권한 설정하고 설치 (약 ${e.needGib} GB)" else "권한 설정", { active.admin.reset(); open = true }, icon = Ico.Key)
+        return
+    }
+    AdminPanel(e.fixes, e.reason ?: "GPU 를 쓰려면 관리자 권한이 한 번 필요합니다.") {
+        val api = session.requireApi(); val now = api.engines().first { it.id == e.id }
+        reload()
+        if (now.fixes.any { it in e.fixes }) throw IllegalStateException("설정했지만 아직 적용되지 않았습니다. 서버를 재부팅한 뒤 다시 확인하세요.")
+        if (!now.supported) throw IllegalStateException(now.reason ?: "아직 쓸 수 없습니다.")
+        if (install && !e.supported) session.mergeJob(api.installEngine(e.id, null))
+    }
+    TextButton({ open = false }, enabled = !active.admin.state.collectAsStateWithLifecycle().value.running) { Text("닫기") }
 }
 private fun variantLabel(v: String) = when { v == "vulkan" -> "GPU (Vulkan)"; v.startsWith("cuda") -> "NVIDIA GPU (${v.uppercase()})"; v == "rocm" -> "AMD GPU (ROCm)"; v == "cpu" -> "CPU 만"; v == "podman" || v == "docker" -> "컨테이너 ($v)"; v == "npu" -> "NPU"; else -> v }
 
@@ -140,7 +161,8 @@ fun BackendScreen(id: String) {
             Pair2("상태", e.installed?.let { "${it.version} 설치됨 (${variantLabel(it.variant)})" } ?: "설치 안 됨")
             if (e.outdated) Pair2("새 버전", e.latest!!)
             Pair2("받는 곳", e.source); Pair2("라이선스", e.license)
-            if (!e.supported) e.reason?.let { Notice(it) }
+            if (!e.supported && e.fixes.isEmpty()) e.reason?.let { Notice(it) }
+            EngineFixes(e, { engines.reload() }, install = false)
             if (e.supported && e.variants.size > 1) Choice("실행 방식", e.variants.map { it to variantLabel(it) + if (it == e.recommended) " (추천)" else "" }, variant ?: e.installed?.variant ?: e.recommended, { variant = it })
             val change = variant != null && variant != e.installed?.variant
             if (e.supported && (e.installed == null || e.outdated || change)) SoftButton(when { e.installed == null -> "설치 (약 ${e.needGib} GB)"; change -> "바꾸기"; else -> "업데이트" }, { act.run { session.mergeJob(session.requireApi().installEngine(e.id, variant)) } }, icon = Ico.Download, enabled = online && !busy && !act.busy, busy = busy)

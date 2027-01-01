@@ -8,12 +8,11 @@ probe)
 	done
 	[ -n "$npu" ] || no "AMD NPU(Ryzen AI)가 없거나 드라이버(amdxdna)가 꺼져 있습니다"
 	[ "$npu" = 0x17f0 ] || no "XDNA2 NPU(Ryzen AI 300 이후)가 필요합니다"
-	ok=
-	for a in /dev/accel/accel*; do [ -r "$a" ] && [ -w "$a" ] && ok=1; done
-	[ -n "$ok" ] || no "NPU 를 쓸 권한이 없습니다" "sudo usermod -aG render $(id -un)"
+	rw_any /dev/accel/accel* || need "NPU 를 쓸 권한이 없습니다" "sudo usermod -aG render $(id -un)" npu
 	l=$(ulimit -Hl)
-	[ "$l" = unlimited ] || no "NPU 가 쓸 메모리를 고정할 권한이 없습니다 (memlock $l KiB)" \
-		"echo '$(id -un) - memlock unlimited' | sudo tee /etc/security/limits.d/90-tether-npu.conf 후 서버 재부팅"
+	[ "$l" = unlimited ] || need "NPU 가 쓸 메모리를 고정할 권한이 없습니다 (memlock $l KiB)" \
+		"echo '$(id -un) - memlock unlimited' | sudo tee /etc/security/limits.d/90-tether-$(id -un).conf" memlock
+	ready
 	out supported 1
 	gfx | grep -qx 110501 && out warning "이 기종(Strix Halo)은 GPU 와 NPU 를 동시에 쓰면 컴퓨터가 멈출 수 있습니다. Tether 는 둘을 함께 켜지 않지만, 다른 프로그램의 GPU 사용은 막지 못합니다"
 	out variant npu
