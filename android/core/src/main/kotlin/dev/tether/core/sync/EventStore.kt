@@ -1,14 +1,19 @@
 package dev.tether.core.sync
 
 import dev.tether.core.model.ThreadEvent
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
 enum class PendingState { SENDING, UNKNOWN, ACCEPTED, FAILED }
 
 /** 아직 이벤트로 확인되지 않은 보낸 메시지. 같은 [clientId] 로만 다시 보내므로 두 번 실행되지 않는다. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class PendingTurn(
-    val threadId: String, val clientId: String, val text: String, val catalogId: String?, val effort: String?,
+    val threadId: String, val clientId: String, val text: String,
+    // 0.1 버전이 저장해 둔 것도 읽는다
+    @JsonNames("catalog_id") val profileId: String? = null, @JsonNames("effort") val thinking: String? = null,
     val createdAt: Long, val state: PendingState, val error: String? = null,
 )
 

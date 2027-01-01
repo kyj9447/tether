@@ -106,6 +106,46 @@ check_url() {
 
 # ---------------------------------------------------------------- probe
 
+# 설치 전에 보여 줄 하드웨어. 모르는 것은 비워 둔다
+probe_hardware() {
+    osn=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -n 1)
+    cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
+    thr=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || thr=
+    case $thr in ''|*[!0-9]*) thr=0 ;; esac
+    ram=$(awk '/^MemTotal:/ { printf "%.0f", $2 * 1024 }' /proc/meminfo 2>/dev/null)
+    gpus=
+    npu=
+    add_gpu() { # 이름 전용메모리 공유메모리
+        gpus="$gpus${gpus:+,}{\"name\":$(qstr "$1"),\"total\":${2:-0},\"shared_total\":${3:-null}}"
+    }
+    if have nvidia-smi; then
+        nv=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null) || nv=
+        while IFS=, read -r n m; do
+            m=$(printf %s "$m" | tr -cd 0-9)
+            [ -n "$m" ] && add_gpu "$n" "$((m * 1048576))" ""
+        done <<EOF
+$nv
+EOF
+    fi
+    for d in /sys/class/drm/card[0-9]*/device; do
+        [ -r "$d/mem_info_vram_total" ] || continue
+        case $d in *-*) continue ;; esac
+        v=$(cat "$d/mem_info_vram_total")
+        g=$(cat "$d/mem_info_gtt_total" 2>/dev/null) || g=
+        n=$(cat "$d/product_name" 2>/dev/null) || n=
+        if [ "$v" -lt 17179869184 ] && [ "${g:-0}" -gt "$((v * 2))" ]; then
+            case $cpu in *" w/ "*) [ -n "$n" ] || n="AMD ${cpu##* w/ }" ;; esac
+        else
+            g=
+        fi
+        add_gpu "${n:-AMD GPU}" "$v" "$g"
+    done
+    for d in /sys/class/accel/accel*/device; do
+        [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1022 ] && npu="AMD $(cat "$d/vbnv" 2>/dev/null || echo NPU)"
+    done
+    return 0
+}
+
 cmd_probe() {
     os=$(uname -s | tr 'A-Z' 'a-z')
     arch=$(uname -m)
@@ -124,9 +164,11 @@ cmd_probe() {
     linger_on && li=true
     fb=$(free_bytes "$SHARE")
     inst=$(version_of "$SHARE/current/tether")
-    printf '{"type":"probe","os":%s,"arch":%s,"target":%s,"home":%s,"downloader":%s,"sha256":%s,"systemd_user":%s,"linger":%s,"free_bytes":%s,"installed_version":%s}\n' \
+    probe_hardware
+    printf '{"type":"probe","os":%s,"arch":%s,"target":%s,"home":%s,"downloader":%s,"sha256":%s,"systemd_user":%s,"linger":%s,"free_bytes":%s,"installed_version":%s,"os_name":%s,"cpu":%s,"threads":%s,"memory_bytes":%s,"gpus":[%s],"npu":%s}\n' \
         "$(qstr "$os")" "$(qstr "$arch")" "$(qnull "$target")" "$(qstr "$HOME")" \
-        "$(qnull "$(find_downloader)")" "$sha" "$su" "$li" "${fb:-0}" "$(qnull "$inst")"
+        "$(qnull "$(find_downloader)")" "$sha" "$su" "$li" "${fb:-0}" "$(qnull "$inst")" \
+        "$(qnull "$osn")" "$(qnull "$cpu")" "${thr:-0}" "${ram:-0}" "$gpus" "$(qnull "$npu")"
 }
 
 # ---------------------------------------------------------------- fetch-text

@@ -11,7 +11,7 @@ class TimelineTest {
     private fun ev(type: String, data: String) = ThreadEvent("T", ++seq, seq * 100, "t1", type, json(data))
 
     private val turn = listOf(
-        ev("turn.started", """{"text":"고쳐 줘","catalog_id":"m","effort":"low","client_id":"c"}"""),
+        ev("turn.started", """{"text":"고쳐 줘","profile_id":"m","thinking":"low","client_id":"c"}"""),
         ev("reasoning.delta", """{"item_id":"r","text":"생각"}"""), ev("reasoning.completed", """{"item_id":"r","text":"생각 끝"}"""),
         ev("approval.requested", """{"approval_id":"a","item_id":"x","name":"shell","summary":"ls","arguments":{"command":"ls"}}"""),
         ev("approval.resolved", """{"approval_id":"a","decision":"approve"}"""),
@@ -68,5 +68,22 @@ class TimelineTest {
         assertTrue(build(ask).diff!!.endsWith("+b"))
         val denied = build(ask, event(2, "approval.resolved", """{"approval_id":"a","decision":"deny","reason":"daemon_restart"}"""))
         assertEquals("daemon_restart", denied.approval!!.reason); assertNull("거부한 변경은 보이지 않는다", denied.diff)
+    }
+    @Test fun `서브에이전트의 승인은 그 요청을 담아 부모 카드에 붙는다`() {
+        val b = TimelineBuilder(); seq = 0
+        b.apply(ev("turn.started", """{"text":"x","catalog_id":"old","effort":"low"}"""))
+        b.snapshot().first().let { it as TimelineItem.User; assertEquals("old" to "low", it.profileId to it.thinking) }
+        b.apply(ev("tool.started", """{"item_id":"s","name":"subagent","arguments":{"task":"고쳐"},"summary":"고쳐"}"""))
+        b.apply(ev("subagent.started", """{"item_id":"s","thread_id":"T2","profile_id":"p","profile":"빠름","thinking":"on"}"""))
+        b.apply(ev("approval.requested", """{"approval_id":"a","item_id":"s","subagent":"T2","name":"shell","summary":"ls","arguments":{"command":"ls"},"diff":null}"""))
+        val t = b.snapshot().filterIsInstance<TimelineItem.Tool>().single()
+        assertEquals("subagent", t.name); assertEquals(SubagentInfo("T2", "p", "빠름", "on"), t.subagent); assertEquals("shell", t.approval!!.request!!.name); assertTrue(t.approval!!.open)
+        b.apply(ev("approval.resolved", """{"approval_id":"a","decision":"approve"}"""))
+        b.apply(ev("tool.completed", """{"item_id":"s","ok":true,"output":"끝","files":[{"path":"/p/a.png","kind":"image"},{"path":"/p/b.webm","kind":"video"}]}"""))
+        val u = b.snapshot().filterIsInstance<TimelineItem.Tool>().single(); assertFalse(u.approval!!.open); assertEquals(listOf(false, true), u.files.map { it.video })
+    }
+    @Test fun `이전 버전이 보관한 보낸 메시지를 읽는다`() {
+        val p = TetherJson.decodeFromString(PendingTurn.serializer(), """{"thread_id":"t","client_id":"c","text":"x","catalog_id":"m","effort":"low","created_at":1,"state":"UNKNOWN"}""")
+        assertEquals("m" to "low", p.profileId to p.thinking)
     }
 }

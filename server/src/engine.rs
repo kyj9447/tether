@@ -23,7 +23,7 @@ pub struct Engine {
     script: &'static str,
 }
 
-pub const ENGINES: [Engine; 3] = [
+pub const ENGINES: [Engine; 5] = [
     Engine {
         id: "llama_cpp",
         homepage: "https://github.com/ggml-org/llama.cpp",
@@ -47,6 +47,22 @@ pub const ENGINES: [Engine; 3] = [
         license: "Apache-2.0 (커널은 소스 비공개)",
         need_gib: 20,
         script: include_str!("../engines/snowllm.sh"),
+    },
+    Engine {
+        id: "flm",
+        homepage: "https://github.com/ROCm/FastFlowLM",
+        source: "GitHub 공식 릴리스",
+        license: "MIT (NPU 커널은 소스 비공개)",
+        need_gib: 1,
+        script: include_str!("../engines/flm.sh"),
+    },
+    Engine {
+        id: "sdcpp",
+        homepage: "https://github.com/leejet/stable-diffusion.cpp",
+        source: "GitHub 공식 릴리스",
+        license: "MIT",
+        need_gib: 3,
+        script: include_str!("../engines/sdcpp.sh"),
     },
 ];
 
@@ -86,6 +102,7 @@ struct Probe {
     supported: bool,
     reason: Option<String>,
     hint: Option<String>,
+    warning: Option<String>,
     variants: Vec<String>,
     recommended: String,
 }
@@ -101,6 +118,7 @@ async fn probe(paths: &Paths, e: &Engine) -> Probe {
         reason: one("reason").or_else(|| (!supported).then(|| "서버 환경을 확인하지 못했습니다".into())),
         supported,
         hint: one("hint"),
+        warning: one("warning"),
         variants: get("variant"),
         recommended: one("recommended").unwrap_or_default(),
     }
@@ -129,10 +147,14 @@ async fn latest(id: &str) -> anyhow::Result<String> {
             let best = tags["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| Some((num(s)?, s))).max();
             best.map(|b| b.1.to_string()).unwrap_or_default()
         }
+        "flm" | "sdcpp" => hub::json(&http, &format!("{}/releases/latest", api(id)), None).await?["tag_name"].as_str().unwrap_or("").to_string(),
         // PyPI 의 대표 버전은 개발판을 제외한 최신 정식판이다
         _ => hub::json(&http, "https://pypi.org/pypi/snowllm/json", None).await?["info"]["version"].as_str().unwrap_or("").to_string(),
     };
-    anyhow::ensure!(!v.is_empty() && v.len() < 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'), "최신 버전을 알 수 없습니다");
+    anyhow::ensure!(
+        !v.is_empty() && v.len() < 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) && !v.starts_with(['.', '-']),
+        "최신 버전을 알 수 없습니다"
+    );
     c.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), (now_ms(), v.clone()));
     Ok(v)
 }
@@ -140,13 +162,13 @@ async fn latest(id: &str) -> anyhow::Result<String> {
 pub async fn list(app: &App) -> Value {
     let cfg = app.config();
     let one = |e: &'static Engine| {
-        let models = cfg.cfg.backends.iter().filter(|b| b.adapter == e.id).count();
+        let models = cfg.cfg.models.iter().filter(|b| b.engine == e.id).count();
         async move {
             let (p, l) = tokio::join!(probe(&app.paths, e), tokio::time::timeout(Duration::from_secs(6), latest(e.id)));
             let inst = installed(&app.paths, e.id);
             json!({"id": e.id, "name": name(e.id), "description": crate::adapters::find(e.id).map_or("", |a| a.description),
                    "homepage": e.homepage, "source": e.source, "license": e.license, "need_gib": e.need_gib,
-                   "supported": p.supported, "reason": p.reason, "hint": p.hint, "variants": p.variants, "recommended": p.recommended,
+                   "supported": p.supported, "reason": p.reason, "hint": p.hint, "warning": p.warning, "media": crate::adapters::find(e.id).is_some_and(|a| a.media), "variants": p.variants, "recommended": p.recommended,
                    "installed": inst.map(|(v, k)| json!({"version": v, "variant": k})),
                    "latest": l.ok().and_then(Result::ok), "models": models})
         }
@@ -170,8 +192,8 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     std::fs::create_dir_all(&d)?;
     hub::need_space(&d, e.need_gib << 30)?;
     let mut files = vec![];
-    if id == "llama_cpp" {
-        files = llama_files(app, ctx, &version, &kind).await?;
+    if matches!(id, "llama_cpp" | "flm" | "sdcpp") {
+        files = release_files(app, ctx, id, &version, &kind).await?;
     }
     // 바꾸는 동안 이 엔진을 쓰지 않게 한다. 진행 중인 작업이 있으면 끝날 때까지 기다린다
     let _guard = app.hold_engine(ctx, e.id).await?;
@@ -184,8 +206,18 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     Ok(())
 }
 
-async fn llama_files(app: &App, ctx: &Ctx, tag: &str, kind: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let api = hub::env("TETHER_LLAMA_API").unwrap_or_else(|| "https://api.github.com/repos/ggml-org/llama.cpp".into());
+fn api(id: &str) -> String {
+    let (k, repo) = match id {
+        "llama_cpp" => ("TETHER_LLAMA_API", "ggml-org/llama.cpp"),
+        "flm" => ("TETHER_FLM_API", "ROCm/FastFlowLM"),
+        _ => ("TETHER_SD_API", "leejet/stable-diffusion.cpp"),
+    };
+    hub::env(k).unwrap_or_else(|| format!("https://api.github.com/repos/{repo}"))
+}
+
+/// GitHub 릴리스에서 이 서버에 맞는 파일을 받는다
+async fn release_files(app: &App, ctx: &Ctx, id: &str, tag: &str, kind: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let api = api(id);
     let http = hub::client()?;
     let rel = hub::json(&http, &format!("{api}/releases/tags/{tag}"), None).await?;
     let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
@@ -193,15 +225,22 @@ async fn llama_files(app: &App, ctx: &Ctx, tag: &str, kind: &str) -> anyhow::Res
         "cpu" => format!("llama-{tag}-bin-ubuntu-{arch}.tar.gz"),
         k => format!("llama-{tag}-bin-ubuntu-{k}-{arch}.tar.gz"),
     };
+    // 실제 파일 이름이 조건에 맞는지
+    let is = |want: &str, n: &str| match id {
+        // 이름에 든 판 표시가 태그와 조금 다르다
+        "sdcpp" => n.contains("-bin-Linux-") && n.ends_with(&if kind == "cpu" { "-x86_64.zip".into() } else { format!("-x86_64-{kind}.zip") }),
+        "flm" => n == format!("fastflowlm_{}_linux.tar.gz", tag.trim_start_matches('v')),
+        _ => n == want,
+    };
     let mut names = vec![main.clone()];
-    if kind.starts_with("cuda") {
+    if id == "llama_cpp" && kind.starts_with("cuda") {
         names.push(format!("cudart-{main}"));
     }
-    let to = dir(&app.paths, "llama_cpp").join("download");
+    let to = dir(&app.paths, id).join("download");
     let mut out = vec![];
     for n in names {
-        let a = rel["assets"].as_array().into_iter().flatten().find(|a| a["name"] == n.as_str());
-        let a = a.ok_or_else(|| anyhow::anyhow!("이 서버에 맞는 파일이 릴리스에 없습니다: {n}"))?;
+        let a = rel["assets"].as_array().into_iter().flatten().find(|a| a["name"].as_str().is_some_and(|x| is(&n, x)));
+        let a = a.ok_or_else(|| anyhow::anyhow!("이 서버에 맞는 파일이 릴리스에 없습니다"))?;
         let sha = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or_else(|| anyhow::anyhow!("릴리스에 해시가 없어 확인할 수 없습니다"))?;
         let f = hub::File {
             url: a["browser_download_url"].as_str().unwrap_or("").into(),
@@ -211,7 +250,7 @@ async fn llama_files(app: &App, ctx: &Ctx, tag: &str, kind: &str) -> anyhow::Res
         };
         out.push(f);
     }
-    ctx.step(format!("{} {tag} 내려받기", name("llama_cpp")));
+    ctx.step(format!("{} {tag} 내려받기", name(id)));
     hub::download(&http, ctx, &out, None).await?;
     Ok(out.into_iter().map(|f| f.path).collect())
 }
@@ -266,7 +305,7 @@ pub async fn remove(app: &App, id: &str) -> RpcResult {
     if installed(&app.paths, id).is_none() && !dir(&app.paths, id).exists() {
         return Err(RpcError::not_found("설치되지 않은 엔진입니다"));
     }
-    if let Some(b) = app.config().cfg.backends.iter().find(|b| b.adapter == id) {
+    if let Some(b) = app.config().cfg.models.iter().find(|b| b.engine == id) {
         return Err(RpcError::conflict(format!("이 엔진을 쓰는 모델이 있습니다: {}. 모델을 먼저 지우세요", b.name)));
     }
     if app.jobs.engine_busy(id) {
@@ -295,20 +334,67 @@ pub fn launch(paths: &Paths, b: &crate::config::Backend, r: &serde_json::Map<Str
         "llama_cpp" => {
             let exe = cur.join("llama-server");
             let mut v = own(&[
-                &exe.to_string_lossy(), "-m", text(r, "model_path"), "--host", "127.0.0.1", "--port", &port, "-np", &slots, "-c", &total,
-                "--cache-type-k", text(r, "cache_type_k"), "--cache-type-v", text(r, "cache_type_v"), "--jinja", "--no-webui",
+                &exe.to_string_lossy(),
+                "-m",
+                text(r, "model_path"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "-np",
+                &slots,
+                "-c",
+                &total,
+                "--cache-type-k",
+                text(r, "cache_type_k"),
+                "--cache-type-v",
+                text(r, "cache_type_v"),
+                "--jinja",
+                "--no-webui",
+                "-lv",
+                "4",
             ]);
-            if int(r, "gpu_layers") >= 0 {
+            if text(r, "device") == "cpu" {
+                v.extend(own(&["--device", "none", "-ngl", "0"]));
+            } else if text(r, "device") == "gpu" {
+                v.extend(own(&["-ngl", "999"]));
+            } else if int(r, "gpu_layers") >= 0 {
                 v.extend(["-ngl".into(), int(r, "gpu_layers").to_string()]);
+            }
+            if !text(r, "mmproj").is_empty() {
+                v.extend(own(&["--mmproj", text(r, "mmproj")]));
+                if text(r, "device") == "cpu" {
+                    v.push("--no-mmproj-offload".into());
+                }
             }
             v.extend(strings(r, "extra_args"));
             (v, vec![])
         }
+        "flm" => {
+            let exe = cur.join("flm");
+            let v = own(&[&exe.to_string_lossy(), "serve", text(r, "tag"), "--host", "127.0.0.1", "--port", &port, "--ctx-len", &ctx, "--cors", "0"]);
+            (v, vec![("FLM_MODEL_PATH".into(), text(r, "model_dir").into()), ("FLM_DISABLE_UPDATE_CHECK".into(), "1".into())])
+        }
         "halogen" => {
             let image = std::fs::read_to_string(cur.join("image")).map_err(|e| e.to_string())?;
             let groups: &[&str] = if kind == "docker" { &["--group-add", "video", "--group-add", "render"] } else { &["--group-add", "keep-groups"] };
-            let mut v = own(&[&kind, "run", "--rm", "--name", &container(paths, &b.id), "--pull=never", "-p", &format!("127.0.0.1:{port}:8731"),
-                "--device", "/dev/kfd", "--device", "/dev/dri", "--ipc=host", "--ulimit", "memlock=-1:-1"]);
+            let mut v = own(&[
+                &kind,
+                "run",
+                "--rm",
+                "--name",
+                &container(paths, &b.id),
+                "--pull=never",
+                "-p",
+                &format!("127.0.0.1:{port}:8731"),
+                "--device",
+                "/dev/kfd",
+                "--device",
+                "/dev/dri",
+                "--ipc=host",
+                "--ulimit",
+                "memlock=-1:-1",
+            ]);
             v.extend(own(groups));
             for e in [
                 format!("HALOGEN_CHECKPOINT=/models/{}", text(r, "checkpoint")),
@@ -318,18 +404,49 @@ pub fn launch(paths: &Paths, b: &crate::config::Backend, r: &serde_json::Map<Str
             ] {
                 v.extend(["-e".to_string(), e]);
             }
-            v.extend(own(&["--mount", &format!("type=bind,src={},dst=/models,ro", text(r, "model_dir")), image.trim()]));
+            v.extend(own(&["--mount", &format!("type=bind,src={},dst=/models,ro", text(r, "model_dir"))]));
+            // 다른 자리의 파일을 재사용한 모델은 링크가 가리키는 폴더도 보여야 한다
+            for d in link_targets(std::path::Path::new(text(r, "model_dir"))) {
+                v.extend(own(&["--mount", &format!("type=bind,src={d},dst={d},ro")]));
+            }
+            v.push(image.trim().into());
             (v, vec![])
         }
         "snowllm" => {
             let exe = cur.join("bin/snowllm");
-            let mut v = own(&[&exe.to_string_lossy(), text(r, "recipe"), "--dir", text(r, "model_dir"), "--host", "127.0.0.1", "--port", &port,
-                "--max-num-seqs", &slots, "--max-model-len", &total]);
+            let mut v = own(&[
+                &exe.to_string_lossy(),
+                text(r, "recipe"),
+                "--dir",
+                text(r, "model_dir"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--max-num-seqs",
+                &slots,
+                "--max-model-len",
+                &total,
+            ]);
             v.extend(strings(r, "extra_args"));
             (v, snow_env(paths))
         }
         _ => return Err(format!("알 수 없는 엔진입니다 ({version})")),
     })
+}
+
+fn link_targets(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_symlink() => {
+                out.extend(e.path().canonicalize().ok().and_then(|p| Some(p.parent()?.to_str()?.to_string())).filter(|p| !p.contains(',')))
+            }
+            Ok(t) if t.is_dir() => out.extend(link_targets(&e.path())),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// SnowLLM 의 설정은 전용 폴더에 두고 사용 통계 전송은 끈다

@@ -95,8 +95,21 @@ class DataTest {
         val doc = json(CONFIG)["document"] as kotlinx.serialization.json.JsonObject
         val adapters = dev.tether.core.model.TetherJson.decodeFromString<List<dev.tether.core.model.Adapter>>(ADAPTERS)
         fun l(p: String) = dev.tether.app.ui.pointerLabel(p, doc, adapters)
-        assertEquals("엔진 설정 › Qwen 코딩 35B › 슬롯 수", l("/backends/1/settings/slots")); assertEquals("모델 › Qwen 코딩 35B › Effort › 높음 › 컨텍스트 한도", l("/catalog/0/efforts/1/context_limit"))
-        assertEquals("엔진 설정 › Qwen 코딩 35B › new_key", l("/backends/1/settings/new_key")); assertEquals("기본 모델", l("/default_catalog_id")); assertEquals("전체", l(""))
+        assertEquals("프로파일 › Qwen 코딩 › 슬롯 수", l("/profiles/0/settings/slots")); assertEquals("프로파일 › Qwen 코딩 › 허용 thinking", l("/profiles/0/thinking/1"))
+        assertEquals("프로파일 › Qwen 코딩 › new_key", l("/profiles/0/settings/new_key")); assertEquals("기본 프로파일", l("/default_profile_id")); assertEquals("전체", l(""))
+    }
+
+    @Test fun `메모리 나누기의 합은 전체와 같다`() {
+        val s = FakeServer().answer("system.monitor").let { dev.tether.app.ui.memorySplit(dev.tether.core.model.TetherJson.decodeFromString(dev.tether.core.model.Monitor.serializer(), it)) }
+        assertEquals(s.total, s.model + s.kv + s.other + s.rest + s.free); assertEquals(30212560384, s.tether); assertEquals(21500000000, s.model); assertFalse(s.estimated)
+    }
+
+    @Test fun `프로파일은 세션, 워크스페이스, 서버 기본값 순서로 고른다`() {
+        val doc = json(CONFIG)["document"] as kotlinx.serialization.json.JsonObject
+        val p = dev.tether.core.model.Project("p", "p", "/p", defaultProfileId = "quick"); val t = dev.tether.core.model.ThreadInfo("t", "p", profileId = "qwen", thinking = "off")
+        fun pick(w: Pair<String?, String?>, t: dev.tether.core.model.ThreadInfo?, p: dev.tether.core.model.Project?) = dev.tether.app.ui.pickProfile(doc, w, t, p)!!.let { (a, b) -> a["id"].toString().trim('"') to b!!["id"].toString().trim('"') }
+        assertEquals("qwen" to "on", pick(null to null, null, null)); assertEquals("quick" to "off", pick(null to null, null, p)); assertEquals("qwen" to "off", pick(null to null, t, p))
+        assertEquals("그 프로파일이 허용하지 않는 thinking 은 쓰지 않는다", "quick" to "off", pick("quick" to "on", t, p)); assertEquals("이미지 프로파일로는 대화하지 않는다", "qwen" to "on", pick("flux" to null, null, null))
     }
 
     @Test fun `설정 초안은 서버와 같아지면 사라지고 다시 켜도 남는다`() = runBlocking<Unit> {

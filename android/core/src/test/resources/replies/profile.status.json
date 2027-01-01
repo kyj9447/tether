@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "id": "mock-chat",
+      "state": "ready",
+      "pid": null,
+      "error": null,
+      "since": 0,
+      "active_turns": 0,
+      "instance": "mock-chat"
+    }
+  ]
+}

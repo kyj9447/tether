@@ -22,7 +22,7 @@ class TetherApi(private val rpc: RpcClient) {
     @Serializable private class Adapters(val adapters: List<Adapter> = emptyList())
     @Serializable private class History(val items: List<HistoryItem> = emptyList())
     @Serializable private class Names(val names: List<String> = emptyList())
-    @Serializable private class Statuses(val items: List<BackendStatus> = emptyList())
+    @Serializable private class Statuses(val items: List<ProfileStatus> = emptyList())
     @Serializable private class Lines(val lines: List<String> = emptyList())
     @Serializable private class Engines(val items: List<Engine> = emptyList())
     @Serializable private class Models(val items: List<InstalledModel> = emptyList())
@@ -54,20 +54,21 @@ class TetherApi(private val rpc: RpcClient) {
     suspend fun secrets() = call("secret.list").decode(Names.serializer()).names
     suspend fun deleteSecret(name: String) { call("secret.delete") { put("name", name) } }
 
-    suspend fun backendStatus() = call("backend.status").decode(Statuses.serializer()).items
-    suspend fun backendStart(id: String) = call("backend.start", 180_000) { put("id", id) }.str("state") ?: "unknown"
-    suspend fun backendStop(id: String, force: Boolean) = call("backend.stop", 60_000) { put("id", id); put("force", force) }.str("state") ?: "unknown"
-    suspend fun backendTest(id: String, catalogId: String?, level: String) = call("backend.test", 300_000) {
-        put("id", id); put("catalog_id", catalogId); put("level", level)
-    }.decode(TestResult.serializer())
-    suspend fun backendLogs(id: String, limit: Int = 500) = call("backend.logs") { put("id", id); put("limit", limit) }.decode(Lines.serializer()).lines
+    suspend fun profileStatus() = call("profile.status").decode(Statuses.serializer()).items
+    suspend fun startProfile(id: String) = call("profile.start", 180_000) { put("id", id) }.str("state") ?: "unknown"
+    suspend fun stopProfile(id: String, force: Boolean) = call("profile.stop", 60_000) { put("id", id); put("force", force) }.str("state") ?: "unknown"
+    suspend fun testProfile(id: String) = call("profile.test", 300_000) { put("id", id); put("level", "inference") }.decode(TestResult.serializer())
+    suspend fun profileLogs(id: String, limit: Int = 500) = call("profile.logs") { put("id", id); put("limit", limit) }.decode(Lines.serializer()).lines
+
+    suspend fun host() = call("host.info").decode(HostInfo.serializer())
+    suspend fun monitor() = call("system.monitor").decode(Monitor.serializer())
 
     suspend fun engines() = call("engine.list", 60_000).decode(Engines.serializer()).items
     suspend fun installEngine(id: String, variant: String? = null) = call("engine.install") { put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
     suspend fun removeEngine(id: String) { call("engine.remove", 120_000) { put("id", id) } }
     suspend fun searchModels(engine: String, query: String, cursor: String?) = call("model.search", 60_000) { put("engine", engine); put("query", query); put("cursor", cursor) }.decode(ModelPage.serializer())
-    suspend fun modelFiles(engine: String, id: String) = call("model.files", 60_000) { put("engine", engine); put("id", id) }.decode(ModelFiles.serializer())
-    suspend fun installModel(engine: String, id: String, variant: String) = call("model.install") { put("engine", engine); put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
+    suspend fun modelFiles(engine: String, source: String, id: String) = call("model.files", 60_000) { put("engine", engine); put("source", source); put("id", id) }.decode(ModelFiles.serializer())
+    suspend fun installModel(engine: String, source: String, id: String, variant: String) = call("model.install") { put("engine", engine); put("source", source); put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
     suspend fun models() = call("model.list").decode(Models.serializer()).items
     suspend fun removeModel(key: String, force: Boolean) { call("model.remove", 120_000) { put("key", key); put("force", force) } }
     suspend fun jobs() = call("job.list").decode(Jobs.serializer()).items
@@ -80,7 +81,7 @@ class TetherApi(private val rpc: RpcClient) {
     }.decode(Project.serializer())
     suspend fun updateProject(p: Project) = call("project.update") {
         put("id", p.id); put("name", p.name); put("approval_policy", p.approvalPolicy)
-        put("default_catalog_id", p.defaultCatalogId); put("default_effort", p.defaultEffort); put("instructions", p.instructions ?: "")
+        put("default_profile_id", p.defaultProfileId); put("default_thinking", p.defaultThinking); put("instructions", p.instructions ?: "")
     }.decode(Project.serializer())
     suspend fun deleteProject(id: String) { call("project.delete") { put("id", id) } }
 
@@ -98,8 +99,8 @@ class TetherApi(private val rpc: RpcClient) {
     }.decode(ThreadInfo.serializer())
     suspend fun deleteThread(id: String) { call("thread.delete") { put("id", id) } }
 
-    suspend fun startTurn(threadId: String, clientId: String, text: String, catalogId: String?, effort: String?): String = call("turn.start") {
-        put("thread_id", threadId); put("client_id", clientId); put("text", text); put("catalog_id", catalogId); put("effort", effort)
+    suspend fun startTurn(threadId: String, clientId: String, text: String, profileId: String?, thinking: String?): String = call("turn.start") {
+        put("thread_id", threadId); put("client_id", clientId); put("text", text); put("profile_id", profileId); put("thinking", thinking)
     }.str("turn_id").orEmpty()
     suspend fun interrupt(threadId: String) { call("turn.interrupt") { put("thread_id", threadId) } }
     suspend fun respond(approvalId: String, decision: String) { call("approval.respond") { put("approval_id", approvalId); put("decision", decision) } }

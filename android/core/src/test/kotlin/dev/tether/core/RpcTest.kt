@@ -61,10 +61,10 @@ class RpcTest {
         p.say("Welcome to host") // 셸 인사말
         p.say("""{"jsonrpc":"2.0","id":${lb.long("id")},"result":{"v":"B"}}""")
         p.say("""{"jsonrpc":"2.0","method":"event","params":{"x":1}}""")
-        p.say("""{"jsonrpc":"2.0","id":${la.long("id")},"error":{"code":-1,"message":"안 됨","data":{"kind":"validation_failed","issues":[{"path":"/backends/0/url","severity":"error","code":"c","message":"m"}]}}}""")
+        p.say("""{"jsonrpc":"2.0","id":${la.long("id")},"error":{"code":-1,"message":"안 됨","data":{"kind":"validation_failed","issues":[{"path":"/models/0/url","severity":"error","code":"c","message":"m"}]}}}""")
         assertEquals("B", b.await().jsonObject.str("v"))
         val e = a.await().exceptionOrNull() as RpcException.Remote
-        assertEquals("validation_failed", e.kind); assertEquals("/backends/0/url", e.issues.single().path)
+        assertEquals("validation_failed", e.kind); assertEquals("/models/0/url", e.issues.single().path)
         assertEquals("event", p.client.notifications.receive().method)
     }
 
@@ -86,5 +86,26 @@ class RpcTest {
     @Test fun `깨진 JSON 은 연결을 끝낸다`() = runBlocking {
         val p = Pipe(); p.say("""{"jsonrpc":"2.0","method":"x","params":{}}"""); p.say("{깨짐")
         assertTrue(withTimeout(5000) { p.client.awaitClosed() } is FramingException)
+    }
+
+    /** replies/ 는 실제 서버 0.2.0 의 응답이다. 형식이 바뀌면 `tether cli rpc 메서드` 로 다시 받는다. */
+    @Test fun `실제 서버의 응답을 모두 읽는다`() = runBlocking {
+        val p = Pipe(); val api = TetherApi(p.client)
+        suspend fun <T> ask(file: String, f: suspend TetherApi.() -> T): T = coroutineScope {
+            val r = async(Dispatchers.Default) { api.f() }
+            val id = TetherJson.parseToJsonElement(withContext(Dispatchers.IO) { p.reader.readLine() }).jsonObject.long("id")
+            val body = TetherJson.parseToJsonElement(javaClass.getResource("/replies/$file.json")!!.readText())
+            p.say("""{"jsonrpc":"2.0","id":$id,"result":$body}"""); r.await()
+        }
+        ask("host.info") { host() }.let { assertTrue(it.memory!! > 1L shl 36); assertEquals(32, it.threads); assertEquals(1L shl 30, it.gpus.single().total); assertNotNull(it.npu); assertTrue(it.disk!!.free > 0) }
+        ask("system.monitor") { monitor() }.let { assertTrue(it.memory.total > 0 && it.memory.daemon > 0); assertNotNull(it.cpu) }
+        ask("engine.list") { engines() }.let { l -> assertEquals(5, l.size); assertEquals("b13865", l.first().installed!!.version); assertTrue(l.any { it.hint != null }) }
+        assertEquals("ready", ask("profile.status") { profileStatus() }.single().state)
+        assertEquals("done", ask("job.list") { jobs() }.single().state)
+        assertTrue(ask("adapter.list") { adapters() }.any { it.media }); assertEquals(1, ConfigDoc.profiles(ask("config.get") { config() }.document).size)
+        assertNotNull(ask("system.status") { status() }.update)
+        ask("model.search") { searchModels("llama_cpp", "x", null) }.let { assertEquals(setOf("huggingface", "modelscope"), it.items.map { m -> m.source }.toSet()); assertEquals(752393024L, it.items.first().params) }
+        assertEquals(262144, ask("model.files") { modelFiles("llama_cpp", "huggingface", "x") }.context)
+        assertEquals(3, ask("model.files.modelscope") { modelFiles("llama_cpp", "modelscope", "x") }.variants.size)
     }
 }

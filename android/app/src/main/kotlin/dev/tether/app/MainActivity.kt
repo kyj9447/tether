@@ -31,12 +31,10 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun TetherRoot(app: AppState) {
-    // 첫 실행이면 SSH 프로필 화면이 맨 처음이다.
+    // 첫 실행이면 SSH 연결 화면이 맨 처음이다.
     val nav = rememberSaveable(saver = Navigator.Saver) {
         val p = app.active.value?.profile
-        if (p == null) Navigator(listOf(Screen.EditProfile))
-        else if (!p.setupDone) { app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId); Navigator(listOf(Screen.EditProfile)) }
-        else Navigator(listOf(Screen.Home))
+        if (p == null) Navigator(listOf(Screen.EditConnection)) else if (!p.setupDone) Navigator(listOf(Screen.Connections)) else Navigator(listOf(Screen.Connections, Screen.Home))
     }
     RootWith(app, nav)
 }
@@ -64,28 +62,30 @@ private fun Show(s: Screen) {
     val current by LocalApp.current.active.collectAsStateWithLifecycle()
     val ready = current != null
     when (s) {
-        Screen.EditProfile -> EditProfileScreen()
-        Screen.Profiles -> ProfilesScreen()
+        Screen.EditConnection -> EditConnectionScreen()
+        Screen.Connections -> ConnectionsScreen()
         is Screen.Keys -> KeysScreen(s.pick)
         is Screen.NewKey -> NewKeyScreen(s.pick)
         is Screen.ImportKey -> ImportKeyScreen(s.pick)
         is Screen.RegisterKey -> RegisterKeyScreen(s.keyId, s.pick)
-        else -> if (!ready) EditProfileScreen() else when (s) {
+        else -> if (!ready) EditConnectionScreen() else when (s) {
             is Screen.Setup -> SetupScreen(s.reinstall)
             Screen.Home -> HomeScreen()
             is Screen.NewChat -> NewChatScreen(s.projectId)
             is Screen.Chat -> ChatScreen(s.threadId)
+            is Screen.Subagent -> ChatScreen(s.threadId, s)
             is Screen.ImageView -> ImageScreen(s.path)
-            Screen.Projects -> ProjectsScreen()
+            is Screen.VideoView -> VideoScreen(s.path)
             is Screen.EditProject -> EditProjectScreen(s.id)
             Screen.Settings -> SettingsScreen()
-            Screen.Engines -> EnginesScreen()
-            Screen.Models -> ModelsScreen()
-            Screen.FindModel -> FindModelScreen()
-            is Screen.ModelFiles -> ModelFilesScreen(s.engine, s.id)
+            Screen.AddBackend -> AddBackendScreen()
+            is Screen.Backend -> BackendScreen(s.id)
+            is Screen.FindModel -> FindModelScreen(s.engine)
+            is Screen.ModelFiles -> ModelFilesScreen(s.engine, s.source, s.id)
             is Screen.Model -> ModelScreen(s.key)
-            is Screen.EditBackend -> EditBackendScreen(s.id)
-            is Screen.EditEntry -> EditEntryScreen(s.id)
+            is Screen.Profile -> ProfileScreen(s.id)
+            Screen.Profiles -> ProfileListScreen()
+            Screen.Monitor -> MonitorScreen()
             Screen.HfToken -> HfTokenScreen()
             Screen.Review -> ReviewScreen()
             Screen.History -> HistoryScreen()

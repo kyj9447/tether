@@ -74,6 +74,6 @@ object AdapterForm {
 
     private fun fmt(d: Double) = if (d == Math.rint(d) && Math.abs(d) < 1e15) d.toLong().toString() else d.toString()
 
-    /** `/backends/2/settings/slots` 같은 포인터가 가리키는 문제를 골라낸다. 하위 경로도 포함한다. */
+    /** `/profiles/2/settings/slots` 같은 포인터가 가리키는 문제를 골라낸다. 하위 경로도 포함한다. */
     fun issuesAt(issues: List<Issue>, pointer: String): List<Issue> = issues.filter { it.path == pointer || it.path.startsWith("$pointer/") }
 }

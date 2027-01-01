@@ -16,6 +16,15 @@ NAME = "e2e-systemd" if SYSTEMD else "e2e-nolinger" if NOLINGER else "e2e"
 T = "x86_64-unknown-linux-musl"
 BRIDGE = ".local/share/tether/current/tether bridge"
 
+def mock(doc):
+    """가짜 모델의 설정. 0.1 서버와 지금 서버의 설정 모양이 다르다."""
+    return (doc["profiles"] if doc["schema"] == 2 else doc["backends"])[0]["settings"]
+
+
+def pick(doc):
+    return {"profile_id": "mock-chat", "thinking": "low"} if doc["schema"] == 2 else {"catalog_id": "mock-chat", "effort": "low"}
+
+
 
 def say(m):
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
@@ -129,12 +138,12 @@ def main():
     check(st["persistence"] == ("systemd-linger" if SYSTEMD else "background"), f"지속 방식: {st['persistence']} {st['warnings']}")
 
     d = c.call("config.get")
-    d["document"]["backends"][0]["settings"].update(scenario="long", long_tokens=TOKENS, token_delay_ms=8)
+    mock(d["document"]).update(scenario="long", long_tokens=TOKENS, token_delay_ms=8)
     c.call("config.apply", base_revision=d["revision"], document=d["document"], restart="next_start")
     pr = c.call("project.create", name="e2e", path="~/proj", create_dir=True)
     t = c.call("thread.create", project_id=pr["id"], title=None)["id"]
     c.call("events.subscribe", thread_id=t, after_seq=0)
-    start = dict(thread_id=t, client_id="e2e-1", text="긴 작업", catalog_id="mock-chat", effort="low")
+    start = dict(thread_id=t, client_id="e2e-1", text="긴 작업", **pick(d["document"]))
     turn = c.call("turn.start", **start)["turn_id"]
     ev = [c.event() for _ in range(12)]
 
@@ -182,9 +191,9 @@ def main():
 
     # 승인 대기 중 끊김
     d = c.call("config.get")
-    d["document"]["backends"][0]["settings"].update(scenario="tool_shell", shell_command="id -un; pwd", token_delay_ms=0)
+    mock(d["document"]).update(scenario="tool_shell", shell_command="id -un; pwd", token_delay_ms=0)
     c.call("config.apply", base_revision=d["revision"], document=d["document"], restart="next_start")
-    c.call("turn.start", **{**start, "client_id": "e2e-2"})
+    c.call("turn.start", thread_id=t, client_id="e2e-2", text="긴 작업", **pick(d["document"]))
     a = c.until("approval.requested")[-1]
     c.kill()
     c = Client(box)

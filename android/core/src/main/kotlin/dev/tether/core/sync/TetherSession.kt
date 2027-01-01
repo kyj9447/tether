@@ -217,9 +217,9 @@ class TetherSession(
      * 메시지를 보낸다. 먼저 기기에 저장하므로 결과를 모른 채 끊겨도 같은 client_id 로 다시 보낼 수 있고,
      * 서버는 같은 client_id 를 한 번만 실행한다.
      */
-    suspend fun send(threadId: String, text: String, catalogId: String?, effort: String?) {
+    suspend fun send(threadId: String, text: String, profileId: String?, thinking: String?) {
         loaded.await()
-        val t = PendingTurn(threadId, UUID.randomUUID().toString(), text, catalogId, effort, now(), PendingState.SENDING)
+        val t = PendingTurn(threadId, UUID.randomUUID().toString(), text, profileId, thinking, now(), PendingState.SENDING)
         save(t)
         deliver(t)
     }
@@ -249,7 +249,7 @@ class TetherSession(
         if (a == null) { save(t.copy(state = PendingState.UNKNOWN, error = null)); return@withLock }
         save(t.copy(state = PendingState.SENDING, error = null))
         try {
-            a.startTurn(t.threadId, t.clientId, t.text, t.catalogId, t.effort)
+            a.startTurn(t.threadId, t.clientId, t.text, t.profileId, t.thinking)
             settle(t.copy(state = PendingState.ACCEPTED, error = null))
         } catch (e: RpcException.Remote) {
             settle(t.copy(state = PendingState.FAILED, error = if (e.kind == "busy") "이 대화에서 다른 작업이 실행 중입니다." else e.message))

@@ -5,23 +5,31 @@ import dev.tether.core.model.bool
 import dev.tether.core.model.int
 import dev.tether.core.model.long
 import dev.tether.core.model.obj
+import dev.tether.core.model.objects
 import dev.tether.core.model.str
 import kotlinx.serialization.json.JsonObject
 
-data class ApprovalInfo(val id: String, val decision: String?, val expired: Boolean = false, val reason: String? = null) {
+data class ApprovalRequest(val name: String, val summary: String, val arguments: JsonObject, val diff: String?)
+/** [request] 는 서브에이전트가 대신 요청한 승인일 때 그 도구와 인자. 도구 항목 자체는 subagent 다. */
+data class ApprovalInfo(val id: String, val decision: String?, val expired: Boolean = false, val reason: String? = null, val request: ApprovalRequest? = null) {
     val open get() = decision == null && !expired
 }
+
+/** 도구가 만든 그림이나 영상. */
+data class MadeFile(val path: String, val video: Boolean)
+/** 도구로 부른 서브에이전트. */
+data class SubagentInfo(val threadId: String, val profileId: String?, val profile: String, val thinking: String?)
 
 sealed interface TimelineItem {
     val key: String
 
-    data class User(override val key: String, val text: String, val clientId: String?, val catalogId: String?, val effort: String?, val at: Long) : TimelineItem
+    data class User(override val key: String, val text: String, val clientId: String?, val profileId: String?, val thinking: String?, val at: Long) : TimelineItem
     data class Assistant(override val key: String, val text: String, val done: Boolean) : TimelineItem
     data class Reasoning(override val key: String, val text: String, val done: Boolean, val startedAt: Long, val endedAt: Long?) : TimelineItem
     data class Tool(
         override val key: String, val name: String, val summary: String, val arguments: JsonObject,
         val output: String, val running: Boolean, val ok: Boolean?, val exitCode: Int?, val truncated: Boolean, val diff: String?,
-        val approval: ApprovalInfo?,
+        val approval: ApprovalInfo?, val files: List<MadeFile> = emptyList(), val subagent: SubagentInfo? = null,
     ) : TimelineItem
     data class Compacted(override val key: String, val before: Long, val after: Long) : TimelineItem
     data class TurnEnd(override val key: String, val status: String, val error: String?, val inputTokens: Long?, val outputTokens: Long?, val durationMs: Long?) : TimelineItem
@@ -43,7 +51,7 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
             "turn.started" -> {
                 activeTurn = e.turnId ?: "?"
                 turnStartedAt = e.at
-                add(TimelineItem.User("u${e.seq}", d.str("text").orEmpty(), d.str("client_id"), d.str("catalog_id"), d.str("effort"), e.at))
+                add(TimelineItem.User("u${e.seq}", d.str("text").orEmpty(), d.str("client_id"), d.str("profile_id") ?: d.str("catalog_id"), d.str("thinking") ?: d.str("effort"), e.at))
             }
             "message.delta" -> { touch("m$id") { TimelineItem.Assistant("m$id", "", false) }; stream("m$id", d.str("text")) }
             "message.completed" -> { touch("m$id") { TimelineItem.Assistant("m$id", "", false) }; finish("m$id"); update("m$id") { (it as TimelineItem.Assistant).copy(text = d.str("text").orEmpty(), done = true) } }
@@ -59,12 +67,19 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
                 finish("t$id")
                 update("t$id") {
                     (it as TimelineItem.Tool).copy(output = d.str("output") ?: it.output, running = false, ok = d.bool("ok"), exitCode = d.int("exit_code"),
-                        truncated = d.bool("truncated") ?: false, diff = d.str("diff")?.takeIf(String::isNotBlank))
+                        truncated = d.bool("truncated") ?: false, diff = d.str("diff")?.takeIf(String::isNotBlank),
+                        files = d.objects("files").mapNotNull { f -> f.str("path")?.let { p -> MadeFile(p, f.str("kind") == "video") } })
                 }
+            }
+            "subagent.started" -> {
+                touch("t$id") { newTool(id, d) }
+                update("t$id") { (it as TimelineItem.Tool).copy(subagent = SubagentInfo(d.str("thread_id").orEmpty(), d.str("profile_id"), d.str("profile").orEmpty(), d.str("thinking"))) }
             }
             "approval.requested" -> {
                 touch("t$id") { newTool(id, d) }
-                update("t$id") { (it as TimelineItem.Tool).copy(approval = ApprovalInfo(d.str("approval_id").orEmpty(), null), diff = d.str("diff")?.takeIf(String::isNotBlank) ?: it.diff) }
+                update("t$id") { (it as TimelineItem.Tool).copy(approval = ApprovalInfo(d.str("approval_id").orEmpty(), null, request = if (d.str("subagent") == null) null else
+                    ApprovalRequest(d.str("name").orEmpty(), d.str("summary").orEmpty(), d.obj("arguments"), d.str("diff")?.takeIf(String::isNotBlank))),
+                    diff = d.str("diff")?.takeIf { s -> s.isNotBlank() && d.str("subagent") == null } ?: it.diff) }
             }
             "approval.resolved" -> {
                 val aid = d.str("approval_id")

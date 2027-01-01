@@ -21,6 +21,7 @@ import dev.tether.app.ProfileForm
 import dev.tether.app.appUpdateUrl
 import dev.tether.app.canUpdate
 import dev.tether.app.serverOutdated
+import dev.tether.core.model.Project
 import dev.tether.core.model.ThreadInfo
 import dev.tether.core.ssh.SshException
 import dev.tether.core.sync.*
@@ -49,7 +50,7 @@ fun ConnBanner(active: ActiveProfile) {
                         is ServerOutdatedException -> SoftButton("서버 업데이트", { nav.go(Screen.Setup()) })
                         is AppOutdatedException -> AppUpdateButton(e)
                         is SshException.AuthFailed -> SoftButton("공개키 등록", { active.profile?.let { p -> app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId); nav.go(Screen.RegisterKey(p.keyId, true)) } })
-                        is SshException.HostKeyChanged, is SshException.KeyUnusable -> SoftButton("프로필 확인", { nav.go(Screen.Profiles) })
+                        is SshException.HostKeyChanged, is SshException.KeyUnusable -> SoftButton("연결 확인", { nav.go(Screen.Connections) })
                         is SshException.HostKeyUnknown -> SoftButton("지문 확인", { nav.go(Screen.Setup()) })
                         else -> Unit
                     }
@@ -92,6 +93,9 @@ private fun StatusStrip(text: String, detail: String?, onRetry: (() -> Unit)?) {
     }
 }
 
+private const val FEW = 5
+
+/** 고른 연결의 워크스페이스들과 그 아래 세션들. */
 @Composable
 fun HomeScreen() {
     val nav = LocalNav.current; val active = LocalProfile.current; val session = active.session
@@ -100,12 +104,12 @@ fun HomeScreen() {
     val projects by session.projects.collectAsStateWithLifecycle()
     val pending by session.pending.collectAsStateWithLifecycle()
     val syncError by session.syncError.collectAsStateWithLifecycle()
-    var filter by rememberSaveable { mutableStateOf<String?>(null) }
     var archived by rememberSaveable { mutableStateOf(false) }
+    var closed by rememberSaveable { mutableStateOf(listOf<String>()) }; var all by rememberSaveable { mutableStateOf(listOf<String>()) }
     val act = rememberAction()
-    if (filter != null && projects.isNotEmpty() && projects.none { it.id == filter }) filter = null
-    // 진행 중인 대화가 맨 위에 온다.
-    val shown = threads.filter { it.archived == archived && (filter == null || it.projectId == filter) }.sortedByDescending { it.active }
+    // 진행 중인 세션이 맨 위에, 그것이 있는 워크스페이스도 위에 온다.
+    val groups = projects.map { p -> p to threads.filter { it.projectId == p.id && it.archived == archived }.sortedByDescending { it.active } }
+        .sortedWith(compareByDescending<Pair<Project, List<ThreadInfo>>> { it.second.any { t -> t.active } }.thenByDescending { it.second.maxOfOrNull { t -> t.updatedAt } ?: it.first.createdAt })
     LaunchedEffect(active) {
         if (!active.resumeArmed) return@LaunchedEffect
         // 다른 화면으로 가거나 오래 걸리면 포기한다. 보고 있던 것을 갑자기 바꾸지 않는다.
@@ -117,22 +121,18 @@ fun HomeScreen() {
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                navigationIcon = { if (nav.stack.size > 1) IconButton({ nav.back() }) { Icon(Ico.Back, "SSH 연결 목록") } },
                 title = {
-                    Column(Modifier.clip(MaterialTheme.shapes.small).clickable { nav.go(Screen.Profiles) }.padding(4.dp)) {
+                    Column {
                         Text(active.profile?.name ?: "Tether", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically) { ConnDot(conn); Spacer(Modifier.width(6.dp)); Hint(connLabel(conn)) }
                     }
                 },
                 actions = {
-                    IconButton({ nav.go(Screen.Projects) }) { Icon(Ico.Folder, "프로젝트") }
+                    IconButton({ nav.go(Screen.Monitor) }) { Icon(Ico.Chart, "서버 상태") }
                     IconButton({ nav.go(Screen.Settings) }) { Icon(Ico.Settings, "설정") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background))
-        },
-        floatingActionButton = {
-            if (projects.isNotEmpty()) ExtendedFloatingActionButton({ nav.go(Screen.NewChat(filter)) }, containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) {
-                Icon(Ico.Edit, null, Modifier.size(20.dp)); Spacer(Modifier.width(10.dp)); Text("새 대화")
-            }
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
@@ -142,21 +142,41 @@ fun HomeScreen() {
                 if (conn is ConnState.Online) syncError?.let { Notice(it, error = true) { SoftButton("다시 읽기", { act.run { session.refreshAll() } }, busy = act.busy) } }
                 ErrorNotice(act)
             }
-            if (threads.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) {
-                FilterChip(filter == null && !archived, { filter = null; archived = false }, { Text("전체") })
-                projects.forEach { p -> FilterChip(filter == p.id, { filter = if (filter == p.id) null else p.id }, { Text(p.name) }) }
-                FilterChip(archived, { archived = !archived }, { Text("보관함") })
-            }
-            when {
-                projects.isEmpty() && threads.isEmpty() -> Empty("첫 프로젝트를 만드세요", "프로젝트는 서버의 폴더 하나입니다. 모델은 그 폴더에서 파일을 읽고 고칩니다.", "프로젝트 만들기", conn is ConnState.Online) { nav.go(Screen.EditProject(null)) }
-                shown.isEmpty() -> Empty(if (archived) "보관한 대화가 없습니다" else "아직 대화가 없습니다", if (archived) "" else "새 대화를 시작하면 여기에 나타납니다.", null, false) {}
-                else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-                    items(shown, key = { it.id }) { t ->
-                        ThreadRow(t, projects.firstOrNull { it.id == t.projectId }?.name, pending.any { it.threadId == t.id && it.state != PendingState.ACCEPTED }, act) { nav.go(Screen.Chat(t.id)) }
+            if (projects.isEmpty()) Empty("첫 워크스페이스를 만드세요", "워크스페이스는 서버의 폴더 하나입니다. 모델은 그 폴더에서 파일을 읽고 고칩니다.", "워크스페이스 만들기", conn is ConnState.Online) { nav.go(Screen.EditProject(null)) }
+            else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) {
+                groups.forEach { (p, list) ->
+                    val open = p.id !in closed
+                    item(key = "w${p.id}") { WorkspaceRow(p, open, { closed = if (open) closed + p.id else closed - p.id }, { nav.go(Screen.EditProject(p.id)) }) { nav.go(Screen.NewChat(p.id)) } }
+                    if (open) {
+                        // 진행 중인 것은 접지 않는다
+                        val shown = if (p.id in all) list else list.take(maxOf(FEW, list.count { it.active }))
+                        items(shown, key = { it.id }) { t -> ThreadRow(t, pending.any { it.threadId == t.id && it.state != PendingState.ACCEPTED }, act) { nav.go(Screen.Chat(t.id)) } }
+                        if (list.isEmpty()) item(key = "e${p.id}") { Hint(if (archived) "보관한 세션이 없습니다" else "아직 세션이 없습니다", Modifier.padding(start = 54.dp, bottom = 10.dp)) }
+                        if (shown.size < list.size) item(key = "m${p.id}") { TextButton({ all = all + p.id }, Modifier.padding(start = 42.dp)) { Text("이전 세션 ${list.size - shown.size}개 더 보기") } }
+                    }
+                }
+                item(key = "add") {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), Arrangement.spacedBy(4.dp)) {
+                        SoftButton("워크스페이스 추가", { nav.go(Screen.EditProject(null)) }, Modifier.fillMaxWidth(), Ico.Add, enabled = conn is ConnState.Online)
+                        if (archived || threads.any { it.archived }) TextButton({ archived = !archived }, Modifier.fillMaxWidth()) { Text(if (archived) "보관함 닫기" else "보관한 세션 보기") }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun WorkspaceRow(p: Project, open: Boolean, onToggle: () -> Unit, onEdit: () -> Unit, onNew: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Ico.Folder, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(p.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Hint(listOfNotNull(p.path, p.git?.branch?.let { it + if (p.git?.dirty == true) " (변경 있음)" else "" }).joinToString(", "))
+        }
+        Icon(if (open) Ico.Up else Ico.Down, if (open) "세션 접기" else "세션 펼치기", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.outline)
+        IconButton(onEdit) { Icon(Ico.More, "${p.name} 설정", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+        IconButton(onNew) { Icon(Ico.Add, "${p.name}에 새 세션", tint = MaterialTheme.colorScheme.primary) }
     }
 }
 
@@ -170,13 +190,13 @@ private fun Empty(title: String, text: String, button: String?, enabled: Boolean
 }
 
 @Composable
-private fun ThreadRow(t: ThreadInfo, project: String?, unsent: Boolean, act: Action, onClick: () -> Unit) {
+private fun ThreadRow(t: ThreadInfo, unsent: Boolean, act: Action, onClick: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Box {
-        Row(Modifier.fillMaxWidth().combinedClickable(onLongClick = { menu = true }, onClick = onClick).padding(horizontal = 20.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().combinedClickable(onLongClick = { menu = true }, onClick = onClick).padding(start = 54.dp, end = 20.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(t.title?.ifBlank { null } ?: "새 대화", style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Hint(listOfNotNull(project, ago(t.updatedAt).ifEmpty { null }).joinToString(", "))
+                Text(t.title?.ifBlank { null } ?: "새 세션", style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Hint(ago(t.updatedAt))
             }
             Spacer(Modifier.width(10.dp))
             when {
@@ -201,7 +221,7 @@ fun ThreadMenu(t: ThreadInfo, open: Boolean, onDismiss: () -> Unit, act: Action,
     }
     if (rename) {
         var title by remember { mutableStateOf(t.title.orEmpty()) }
-        Confirm("대화 이름", "", "저장", { act.run { session.renameThread(t.id, title.trim()) } }, { rename = false }) { Field("이름", title, { title = it }) }
+        Confirm("세션 이름", "", "저장", { act.run { session.renameThread(t.id, title.trim()) } }, { rename = false }) { Field("이름", title, { title = it }) }
     }
-    if (remove) Confirm("대화를 지울까요?", "서버에 있는 대화 기록까지 지웁니다. 프로젝트 파일은 그대로 남습니다.", "삭제", { act.run { session.deleteThread(t.id); onGone() } }, { remove = false }, danger = true)
+    if (remove) Confirm("세션을 지울까요?", "서버에 있는 세션 기록까지 지웁니다. 워크스페이스 파일은 그대로 남습니다.", "삭제", { act.run { session.deleteThread(t.id); onGone() } }, { remove = false }, danger = true)
 }

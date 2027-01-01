@@ -149,8 +149,12 @@ fn installing(paths: &Paths) -> bool {
     if std::env::var_os("TETHER_INSTALLING").is_some() {
         return false; // 설치 스크립트가 부른 것
     }
-    let Ok(owner) = std::fs::read_to_string(paths.share().join("install.lock/owner")) else { return false };
-    let Some((pid, start)) = owner.trim().split_once(' ') else { return false };
+    let Ok(owner) = std::fs::read_to_string(paths.share().join("install.lock/owner")) else {
+        return false;
+    };
+    let Some((pid, start)) = owner.trim().split_once(' ') else {
+        return false;
+    };
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     stat.rsplit_once(") ").and_then(|(_, r)| r.split(' ').nth(19)) == Some(start)
 }

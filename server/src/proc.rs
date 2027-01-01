@@ -13,16 +13,16 @@ pub fn stat(pid: i32) -> Option<Stat> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &s[s.rfind(')')? + 2..];
     let f: Vec<&str> = rest.split(' ').collect();
-    Some(Stat {
-        state: f.first()?.chars().next()?,
-        ppid: f.get(1)?.parse().ok()?,
-        session: f.get(3)?.parse().ok()?,
-        start_time: f.get(19)?.parse().ok()?,
-    })
+    Some(Stat { state: f.first()?.chars().next()?, ppid: f.get(1)?.parse().ok()?, session: f.get(3)?.parse().ok()?, start_time: f.get(19)?.parse().ok()? })
 }
 
 pub fn boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_string()
+}
+
+/// leader 와 그 자손의 pid
+pub fn family(leader: i32) -> Vec<i32> {
+    tree(leader).into_iter().map(|p| p.0).collect()
 }
 
 /// leader 의 세션에 속하거나 leader 의 자손인 살아 있는 프로세스 (pid, 시작 시각)
@@ -39,18 +39,14 @@ fn tree(leader: i32) -> Vec<(i32, u64)> {
     }
     let mut set: HashSet<i32> = all.iter().filter(|(p, s)| **p == leader || s.session == leader).map(|(p, _)| *p).collect();
     loop {
-        let more: Vec<i32> =
-            all.iter().filter(|(p, s)| !set.contains(p) && set.contains(&s.ppid)).map(|(p, _)| *p).collect();
+        let more: Vec<i32> = all.iter().filter(|(p, s)| !set.contains(p) && set.contains(&s.ppid)).map(|(p, _)| *p).collect();
         if more.is_empty() {
             break;
         }
         set.extend(more);
     }
     let me = std::process::id() as i32;
-    set.into_iter()
-        .filter(|p| *p > 1 && *p != me)
-        .filter_map(|p| all.get(&p).filter(|s| s.state != 'Z').map(|s| (p, s.start_time)))
-        .collect()
+    set.into_iter().filter(|p| *p > 1 && *p != me).filter_map(|p| all.get(&p).filter(|s| s.state != 'Z').map(|s| (p, s.start_time))).collect()
 }
 
 fn alive(p: &(i32, u64)) -> bool {
@@ -102,11 +98,6 @@ pub async fn reap_orphans(store: &crate::store::Store) {
 
 pub fn record(store: &crate::store::Store, pid: i32, label: &str) {
     if let Some(s) = stat(pid) {
-        let _ = store.add_process(&crate::store::ProcessRecord {
-            pid,
-            start_time: s.start_time,
-            boot_id: boot_id(),
-            label: label.to_string(),
-        });
+        let _ = store.add_process(&crate::store::ProcessRecord { pid, start_time: s.start_time, boot_id: boot_id(), label: label.to_string() });
     }
 }

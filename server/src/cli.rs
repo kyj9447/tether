@@ -12,13 +12,13 @@ const HELP: &str = "사용법: tether cli [--no-start] [--via '명령'] [--json]
   rpc METHOD [JSON]                      임의 요청
   projects [create NAME PATH [--mkdir] | delete ID | policy ID ask|auto_edit|full]
   threads [PROJECT_ID]
-  chat [--project ID|경로] [--thread ID] [--model ID] [--effort ID] [--yes] [메시지]
+  chat [--project ID|경로] [--thread ID] [--profile 별명|ID] [--thinking ID] [--yes] [메시지]
                                          메시지가 없으면 대화형. --yes 는 모든 승인 요청을 허용
   attach THREAD_ID [--after SEQ]         이어 보기 (Ctrl+C 로 나가도 작업은 계속)
   interrupt THREAD_ID
   config get | validate FILE | apply FILE [--now] [--force] | history | rollback REV [--now]
   secret set NAME (값은 표준 입력) | list | delete NAME
-  backends [start ID | stop ID [--force] | test ID [config|connect|inference] | logs ID]
+  profiles [start ID | stop ID [--force] | test ID [config|connect|inference] | logs ID]
   shutdown [--force]";
 
 type Rd = BufReader<Box<dyn AsyncRead + Unpin + Send>>;
@@ -57,11 +57,15 @@ impl Client {
                     .stdout(std::process::Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()?;
-                let (Some(o), Some(i)) = (ch.stdout.take(), ch.stdin.take()) else { return bad("파이프 오류") };
+                let (Some(o), Some(i)) = (ch.stdout.take(), ch.stdin.take()) else {
+                    return bad("파이프 오류");
+                };
                 (Box::new(o), Box::new(i), Some(ch))
             }
             None => {
-                let Some(s) = crate::daemon::connect(start).await? else { return Err(CliError::NotRunning) };
+                let Some(s) = crate::daemon::connect(start).await? else {
+                    return Err(CliError::NotRunning);
+                };
                 let (r, w) = s.into_split();
                 (Box::new(r), Box::new(w), None)
             }
@@ -110,7 +114,11 @@ pub async fn run(args: Vec<String>) -> i32 {
             for i in e["data"]["issues"].as_array().into_iter().flatten() {
                 eprintln!("  {} {}: {}", i["severity"].as_str().unwrap_or(""), i["path"].as_str().unwrap_or(""), i["message"].as_str().unwrap_or(""));
             }
-            if e["data"]["kind"] == "busy" { 4 } else { 1 }
+            if e["data"]["kind"] == "busy" {
+                4
+            } else {
+                1
+            }
         }
         Err(CliError::Other(e)) => {
             eprintln!("오류: {e}");
@@ -197,14 +205,12 @@ async fn go(mut a: Vec<String>) -> Res<()> {
         }
         ["secret", "list"] => c.call("secret.list", json!({})).await?,
         ["secret", "delete", n] => c.call("secret.delete", json!({"name": n})).await?,
-        ["backends"] => c.call("backend.status", json!({})).await?,
-        ["backends", "start", id] => c.call("backend.start", json!({"id": id})).await?,
-        ["backends", "stop", id] => c.call("backend.stop", json!({"id": id, "force": force})).await?,
-        ["backends", "test", id, l @ ..] => {
-            c.call("backend.test", json!({"id": id, "catalog_id": null, "level": l.first().unwrap_or(&"connect")})).await?
-        }
-        ["backends", "logs", id] => {
-            let v = c.call("backend.logs", json!({"id": id, "limit": 200})).await?;
+        ["profiles"] => c.call("profile.status", json!({})).await?,
+        ["profiles", "start", id] => c.call("profile.start", json!({"id": id})).await?,
+        ["profiles", "stop", id] => c.call("profile.stop", json!({"id": id, "force": force})).await?,
+        ["profiles", "test", id, l @ ..] => c.call("profile.test", json!({"id": id, "level": l.first().unwrap_or(&"connect")})).await?,
+        ["profiles", "logs", id] => {
+            let v = c.call("profile.logs", json!({"id": id, "limit": 200})).await?;
             for l in v["lines"].as_array().into_iter().flatten() {
                 println!("{}", l.as_str().unwrap_or(""));
             }
@@ -216,7 +222,9 @@ async fn go(mut a: Vec<String>) -> Res<()> {
             let mut a = a[1..].to_vec();
             let after = opt(&mut a, "--after")?.map(|s| s.parse::<i64>()).transpose()?.unwrap_or(0);
             let yes = flag(&mut a, "--yes");
-            let [t] = a.as_slice() else { return bad("대화 ID 가 필요합니다") };
+            let [t] = a.as_slice() else {
+                return bad("세션 ID 가 필요합니다");
+            };
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             c.call("events.subscribe", json!({"thread_id": t, "after_seq": after})).await?;
             let idle = find_thread(&mut c, t).await?["state"] == "idle";
@@ -242,8 +250,8 @@ type Lines = tokio::io::Lines<BufReader<tokio::io::Stdin>>;
 async fn chat(c: &mut Client, mut a: Vec<String>, raw: bool) -> Res<()> {
     let project = opt(&mut a, "--project")?;
     let thread = opt(&mut a, "--thread")?;
-    let model = opt(&mut a, "--model")?;
-    let effort = opt(&mut a, "--effort")?;
+    let model = opt(&mut a, "--profile")?;
+    let effort = opt(&mut a, "--thinking")?;
     let yes = flag(&mut a, "--yes");
     let text = a.join(" ");
     let mut proj = Value::Null;
@@ -260,7 +268,7 @@ async fn chat(c: &mut Client, mut a: Vec<String>, raw: bool) -> Res<()> {
                     let name = std::path::Path::new(&f).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
                     c.call("project.create", json!({"name": name, "path": f, "create_dir": false})).await?
                 }
-                _ => return bad("프로젝트를 찾을 수 없습니다"),
+                _ => return bad("워크스페이스를 찾을 수 없습니다"),
             };
             c.call("thread.create", json!({"project_id": proj["id"], "title": null})).await?
         }
@@ -268,18 +276,21 @@ async fn chat(c: &mut Client, mut a: Vec<String>, raw: bool) -> Res<()> {
     let tid = thread["id"].as_str().unwrap_or("").to_string();
     let conf = c.call("config.get", json!({})).await?;
     let cat = model
-        .or(thread["catalog_id"].as_str().map(String::from))
-        .or(proj["default_catalog_id"].as_str().map(String::from))
-        .or(conf["document"]["default_catalog_id"].as_str().map(String::from));
-    let Some(cat) = cat else { return bad("--model 이 필요합니다") };
-    let entry = conf["document"]["catalog"].as_array().into_iter().flatten().find(|e| e["id"] == *cat).cloned().unwrap_or(Value::Null);
-    let has = |e: &str| entry["efforts"].as_array().into_iter().flatten().any(|x| x["id"] == *e);
+        .or(thread["profile_id"].as_str().map(String::from))
+        .or(proj["default_profile_id"].as_str().map(String::from))
+        .or(conf["document"]["default_profile_id"].as_str().map(String::from));
+    let Some(cat) = cat else {
+        return bad("--profile 이 필요합니다");
+    };
+    let entry = conf["document"]["profiles"].as_array().into_iter().flatten().find(|e| e["id"] == *cat || e["name"] == *cat).cloned().unwrap_or(Value::Null);
+    let cat = entry["id"].as_str().map(String::from).unwrap_or(cat); // 별명으로도 고를 수 있다
+    let has = |e: &str| entry["thinking"].as_array().into_iter().flatten().any(|x| *x == *e);
     let eff = effort
-        .or(thread["effort"].as_str().filter(|e| has(e)).map(String::from))
-        .or(proj["default_effort"].as_str().filter(|e| has(e)).map(String::from))
-        .or(entry["default_effort"].as_str().map(String::from))
+        .or(thread["thinking"].as_str().filter(|e| has(e)).map(String::from))
+        .or(proj["default_thinking"].as_str().filter(|e| has(e)).map(String::from))
+        .or(entry["default_thinking"].as_str().map(String::from))
         .unwrap_or_default();
-    eprintln!("[대화 {tid} · {cat} · {eff}]");
+    eprintln!("[세션 {tid} · {cat} · {eff}]");
     c.call("events.subscribe", json!({"thread_id": tid, "after_seq": thread["last_seq"]})).await?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let once = !text.is_empty();
@@ -296,7 +307,7 @@ async fn chat(c: &mut Client, mut a: Vec<String>, raw: bool) -> Res<()> {
                 }
             }
         };
-        let r = c.call("turn.start", json!({"thread_id": tid, "client_id": new_id("cli"), "text": t, "catalog_id": cat, "effort": eff})).await?;
+        let r = c.call("turn.start", json!({"thread_id": tid, "client_id": new_id("cli"), "text": t, "profile_id": cat, "thinking": eff})).await?;
         let turn = r["turn_id"].clone();
         let st = follow(c, &mut lines, raw, yes, |e| e["type"] == "turn.completed" && e["turn_id"] == turn).await?;
         if once {

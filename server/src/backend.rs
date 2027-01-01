@@ -33,9 +33,42 @@ pub struct Inst {
     logs: Logs,
     stop: CancellationToken,
     pub last_used: AtomicI64,
+    /// 엔진이 기록에 남긴 (모델, KV) 메모리
+    sizes: Mutex<(Option<u64>, Option<u64>)>,
+}
+
+/// llama.cpp 의 시작 기록에서 실제 크기를 읽는다
+fn read_sizes(logs: &VecDeque<String>) -> (Option<u64>, Option<u64>) {
+    let (mut m, mut k, mut mapped, mut gpu) = (None, None, 0, false);
+    for l in logs.iter().rev().take_while(|l| !l.starts_with("--- 시작:")) {
+        let Some((head, n)) = l.rsplit_once(" = ").filter(|x| x.1.trim_end().ends_with("MiB")) else {
+            continue;
+        };
+        let Some(n) = n.trim().trim_end_matches("MiB").trim().parse::<f64>().ok().map(|n| (n * 1048576.0) as u64) else {
+            continue;
+        };
+        if let Some(h) = head.trim_end().strip_suffix("model buffer size") {
+            if h.contains("_Mapped") {
+                mapped += n;
+            } else {
+                *m.get_or_insert(0) += n;
+            }
+            gpu |= h.split_whitespace().last().is_some_and(|d| !d.starts_with("CPU"));
+        } else if head.trim_end().ends_with("KV buffer size") || head.trim_end().ends_with("RS buffer size") {
+            *k.get_or_insert(0) += n;
+        }
+    }
+    // 파일 사상은 GPU 로 옮기면 비우지만, CPU 로만 돌면 그대로 쓴다
+    if !gpu && mapped > 0 {
+        *m.get_or_insert(0) += mapped;
+    }
+    (m, k)
 }
 
 impl Inst {
+    pub fn sizes(&self) -> (Option<u64>, Option<u64>) {
+        *self.sizes.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn status(&self) -> Status {
         self.st.borrow().clone()
     }
@@ -109,8 +142,7 @@ impl Manager {
                 .map_err(|e| RpcError::internal(format!("빈 포트를 찾을 수 없습니다: {e}")))?,
             p => {
                 let p = p as u16;
-                std::net::TcpListener::bind(("127.0.0.1", p))
-                    .map_err(|_| RpcError::conflict(format!("포트 {p} 를 다른 프로그램이 쓰고 있습니다")))?;
+                std::net::TcpListener::bind(("127.0.0.1", p)).map_err(|_| RpcError::conflict(format!("포트 {p} 를 다른 프로그램이 쓰고 있습니다")))?;
                 p
             }
         };
@@ -130,6 +162,7 @@ impl Manager {
             logs,
             stop: CancellationToken::new(),
             last_used: AtomicI64::new(now_ms()),
+            sizes: Mutex::default(),
         });
         m.insert(b.id.clone(), inst.clone());
         tokio::spawn(supervise(b.id.clone(), inst.clone(), Launch { args, env, reap }, self.store.clone(), self.secrets.clone()));
@@ -138,7 +171,9 @@ impl Manager {
 
     /// 완전히 끝날 때까지 기다린다. 실행 중이 아니면 아무 일도 하지 않는다.
     pub async fn stop(&self, id: &str) -> &'static str {
-        let Some(i) = self.get(id) else { return "stopped" };
+        let Some(i) = self.get(id) else {
+            return "stopped";
+        };
         i.stop.cancel();
         i.wait(|s| matches!(s, "stopped" | "failed")).await.state
     }
@@ -205,7 +240,9 @@ async fn supervise(id: String, inst: Arc<Inst>, how: Launch, store: Arc<Store>, 
 
     let logs = inst.logs.clone();
     let reader = tokio::spawn(async move {
-        let Ok(rx) = tokio::net::unix::pipe::Receiver::from_owned_fd(rx.into()) else { return };
+        let Ok(rx) = tokio::net::unix::pipe::Receiver::from_owned_fd(rx.into()) else {
+            return;
+        };
         let mut r = BufReader::with_capacity(65536, rx);
         let mut line = vec![];
         loop {
@@ -270,6 +307,10 @@ async fn supervise(id: String, inst: Arc<Inst>, how: Launch, store: Arc<Store>, 
                 waiting = false;
                 if ok {
                     inst.last_used.store(now_ms(), Ordering::Relaxed);
+                    if inst.launch["adapter"] == "llama_cpp" {
+                        let s = read_sizes(&inst.logs.lock().unwrap_or_else(|e| e.into_inner()));
+                        *inst.sizes.lock().unwrap_or_else(|e| e.into_inner()) = s;
+                    }
                     inst.set("ready", Some(pid), None);
                 } else {
                     crate::proc::kill_tree(pid, Duration::from_secs(10)).await;
@@ -290,4 +331,35 @@ async fn supervise(id: String, inst: Arc<Inst>, how: Launch, store: Arc<Store>, 
 
 pub fn status_json(id: &str, s: &Status, active: usize) -> Value {
     json!({"id": id, "state": s.state, "pid": s.pid, "error": s.error, "since": s.since, "active_turns": active})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_and_kv_sizes_from_the_log() {
+        let read = |l: &[&str]| {
+            let (m, k) = read_sizes(&l.iter().map(|s| s.to_string()).collect());
+            (m.map(|n| n >> 20), k.map(|n| n >> 20))
+        };
+        let gpu = [
+            "--- 시작: x",
+            "load_tensors:  Vulkan0 model buffer size =  2603.00 MiB",
+            "load_tensors:  CPU_Mapped model buffer size =  497.00 MiB",
+            "llama_kv_cache:    Vulkan0 KV buffer size =  2048.00 MiB",
+            "x:    Vulkan0 RS buffer size =    50.00 MiB",
+            "x:    Vulkan0 compute buffer size =   122.11 MiB",
+        ];
+        assert_eq!(read(&gpu), (Some(2603), Some(2098)));
+        let cpu = [
+            "load_tensors:  CPU model buffer size =  9999.00 MiB",
+            "--- 시작: x",
+            "load_tensors:   CPU_Mapped model buffer size =   508.00 MiB",
+            "load_tensors:   CPU_REPACK model buffer size =   161.00 MiB",
+            "llama_kv_cache:        CPU KV buffer size =   768.00 MiB",
+        ];
+        assert_eq!(read(&cpu), (Some(669), Some(768)));
+        assert_eq!(read(&["--- 시작: x"]), (None, None));
+    }
 }

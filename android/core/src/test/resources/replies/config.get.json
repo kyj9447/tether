@@ -1,0 +1,51 @@
+{
+  "revision": 1,
+  "document": {
+    "schema": 2,
+    "default_profile_id": "mock-chat",
+    "models": [
+      {
+        "id": "mock",
+        "name": "가짜 모델",
+        "engine": "mock",
+        "model": "mock",
+        "settings": {},
+        "tools": true,
+        "vision": false,
+        "thinking": [
+          {
+            "id": "low",
+            "label": "낮음",
+            "params": {}
+          }
+        ]
+      }
+    ],
+    "profiles": [
+      {
+        "id": "mock-chat",
+        "model_id": "mock",
+        "name": "가짜 모델",
+        "order": 0,
+        "hidden": false,
+        "settings": {
+          "scenario": "echo",
+          "token_delay_ms": 20,
+          "context_per_slot": 32768
+        },
+        "thinking": [
+          "low"
+        ],
+        "default_thinking": "low",
+        "max_output_tokens": 8192,
+        "compact_at": 24576,
+        "sampling": {
+          "temperature": null,
+          "top_p": null
+        },
+        "instructions": ""
+      }
+    ]
+  },
+  "pending_restart": []
+}

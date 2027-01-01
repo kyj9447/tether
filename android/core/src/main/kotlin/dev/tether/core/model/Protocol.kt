@@ -34,14 +34,14 @@ val TetherJson: Json = Json {
     val default: JsonElement? = null, val options: List<FieldOption>? = null, val min: Double? = null, val max: Double? = null,
     val apply: String = "immediate", val group: String? = null,
 )
-@Serializable data class Adapter(val id: String, val name: String = "", val managed: Boolean = false, val description: String = "", val fields: List<AdapterField> = emptyList())
+@Serializable data class Adapter(val id: String, val name: String = "", val managed: Boolean = false, val media: Boolean = false, val description: String = "", val fields: List<AdapterField> = emptyList())
 
 @Serializable data class ConfigSnapshot(val revision: Long, val document: JsonObject, val pendingRestart: List<String> = emptyList())
 @Serializable data class Issue(val path: String = "", val severity: String = "error", val code: String = "", val message: String = "") {
     val isError get() = severity != "warning"
 }
-@Serializable data class RestartItem(val backendId: String, val pointers: List<String> = emptyList())
-@Serializable data class MemoryEstimate(val backendId: String, val estimatedBytes: Long? = null, val basis: String = "")
+@Serializable data class RestartItem(val profileId: String, val pointers: List<String> = emptyList())
+@Serializable data class MemoryEstimate(val profileId: String, val estimatedBytes: Long? = null, val basis: String = "")
 @Serializable data class Plan(
     val immediate: List<String> = emptyList(), val restartRequired: List<RestartItem> = emptyList(),
     val affectedTurns: Int = 0, val memory: List<MemoryEstimate> = emptyList(),
@@ -50,28 +50,53 @@ val TetherJson: Json = Json {
 @Serializable data class ApplyResult(val revision: Long, val plan: Plan = Plan())
 @Serializable data class HistoryItem(val revision: Long, val createdAt: Long = 0, val summary: String = "")
 
-@Serializable data class BackendStatus(
+@Serializable data class ProfileStatus(
     val id: String, val state: String = "unknown", val pid: Long? = null, val error: String? = null,
     val since: Long? = null, val activeTurns: Int = 0,
+    /** 같은 값이면 실행 중인 모델을 함께 쓰는 프로파일이다. */
+    val instance: String? = null,
 )
 @Serializable data class TestStep(val name: String, val ok: Boolean, val detail: String? = null, val elapsedMs: Long = 0)
 @Serializable data class TestResult(val ok: Boolean, val steps: List<TestStep> = emptyList())
+/** 서버 컴퓨터의 사양. */
+@Serializable data class HostGpu(val name: String = "", val integrated: Boolean = false, val total: Long? = null, val used: Long? = null, val sharedTotal: Long? = null, val sharedUsed: Long? = null, val percent: Double? = null)
+@Serializable data class HostNpu(val name: String = "", val percent: Double? = null)
+@Serializable data class HostDisk(val path: String = "", val total: Long = 0, val free: Long = 0)
+@Serializable data class HostInfo(
+    val hostname: String = "", val os: String = "", val kernel: String = "", val arch: String = "", val cpu: String = "", val threads: Int = 0,
+    val memory: Long? = null, val gpus: List<HostGpu> = emptyList(), val npu: HostNpu? = null, val disk: HostDisk? = null,
+)
+/** [tether] 는 Tether 가 쓰는 전부, [daemon] 은 그 가운데 서버 프로그램 자신. */
+@Serializable data class MonitorMemory(val total: Long = 0, val available: Long = 0, val tether: Long = 0, val daemon: Long = 0)
+/** [measured] 가 거짓이면 설정으로 계산한 추정치다. 모르는 값은 null. */
+@Serializable data class InstanceMemory(val total: Long? = null, val model: Long? = null, val kv: Long? = null, val other: Long? = null, val measured: Boolean = false, val splitMeasured: Boolean = false)
+@Serializable data class MonitorInstance(
+    val id: String, val name: String = "", val profiles: List<String> = emptyList(), val model: String = "", val engine: String = "", val device: String = "",
+    val state: String = "", val activeTurns: Int = 0, val memory: InstanceMemory = InstanceMemory(),
+)
+@Serializable data class MediaUse(val memory: Long? = null)
+@Serializable data class Monitor(
+    val at: Long = 0, val cpu: Double? = null, val memory: MonitorMemory = MonitorMemory(), val gpus: List<HostGpu> = emptyList(), val npu: HostNpu? = null,
+    val disk: HostDisk? = null, val instances: List<MonitorInstance> = emptyList(), val media: MediaUse? = null,
+)
+
 /** 서버가 설치하고 관리하는 엔진. 목록은 서버가 정한다. */
 @Serializable data class EngineVersion(val version: String = "", val variant: String = "")
 @Serializable data class Engine(
     val id: String, val name: String = "", val description: String = "", val homepage: String = "", val source: String = "", val license: String = "", val needGib: Int = 0,
-    val supported: Boolean = false, val reason: String? = null, val hint: String? = null, val variants: List<String> = emptyList(), val recommended: String = "",
+    val supported: Boolean = false, val reason: String? = null, val hint: String? = null, val warning: String? = null, val media: Boolean = false, val variants: List<String> = emptyList(), val recommended: String = "",
     val installed: EngineVersion? = null, val latest: String? = null, val models: Int = 0,
 ) {
     val outdated get() = installed != null && latest != null && installed.version != latest
 }
 
-@Serializable data class FoundModel(val id: String, val name: String = "", val author: String = "", val downloads: Long? = null, val likes: Long? = null, val gated: Boolean = false, val official: Boolean = false, val tools: Boolean? = null)
-@Serializable data class ModelPage(val items: List<FoundModel> = emptyList(), val nextCursor: String? = null)
+@Serializable data class FoundModel(val id: String, val name: String = "", val author: String = "", val downloads: Long? = null, val likes: Long? = null, val gated: Boolean = false, val official: Boolean = false, val tools: Boolean? = null,
+    val source: String = "huggingface", /** 매개변수의 수 */ val params: Long? = null, val fit: String? = null)
+@Serializable data class ModelPage(val items: List<FoundModel> = emptyList(), val nextCursor: String? = null, val warnings: List<String> = emptyList())
 /** [fit]: ok 바로 실행 가능, busy 지금은 메모리 부족, no 이 서버에서는 불가 */
 @Serializable data class ModelVariant(val id: String, val label: String = "", val bytes: Long = 0, val fit: String = "ok", val installed: Boolean = false, val recommended: Boolean = false)
-@Serializable data class ModelFiles(val id: String, val url: String? = null, val license: String? = null, val gated: Boolean = false, val context: Int? = null, val tools: Boolean? = null, val variants: List<ModelVariant> = emptyList())
-@Serializable data class InstalledModel(val key: String, val engine: String = "", val id: String = "", val variant: String = "", val name: String = "", val bytes: Long = 0, val ready: Boolean = false, val catalogId: String? = null)
+@Serializable data class ModelFiles(val id: String, val url: String? = null, val license: String? = null, val gated: Boolean = false, val context: Int? = null, val tools: Boolean? = null, val variants: List<ModelVariant> = emptyList(), val hidden: Int = 0)
+@Serializable data class InstalledModel(val key: String, val engine: String = "", val id: String = "", val variant: String = "", val name: String = "", val bytes: Long = 0, val ready: Boolean = false, val source: String = "huggingface", val profiles: List<String> = emptyList())
 
 /** 서버에서 도는 설치·내려받기. 연결이 끊겨도 계속된다. */
 @Serializable data class ServerJob(
@@ -84,7 +109,7 @@ val TetherJson: Json = Json {
 @Serializable data class GitInfo(val branch: String? = null, val dirty: Boolean = false)
 @Serializable data class Project(
     val id: String, val name: String, val path: String, val approvalPolicy: String = "ask",
-    val defaultCatalogId: String? = null, val defaultEffort: String? = null, val instructions: String? = null,
+    val defaultProfileId: String? = null, val defaultThinking: String? = null, val instructions: String? = null,
     val git: GitInfo? = null, val createdAt: Long = 0,
 )
 @Serializable data class FsEntry(val name: String, val path: String, val kind: String = "file", val size: Long? = null, val modifiedAt: Long? = null, val targetKind: String? = null) {
@@ -99,7 +124,7 @@ val TetherJson: Json = Json {
 
 @Serializable data class ThreadInfo(
     val id: String, val projectId: String, val title: String? = null, val state: String = "idle", val lastSeq: Long = 0,
-    val updatedAt: Long = 0, val catalogId: String? = null, val effort: String? = null, val archived: Boolean = false,
+    val updatedAt: Long = 0, val profileId: String? = null, val thinking: String? = null, val archived: Boolean = false, val parentId: String? = null,
 ) {
     /** 서버에서 작업 중이거나 승인을 기다린다. */
     val active get() = state == "running" || state == "waiting_approval"

@@ -31,7 +31,10 @@ fn responses_with_pings_and_tool_calls() {
             frame(s, json!({"type": "response.created", "response": {}}));
             frame(s, json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "생각"}));
             frame(s, json!({"type": "response.output_text.delta", "output_index": 1, "delta": "볼게요"}));
-            frame(s, json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "content": [{"type": "output_text", "text": "볼게요"}]}}));
+            frame(
+                s,
+                json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "content": [{"type": "output_text", "text": "볼게요"}]}}),
+            );
             frame(s, json!({"type": "response.function_call_arguments.delta", "output_index": 2, "delta": "{"}));
             let c = fcall("c1", "shell", "{\"command\":\"echo 도구결과; exit 3\"}");
             frame(s, json!({"type": "response.output_item.done", "output_index": 2, "item": c}));
@@ -54,7 +57,10 @@ fn responses_with_pings_and_tool_calls() {
     assert_eq!(end["turn_id"], turn);
     assert_eq!(end["data"], json!({"status": "completed", "error": null, "usage": {"input_tokens": 22, "output_tokens": 14}}));
     assert_eq!(text_of(&ev, "reasoning.completed"), "생각");
-    assert_eq!(ev.iter().filter(|e| e["type"] == "message.completed").map(|e| e["data"]["text"].as_str().unwrap()).collect::<Vec<_>>(), ["볼게요", "끝났습니다"]);
+    assert_eq!(
+        ev.iter().filter(|e| e["type"] == "message.completed").map(|e| e["data"]["text"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["볼게요", "끝났습니다"]
+    );
     assert_eq!(ev.iter().filter(|e| e["type"] == "tool.started").count(), 1, "완료 프레임의 호출을 중복 실행함");
     let tc = find(&ev, "tool.completed");
     assert_eq!((tc["data"]["ok"].as_bool(), tc["data"]["exit_code"].as_i64()), (Some(false), Some(3)));
@@ -87,7 +93,10 @@ fn chat_completions_stream() {
             data(s, r#"{"choices":[{"delta":{"content":"읽을게요"}}]}"#);
             // 인자가 조각나서 오고, 병렬 호출이 섞인 경우
             data(s, r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"k1","function":{"name":"write_file","arguments":"{\"path\":\"a.txt\","}}]}}]}"#);
-            data(s, r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"가\"}"}},{"index":1,"id":"k2","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}"#);
+            data(
+                s,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"가\"}"}},{"index":1,"id":"k2","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}"#,
+            );
             data(s, r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#);
             data(s, r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":6}}"#);
             data(s, "[DONE]");
@@ -190,7 +199,7 @@ fn malformed_tool_arguments_are_reported_to_model() {
     let i = &r[3].body["input"];
     assert_eq!(i[1]["arguments"], "{}", "깨진 인자를 그대로 되돌려 보내면 엔진이 거부할 수 있다");
     assert!(i[2]["output"].as_str().unwrap().contains("JSON"));
-    assert!(i[6]["output"].as_str().unwrap().contains("프로젝트 폴더 밖"));
+    assert!(i[6]["output"].as_str().unwrap().contains("워크스페이스 폴더 밖"));
 }
 
 #[test]
@@ -240,9 +249,9 @@ fn secrets_never_leave_the_server() {
         ("secret.list", json!({})),
         ("config.get", json!({})),
         ("config.history", json!({"limit": 9})),
-        ("backend.status", json!({})),
-        ("backend.logs", json!({"id": "gw", "limit": 9})),
-        ("backend.test", json!({"id": "gw", "catalog_id": "mock-chat", "level": "inference"})),
+        ("profile.status", json!({})),
+        ("profile.logs", json!({"id": "mock-chat", "limit": 9})),
+        ("profile.test", json!({"id": "mock-chat", "level": "inference"})),
     ] {
         seen += &c.ok(m, p).to_string();
     }
@@ -255,8 +264,8 @@ fn secrets_never_leave_the_server() {
     // 셸 출력에 섞여 나와도 가린다
     let g = c.ok("config.get", json!({}));
     let mut d = g["document"].clone();
-    d["backends"].as_array_mut().unwrap().push(json!({"id": "mk", "name": "m", "adapter": "mock", "settings": {"scenario": "tool_shell", "token_delay_ms": 0, "shell_command": "cat ../state/secrets.json"}}));
-    d["catalog"][0]["backend_id"] = json!("mk");
+    d["models"].as_array_mut().unwrap().push(json!({"id": "mk", "name": "m", "engine": "mock", "model": "mock", "thinking": [{"id": "low"}], "settings": {"scenario": "tool_shell", "token_delay_ms": 0, "shell_command": "cat ../state/secrets.json"}}));
+    d["profiles"][0]["model_id"] = json!("mk");
     c.apply(d);
     c.turn(&t, "b", "x");
     seen += &json!(c.until("turn.completed")).to_string();
@@ -272,7 +281,7 @@ fn secrets_never_leave_the_server() {
     }
     // 백엔드에서 빼면 지울 수 있다
     let mut d = c.ok("config.get", json!({}))["document"].clone();
-    d["backends"][0]["settings"]["auth_secret"] = Value::Null;
+    d["models"][0]["settings"]["auth_secret"] = Value::Null;
     c.apply(d);
     c.ok("secret.delete", json!({"name": "gw-key"}));
     assert_eq!(c.ok("secret.list", json!({}))["names"], json!([]));
@@ -288,9 +297,9 @@ fn model_list_forbidden_is_not_an_auth_failure() {
     let (_h, mut c, _t) = begin(&fake, "responses");
     for (code, want, steps) in [(403, true, 3), (401, false, 2)] {
         let mut d = c.ok("config.get", json!({}))["document"].clone();
-        d["backends"][0]["settings"]["base_url"] = json!(format!("http://127.0.0.1:{}/get{code}/v1", fake.port));
+        d["models"][0]["settings"]["base_url"] = json!(format!("http://127.0.0.1:{}/get{code}/v1", fake.port));
         c.apply(d);
-        let r = c.ok("backend.test", json!({"id": "gw", "catalog_id": "mock-chat", "level": "inference"}));
+        let r = c.ok("profile.test", json!({"id": "mock-chat", "level": "inference"}));
         assert_eq!((r["ok"].as_bool(), r["steps"].as_array().unwrap().len()), (Some(want), steps), "{code}: {r}");
     }
 }
@@ -299,7 +308,7 @@ fn model_list_forbidden_is_not_an_auth_failure() {
 fn unreachable_backend_reports_ok_false() {
     let fake = Fake { port: 1, reqs: Default::default() };
     let (_h, mut c, t) = begin(&fake, "responses");
-    let r = c.ok("backend.test", json!({"id": "gw", "catalog_id": null, "level": "connect"}));
+    let r = c.ok("profile.test", json!({"id": "mock-chat", "level": "connect"}));
     assert_eq!((r["ok"].as_bool(), r["steps"][0]["ok"].as_bool(), r["steps"][1]["ok"].as_bool()), (Some(false), Some(true), Some(false)));
     c.turn(&t, "a", "x");
     assert!(error_of(&c.until("turn.completed")).contains("연결할 수 없습니다"));
@@ -324,7 +333,9 @@ fn compaction_inside_a_long_tool_turn() {
     let (h, mut c, t) = begin(&fake, "responses");
     std::fs::write(h.proj().join("big.txt"), "가나다라마바사 아자차카타파하 0123456789\n".repeat(300)).unwrap();
     let mut d = openai_doc(fake.port, "responses", Some("gw-key"));
-    d["catalog"][0]["efforts"][0] = json!({"id": "low", "label": "l", "context_limit": 12000, "max_output_tokens": 1000, "compact_at": 9000, "params": {}});
+    d["profiles"][0]["settings"]["context_per_slot"] = json!(12000);
+    d["profiles"][0]["max_output_tokens"] = json!(1000);
+    d["profiles"][0]["compact_at"] = json!(9000);
     c.apply(d);
     c.turn(&t, "a", "이 요청의 원문은 사라지면 안 된다");
     let ev = c.until("turn.completed");

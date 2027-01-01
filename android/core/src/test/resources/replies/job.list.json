@@ -1,0 +1,25 @@
+{
+  "items": [
+    {
+      "id": "jb_fa3c340202884d96977eac00bbd49f7b",
+      "kind": "engine",
+      "title": "llama.cpp 엔진 설치",
+      "params": {
+        "engine": "llama_cpp",
+        "variant": null
+      },
+      "state": "done",
+      "step": "완료",
+      "done": 0,
+      "total": 0,
+      "error": null,
+      "log": [
+        "압축을 풉니다",
+        "실행을 확인합니다",
+        "version: 1.3.0-dev (build 13865, commit f1abd29bc)",
+        "built with GNU 11.4.0 for Linux x86_64"
+      ],
+      "created_at": 1798773102261
+    }
+  ]
+}

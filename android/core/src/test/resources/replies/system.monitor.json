@@ -1,0 +1,32 @@
+{
+  "at": 1798773300394,
+  "cpu": 4.6,
+  "memory": {
+    "total": 131209408512,
+    "available": 90614599680,
+    "tether": 1081344,
+    "daemon": 1081344
+  },
+  "gpus": [
+    {
+      "name": "AMD Radeon 8060S",
+      "integrated": true,
+      "total": 1073741824,
+      "used": 195461120,
+      "shared_total": 103079215104,
+      "shared_used": 19853504512,
+      "percent": 0
+    }
+  ],
+  "npu": {
+    "name": "AMD RyzenAI-npu5",
+    "percent": 0.0
+  },
+  "disk": {
+    "path": "/home/dev/.local/share/tether",
+    "total": 2013991550976,
+    "free": 1565398335488
+  },
+  "instances": [],
+  "media": null
+}

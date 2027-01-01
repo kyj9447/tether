@@ -15,7 +15,7 @@ import java.util.UUID
 fun algorithmLabel(a: String) = when { a == "ssh-ed25519" -> "Ed25519"; a == "ssh-rsa" -> "RSA"; a.startsWith("ecdsa-sha2-nistp") -> "ECDSA P-" + a.removePrefix("ecdsa-sha2-nistp"); else -> a }
 
 @Composable
-fun EditProfileScreen() {
+fun EditConnectionScreen() {
     val app = LocalApp.current; val nav = LocalNav.current
     val keys by app.keys.keys.collectAsStateWithLifecycle()
     val form = app.form
@@ -24,7 +24,7 @@ fun EditProfileScreen() {
     var showProblem by remember { mutableStateOf(false) }
     var dropPin by remember { mutableStateOf(false) }
 
-    Page(if (form.id == null) "서버 연결" else "프로필 편집") {
+    Page(if (form.id == null) "SSH 연결 추가" else "연결 편집") {
         if (first) Text("Tether 는 SSH 로만 서버에 연결합니다. 접속에 성공하면 서버 프로그램 설치부터 시험까지 자동으로 진행합니다.",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Field("이름 (선택)", form.name, { app.form = form.copy(name = it) }, placeholder = "작업용 서버")
@@ -71,7 +71,7 @@ fun saveAndConnect(app: dev.tether.app.AppState, nav: Navigator, form: ProfileFo
     val p = Profile(form.id ?: UUID.randomUUID().toString(), form.name.trim().ifEmpty { "${form.user}@${form.host}" }, form.host, form.port.toInt(), form.user, form.keyId!!, old?.pin, false)
     app.saveProfile(p)
     app.form = form.copy(id = p.id, name = p.name)
-    if (nav.stack.first() is Screen.Home) nav.reset(Screen.Home, Screen.Setup()) else nav.reset(Screen.EditProfile, Screen.Setup())
+    nav.reset(Screen.Connections, Screen.Setup())
 }
 
 @Composable
@@ -93,31 +93,37 @@ fun KeySummary(key: KeyInfo, actions: @Composable () -> Unit = {}) = Panel {
     actions()
 }
 
+/** 앱의 뿌리. 백엔드, 모델, 프로파일, 워크스페이스는 모두 여기서 고른 연결에 속한다. */
 @Composable
-fun ProfilesScreen() {
+fun ConnectionsScreen() {
     val app = LocalApp.current; val nav = LocalNav.current
     val list by app.profiles.profiles.collectAsStateWithLifecycle(); val active by app.active.collectAsStateWithLifecycle()
     var remove by remember { mutableStateOf<Profile?>(null) }
-    Page("SSH 프로필") {
-        list.forEach { p ->
-            Panel(onClick = { app.activate(p.id); nav.reset(Screen.Home) }) {
+    fun form(p: Profile) { app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId) }
+    Page("SSH 연결", actions = { IconButton({ nav.go(Screen.Keys()) }) { Icon(Ico.Key, "SSH 키") } }) {
+        list.forEach { p -> key(p.id) {
+            Panel(onClick = { app.activate(p.id); if (p.setupDone) nav.go(Screen.Home) else { form(p); nav.go(Screen.Setup()) } }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Ico.Server, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(p.name, style = MaterialTheme.typography.titleMedium)
-                        Hint(p.address); Hint("키: ${app.keys.get(p.keyId)?.name ?: "없음"}" + if (!p.setupDone) ", 설치 전" else "")
+                        if (p.name != p.address) Hint(p.address)
+                        val a = active?.takeIf { it.id == p.id }
+                        if (!p.setupDone) Hint("설치 전")
+                        else if (a != null) { val c by a.session.conn.collectAsStateWithLifecycle(); Row(verticalAlignment = Alignment.CenterVertically) { ConnDot(c); Spacer(Modifier.width(6.dp)); Hint(connLabel(c)) } }
                     }
-                    if (p.id == active?.id) Icon(Ico.Check, "사용 중", tint = MaterialTheme.colorScheme.primary)
-                    IconButton({ app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId); nav.go(Screen.EditProfile) }) { Icon(Ico.Edit, "편집") }
+                    IconButton({ form(p); nav.go(Screen.EditConnection) }) { Icon(Ico.Edit, "편집") }
                     IconButton({ remove = p }) { Icon(Ico.Delete, "삭제") }
                 }
             }
-        }
-        SoftButton("프로필 추가", { app.form = ProfileForm(keyId = null); nav.go(Screen.EditProfile) }, Modifier.fillMaxWidth(), Ico.Add)
+        } }
+        SoftButton("SSH 연결 추가", { app.form = ProfileForm(keyId = null); nav.go(Screen.EditConnection) }, Modifier.fillMaxWidth(), Ico.Add)
+        Hint("백엔드, 모델, 프로파일, 워크스페이스는 연결마다 따로 관리합니다.")
     }
     remove?.let { p ->
-        Confirm("'${p.name}' 프로필을 지울까요?", "이 휴대폰의 접속 정보와 대화 사본을 지웁니다. 서버의 대화와 파일은 그대로 남습니다.", "삭제", {
+        Confirm("'${p.name}' 연결을 지울까요?", "이 휴대폰의 접속 정보와 세션 사본을 지웁니다. 서버의 세션, 모델, 파일은 그대로 남습니다.", "삭제", {
             app.deleteProfile(p.id)
-            if (app.profiles.profiles.value.isEmpty()) { app.form = ProfileForm(); nav.reset(Screen.EditProfile) }
+            if (app.profiles.profiles.value.isEmpty()) { app.form = ProfileForm(); nav.reset(Screen.EditConnection) }
         }, { remove = null }, danger = true)
     }
 }

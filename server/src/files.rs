@@ -35,9 +35,17 @@ pub fn list(path: Option<&str>) -> RpcResult {
             break;
         }
         // UTF-8 이 아닌 이름은 JSON 으로 정확히 전달할 수 없어 뺀다
-        let (Ok(name), Some(p)) = (e.file_name().into_string(), e.path().to_str().map(String::from)) else { continue };
+        let (Ok(name), Some(p)) = (e.file_name().into_string(), e.path().to_str().map(String::from)) else {
+            continue;
+        };
         let Ok(m) = e.metadata() else { continue };
-        let kind = if m.is_symlink() { "link" } else if m.is_dir() { "dir" } else { "file" };
+        let kind = if m.is_symlink() {
+            "link"
+        } else if m.is_dir() {
+            "dir"
+        } else {
+            "file"
+        };
         let mut o = json!({"name": name, "path": p, "kind": kind, "size": if m.is_file() { m.len() } else { 0 }, "modified_at": mtime(&m)});
         if kind == "link" {
             let t = std::fs::metadata(e.path()).ok();
@@ -91,9 +99,14 @@ pub fn preview(cache: &Path, path: &str, max_edge: u32) -> RpcResult {
     let out = cache.join(format!("{:016x}{:016x}.jpg", hs[0].finish(), hs[1].finish()));
     let (ow, oh) = {
         use image::metadata::Orientation::*;
-        if matches!(orient, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH) { (h, w) } else { (w, h) }
+        if matches!(orient, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH) {
+            (h, w)
+        } else {
+            (w, h)
+        }
     };
-    let reply = |pw: u32, ph: u32| json!({"preview_path": out, "width": pw, "height": ph, "original_width": ow, "original_height": oh, "original_size": m.len()});
+    let reply =
+        |pw: u32, ph: u32| json!({"preview_path": out, "width": pw, "height": ph, "original_width": ow, "original_height": oh, "original_size": m.len()});
     if let Ok((pw, ph)) = image::image_dimensions(&out) {
         return Ok(reply(pw, ph));
     }
@@ -115,9 +128,7 @@ pub fn preview(cache: &Path, path: &str, max_edge: u32) -> RpcResult {
     }
     let rgb = DynamicImage::ImageRgba8(rgba).into_rgb8();
     let mut buf = vec![];
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82)
-        .encode_image(&rgb)
-        .map_err(|_| RpcError::internal("미리보기를 만들 수 없습니다"))?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82).encode_image(&rgb).map_err(|_| RpcError::internal("미리보기를 만들 수 없습니다"))?;
     prune(cache);
     atomic_write(&out, &buf, 0o600).map_err(|e| RpcError::internal(format!("미리보기를 저장할 수 없습니다: {e}")))?;
     Ok(reply(rgb.width(), rgb.height()))
@@ -125,12 +136,8 @@ pub fn preview(cache: &Path, path: &str, max_edge: u32) -> RpcResult {
 
 /// 오래된 미리보기부터 지워 300개 아래로 유지
 fn prune(cache: &Path) {
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(cache)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> =
+        std::fs::read_dir(cache).into_iter().flatten().flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
     v.sort();
     for (_, p) in v.iter().take(v.len().saturating_sub(299)) {
         let _ = std::fs::remove_file(p);

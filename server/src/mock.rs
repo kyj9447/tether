@@ -43,8 +43,7 @@ pub async fn run(s: &Map<String, Value>, req: &ModelRequest, tx: Tx) -> Result<F
         req.input[last_user.min(req.input.len())..].iter().filter(|i| i["type"] == "function_call_output").filter_map(|i| i["output"].as_str()).collect();
 
     // 모델 이름을 시나리오 이름으로 쓰면 백엔드 설정보다 우선한다
-    let scenario =
-        if crate::adapters::MOCK_SCENARIOS.contains(&req.model.as_str()) { req.model.as_str() } else { text(s, "scenario") };
+    let scenario = if crate::adapters::MOCK_SCENARIOS.contains(&req.model.as_str()) { req.model.as_str() } else { text(s, "scenario") };
 
     match req.purpose {
         Purpose::Compact => {
@@ -67,7 +66,7 @@ pub async fn run(s: &Map<String, Value>, req: &ModelRequest, tx: Tx) -> Result<F
                             o.say("파일을 읽어 보겠습니다.").await?;
                             o.call("read_file", json!({"path": p})).await?
                         }
-                        None => o.say("프로젝트에 읽을 파일이 없습니다.").await?,
+                        None => o.say("워크스페이스에 읽을 파일이 없습니다.").await?,
                     },
                     _ => o.say("파일 목록과 내용을 확인했습니다.").await?,
                 },

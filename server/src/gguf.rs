@@ -98,10 +98,18 @@ pub struct Info {
     pub kv_per_token: Option<u64>,
     /// 모델이 지원하는 최대 컨텍스트
     pub context: Option<u64>,
+    pub template: String,
 }
 
 /// GGUF 가 아니면 None
 pub fn info(p: &Path) -> Option<Info> {
+    read(p, false)
+}
+/// 뒤쪽에 있는 대화 양식까지 읽는다. 단어 목록을 지나야 해서 조금 느리다.
+pub fn with_template(p: &Path) -> Option<Info> {
+    read(p, true)
+}
+fn read(p: &Path, full: bool) -> Option<Info> {
     let mut f = std::fs::File::open(p).ok()?;
     f.seek(SeekFrom::Start(0)).ok()?;
     let mut r = Rd { r: BufReader::new(f), read: 0 };
@@ -110,30 +118,37 @@ pub fn info(p: &Path) -> Option<Info> {
     }
     r.u64().ok()?;
     let n = r.u64().ok()?.min(100_000);
-    let (mut arch, mut ints) = (String::new(), HashMap::new());
+    let (mut arch, mut ints, mut template) = (String::new(), HashMap::new(), String::new());
     for _ in 0..n {
         let k = r.string().ok()?;
-        if k.starts_with("tokenizer.") && ints.len() > 4 && !arch.is_empty() {
-            break; // 필요한 값은 토크나이저 앞에 온다
+        let enough = ints.len() > 4 && !arch.is_empty();
+        if !full && k.starts_with("tokenizer.") && enough {
+            break; // 크기 계산에 필요한 값은 토크나이저 앞에 온다
         }
         let t = r.u32().ok()?;
-        match r.value(t).ok()? {
+        let v = match r.value(t) {
+            Err(_) if enough => break,
+            v => v.ok()?,
+        };
+        match v {
             Val::Int(i) => {
                 ints.insert(k, i);
             }
             Val::Str(s) if k == "general.architecture" => arch = s,
+            Val::Str(s) if k == "tokenizer.chat_template" => template = s,
             _ => {}
         }
     }
     let g = |k: &str| ints.get(&format!("{arch}.{k}")).copied();
     let per_token = || {
-        let layers = g("block_count")?;
+        // 순환층이 섞인 모델은 몇 층마다 한 층만 KV 캐시를 쓴다
+        let layers = g("block_count")?.div_ceil(g("full_attention_interval").unwrap_or(1).max(1));
         let heads = g("attention.head_count")?.max(1);
         let kv = g("attention.head_count_kv").unwrap_or(heads);
         let dim = g("attention.key_length").or_else(|| Some(g("embedding_length")? / heads))?;
         layers.checked_mul(kv)?.checked_mul(dim)
     };
-    Some(Info { kv_per_token: per_token(), context: g("context_length") })
+    Some(Info { kv_per_token: per_token(), context: g("context_length"), template })
 }
 
 #[cfg(test)]

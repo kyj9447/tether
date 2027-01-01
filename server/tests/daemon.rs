@@ -122,7 +122,7 @@ fn duplicate_client_id_returns_same_turn() {
     c.mock(json!({"token_delay_ms": 60}));
     let a = c.turn(&t, "같은-id", "안녕");
     assert_eq!(c.turn(&t, "같은-id", "안녕"), a, "실행 중 재전송");
-    assert_eq!(c.err("turn.start", json!({"thread_id": t, "client_id": "다른", "text": "x", "catalog_id": "mock-chat", "effort": "low"})), "busy");
+    assert_eq!(c.err("turn.start", json!({"thread_id": t, "client_id": "다른", "text": "x", "profile_id": "mock-chat", "thinking": "low"})), "busy");
     c.subscribe(&t, 0);
     let ev = c.until("turn.completed");
     assert_eq!(text_of(&ev, "message.completed"), "받은 메시지: 안녕");
@@ -157,12 +157,7 @@ fn concurrent_duplicate_starts_make_one_turn() {
 fn concurrent_bridge_starts_make_one_daemon() {
     let h = Home::new();
     let ids: Vec<Value> = std::thread::scope(|s| {
-        (0..20)
-            .map(|_| s.spawn(|| Client::raw(&h).hello()["server_id"].clone()))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|j| j.join().unwrap())
-            .collect()
+        (0..20).map(|_| s.spawn(|| Client::raw(&h).hello()["server_id"].clone())).collect::<Vec<_>>().into_iter().map(|j| j.join().unwrap()).collect()
     });
     assert!(ids.iter().all(|i| i == &ids[0]));
     let log = std::fs::read_to_string(h.state("daemon.log")).unwrap();
@@ -350,7 +345,17 @@ fn every_mock_scenario() {
     let (p, t) = c.setup(&h);
     c.ok("project.update", json!({"id": p, "approval_policy": "full"}));
     c.subscribe(&t, 0);
-    for (s, st) in [("echo", "completed"), ("markdown", "completed"), ("tool_read", "completed"), ("tool_shell", "completed"), ("tool_edit", "completed"), ("long", "completed"), ("error", "failed"), ("disconnect", "failed"), ("think_only", "completed")] {
+    for (s, st) in [
+        ("echo", "completed"),
+        ("markdown", "completed"),
+        ("tool_read", "completed"),
+        ("tool_shell", "completed"),
+        ("tool_edit", "completed"),
+        ("long", "completed"),
+        ("error", "failed"),
+        ("disconnect", "failed"),
+        ("think_only", "completed"),
+    ] {
         c.mock(json!({"scenario": s, "token_delay_ms": 0, "shell_command": "echo hi"}));
         c.turn(&t, s, "시험");
         let ev = c.until("turn.completed");
@@ -371,8 +376,10 @@ fn compaction_keeps_working() {
     let mut c = h.client();
     let (_, t) = c.setup(&h);
     let mut d = c.ok("config.get", json!({}))["document"].clone();
-    d["backends"][0]["settings"]["token_delay_ms"] = json!(0);
-    d["catalog"][0]["efforts"][0] = json!({"id": "low", "label": "낮음", "context_limit": 8192, "max_output_tokens": 1024, "compact_at": 5000, "params": {}});
+    d["models"][0]["settings"]["token_delay_ms"] = json!(0);
+    d["profiles"][0]["settings"]["context_per_slot"] = json!(8192);
+    d["profiles"][0]["max_output_tokens"] = json!(1024);
+    d["profiles"][0]["compact_at"] = json!(5000);
     c.apply(d);
     c.subscribe(&t, 0);
     let mut n = 0;
@@ -403,10 +410,10 @@ fn projects_threads_files() {
     std::fs::write(new.join("f"), "x").unwrap();
     let l = c.ok("project.list", json!({}));
     assert_eq!(l["items"][0]["git"], json!({"branch": "main", "dirty": true}));
-    let u = c.ok("project.update", json!({"id": p["id"], "default_catalog_id": "mock-chat", "default_effort": "low", "instructions": "지침"}));
-    assert_eq!(u["default_catalog_id"], "mock-chat");
-    let u = c.ok("project.update", json!({"id": p["id"], "default_catalog_id": null}));
-    assert_eq!((u["default_catalog_id"].is_null(), u["default_effort"].as_str()), (true, Some("low")));
+    let u = c.ok("project.update", json!({"id": p["id"], "default_profile_id": "mock-chat", "default_thinking": "low", "instructions": "지침"}));
+    assert_eq!(u["default_profile_id"], "mock-chat");
+    let u = c.ok("project.update", json!({"id": p["id"], "default_profile_id": null}));
+    assert_eq!((u["default_profile_id"].is_null(), u["default_thinking"].as_str()), (true, Some("low")));
 
     let mut ids = vec![];
     for i in 0..5 {
@@ -447,17 +454,17 @@ fn config_conflict_rollback_validation() {
     let g = c.ok("config.get", json!({}));
     let (rev, doc) = (g["revision"].as_i64().unwrap(), g["document"].clone());
     let mut d2 = doc.clone();
-    d2["backends"][0]["name"] = json!("새 이름");
+    d2["models"][0]["name"] = json!("새 이름");
     d2["앱 전용"] = json!({"보존": true});
     let r = c.ok("config.apply", json!({"base_revision": rev, "document": d2, "restart": "next_start"}));
     assert_eq!(r["revision"], rev + 1);
-    assert!(r["plan"]["immediate"].as_array().unwrap().contains(&json!("/backends/0/name")));
+    assert!(r["plan"]["immediate"].as_array().unwrap().contains(&json!("/models/0/name")));
     assert_eq!(c.err("config.apply", json!({"base_revision": rev, "document": doc, "restart": "next_start"})), "conflict");
     assert_eq!(c.ok("config.get", json!({}))["document"], d2, "모르는 필드도 보존한다");
     let mut bad = d2.clone();
-    bad["catalog"][0]["backend_id"] = json!("없음");
+    bad["profiles"][0]["model_id"] = json!("없음");
     let v = c.ok("config.validate", json!({"document": bad}));
-    assert_eq!((v["ok"].as_bool(), v["issues"][0]["path"].as_str()), (Some(false), Some("/catalog/0/backend_id")));
+    assert_eq!((v["ok"].as_bool(), v["issues"][0]["path"].as_str()), (Some(false), Some("/profiles/0/model_id")));
     let e = c.call("config.apply", json!({"base_revision": rev + 1, "document": bad, "restart": "next_start"})).unwrap_err();
     assert_eq!((e["data"]["kind"].as_str(), e["data"]["issues"][0]["code"].as_str()), (Some("validation_failed"), Some("dangling_ref")));
     assert_eq!(c.ok("config.validate", json!({"document": {"schema": 1}}))["ok"], false);
@@ -470,7 +477,10 @@ fn config_conflict_rollback_validation() {
     h.kill9();
     assert_eq!(h.client().ok("config.get", json!({}))["revision"], rev + 2);
     let a = h.client().ok("adapter.list", json!({}));
-    assert_eq!(a["adapters"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["llama_cpp", "halogen", "snowllm", "mock", "openai", "command"]);
+    assert_eq!(
+        a["adapters"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["llama_cpp", "halogen", "snowllm", "flm", "sdcpp", "mock", "openai", "command"]
+    );
 }
 
 const ENGINE: &str = r#"
@@ -498,12 +508,11 @@ fn engine_doc(h: &Home, ctx: i64, n: &str, extra: Value) -> Value {
     for (k, v) in extra.as_object().unwrap() {
         s[k] = v.clone();
     }
-    json!({"schema": 1, "default_catalog_id": "mock-chat", "backends": [{"id": "e", "name": "엔진", "adapter": "command", "settings": s}],
-        "catalog": [{"id": "mock-chat", "name": "m", "backend_id": "e", "model": "x", "default_effort": "low",
-            "efforts": [{"id": "low", "label": "l", "context_limit": 8192, "max_output_tokens": 1024, "compact_at": 6000, "params": {}}]}]})
+    json!({"schema": 2, "default_profile_id": "mock-chat", "models": [{"id": "e", "name": "엔진", "engine": "command", "model": "x", "settings": s, "thinking": [{"id": "low"}]}],
+        "profiles": [{"id": "mock-chat", "name": "m", "model_id": "e", "settings": {}, "thinking": ["low"], "default_thinking": "low", "max_output_tokens": 1024, "compact_at": 6000}]})
 }
 fn state(c: &mut Client) -> Value {
-    c.ok("backend.status", json!({}))["items"][0].clone()
+    c.ok("profile.status", json!({}))["items"][0].clone()
 }
 
 #[test]
@@ -511,22 +520,22 @@ fn managed_backend_lifecycle() {
     let h = Home::new();
     let mut c = h.client();
     let (_, t) = c.setup(&h);
-    assert_eq!(c.err("backend.start", json!({"id": "mock"})), "conflict");
+    assert_eq!(c.err("profile.start", json!({"id": "mock-chat"})), "conflict");
     c.apply(engine_doc(&h, 8192, "3", json!({})));
     assert_eq!(state(&mut c)["state"], "stopped");
     // 모델이 꺼져 있어도 설정 시험은 된다
-    assert_eq!(c.ok("backend.test", json!({"id": "e", "catalog_id": null, "level": "config"}))["ok"], true);
-    let r = c.ok("backend.test", json!({"id": "e", "catalog_id": null, "level": "inference"}));
+    assert_eq!(c.ok("profile.test", json!({"id": "mock-chat", "level": "config"}))["ok"], true);
+    let r = c.ok("profile.test", json!({"id": "mock-chat", "level": "inference"}));
     assert_eq!((r["ok"].as_bool(), r["steps"][1]["name"].as_str(), r["steps"][1]["ok"].as_bool()), (Some(false), Some("connect"), Some(false)));
-    let start = json!({"thread_id": t, "client_id": "a", "text": "x", "catalog_id": "mock-chat", "effort": "low"});
+    let start = json!({"thread_id": t, "client_id": "a", "text": "x", "profile_id": "mock-chat", "thinking": "low"});
     assert_eq!(c.err("turn.start", start.clone()), "backend_unavailable");
-    c.ok("backend.start", json!({"id": "e"}));
+    c.ok("profile.start", json!({"id": "mock-chat"}));
     wait(15, "준비", || state(&mut c)["state"] == "ready");
     let pid = state(&mut c)["pid"].as_i64().unwrap() as i32;
     assert!(alive(pid));
-    let r = c.ok("backend.test", json!({"id": "e", "catalog_id": null, "level": "inference"}));
+    let r = c.ok("profile.test", json!({"id": "mock-chat", "level": "inference"}));
     assert_eq!(r["ok"], true, "{r}");
-    assert!(c.ok("backend.logs", json!({"id": "e", "limit": 50}))["lines"].to_string().contains("엔진 시작"));
+    assert!(c.ok("profile.logs", json!({"id": "mock-chat", "limit": 50}))["lines"].to_string().contains("엔진 시작"));
     c.subscribe(&t, 0);
     c.ok("turn.start", start);
     assert_eq!(text_of(&c.until("turn.completed"), "message.completed"), "조각0 조각1 조각2 ");
@@ -535,8 +544,8 @@ fn managed_backend_lifecycle() {
     let g = c.ok("config.get", json!({}));
     let d = engine_doc(&h, 16384, "200", json!({}));
     let r = c.ok("config.apply", json!({"base_revision": g["revision"], "document": d, "restart": "next_start"}));
-    assert_eq!(r["plan"]["restart_required"][0]["backend_id"], "e");
-    assert_eq!(c.ok("config.get", json!({}))["pending_restart"], json!(["e"]));
+    assert_eq!(r["plan"]["restart_required"][0]["profile_id"], "mock-chat");
+    assert_eq!(c.ok("config.get", json!({}))["pending_restart"], json!(["mock-chat"]));
     assert_eq!(state(&mut c)["pid"], pid);
     // now 는 다시 띄운다
     let rev = r["revision"].clone();
@@ -552,7 +561,7 @@ fn managed_backend_lifecycle() {
     let mut q = json!({"base_revision": g["revision"], "document": d, "restart": "now"});
     assert_eq!(c.err("config.apply", q.clone()), "busy");
     assert_eq!(c.ok("config.get", json!({}))["revision"], g["revision"], "busy 인데 설정이 저장됨");
-    assert_eq!(c.err("backend.stop", json!({"id": "e", "force": false})), "busy");
+    assert_eq!(c.err("profile.stop", json!({"id": "mock-chat", "force": false})), "busy");
     q["force"] = json!(true);
     c.ok("config.apply", q);
     assert_eq!(c.until("turn.completed").last().unwrap()["data"]["status"], "interrupted");
@@ -574,9 +583,9 @@ fn managed_backend_lifecycle() {
     wait(15, "유휴 정지", || state(&mut c)["state"] == "stopped");
     // 스스로 죽으면 failed
     let mut d = engine_doc(&h, 8192, "3", json!({}));
-    d["backends"][0]["settings"]["argv"] = json!(["/bin/sh", "-c", "echo 죽음; exit 7"]);
+    d["models"][0]["settings"]["argv"] = json!(["/bin/sh", "-c", "echo 죽음; exit 7"]);
     c.apply(d);
-    c.ok("backend.start", json!({"id": "e"}));
+    c.ok("profile.start", json!({"id": "mock-chat"}));
     wait(10, "실패", || state(&mut c)["state"] == "failed");
     assert!(state(&mut c)["error"].as_str().unwrap().contains('7'));
 }
@@ -595,7 +604,9 @@ fn pid_reuse_is_not_killed() {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
     let py = format!(
         "import sqlite3;d=sqlite3.connect('{}');d.execute(\"INSERT INTO processes VALUES({},1,'{}','backend:x')\");d.commit()",
-        h.state("tether.db").display(), other.id(), boot.trim()
+        h.state("tether.db").display(),
+        other.id(),
+        boot.trim()
     );
     assert!(std::process::Command::new("python3").args(["-c", &py]).status().unwrap().success());
     h.client();

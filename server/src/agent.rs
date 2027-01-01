@@ -1,11 +1,10 @@
 //! 턴 하나의 실행: 모델 호출 → 도구 실행 → 반복. 연결된 클라이언트가 없어도 계속된다.
-use crate::app::{App, Running, BY_RESTART, BY_SHUTDOWN};
+use crate::app::{App, Parent, Running, BY_RESTART, BY_SHUTDOWN};
 use crate::config::{Backend, CatalogEntry, Effort};
 use crate::model::{self, *};
 use crate::tools;
 use crate::util::*;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -84,12 +83,11 @@ pub struct Agent {
     has_usage: bool,
     /// 실제 토큰 수 / 추정치
     ratio: f64,
-    approved: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Agent {
     pub fn new(app: Arc<App>, thread: String, project: String, run: Running, entry: CatalogEntry, effort: Effort, backend: Backend) -> Self {
-        Self { app, thread, project, run, entry, effort, backend, used: (0, 0), has_usage: false, ratio: 1.0, approved: Default::default() }
+        Self { app, thread, project, run, entry, effort, backend, used: (0, 0), has_usage: false, ratio: 1.0 }
     }
 
     pub async fn run(mut self) {
@@ -122,23 +120,25 @@ impl Agent {
     }
 
     async fn turn(&mut self) -> Step<()> {
-        self.or_cancel(self.app.ensure_ready(&self.backend)).await??;
         let mut last = (String::new(), 0usize);
         for _ in 0..MAX_STEPS {
-            let p = self.app.store.project(&self.project)?.ok_or_else(|| Stop::Failed("프로젝트가 없습니다".into()))?;
+            let p = self.app.store.project(&self.project)?.ok_or_else(|| Stop::Failed("워크스페이스가 없습니다".into()))?;
             let root = PathBuf::from(&p.path);
             if !root.is_dir() {
-                return fail("프로젝트 폴더를 찾을 수 없습니다");
+                return fail("워크스페이스 폴더를 찾을 수 없습니다");
             }
             let instructions = self.instructions(&p.instructions, &root);
-            let tools = if self.entry.capabilities.tools { tools::definitions() } else { vec![] };
+            // 서브에이전트나 이미지 생성에 자리를 내주고 내려갔을 수 있으므로 매번 확인한다
+            self.or_cancel(self.app.ensure_ready(&self.backend)).await??;
+            let tools = if self.entry.capabilities.tools { tools::definitions(&self.extras()) } else { vec![] };
             let fixed = estimate_tokens(instructions.len() + tools.iter().map(|t| t.to_string().len()).sum::<usize>());
             let input = self.compact_if_needed(fixed).await?;
             let est = fixed + input.iter().map(item_tokens).sum::<u64>();
             let room = self.effort.context_limit.saturating_sub(self.scaled(est));
             if room < 256 {
-                return fail("대화가 이 effort 의 컨텍스트 한도를 넘었습니다. 새 대화를 시작하거나 한도를 늘리세요");
+                return fail("세션이 이 프로파일의 컨텍스트 한도를 넘었습니다. 새 세션을 시작하거나 한도를 늘리세요");
             }
+            let input = self.attach(input).await;
             let req = self.request(instructions, input, tools, self.effort.max_output_tokens.min(room), Purpose::Turn);
             let reply = self.call_model(&req).await?;
             if let Some((i, _)) = reply.usage {
@@ -176,6 +176,9 @@ impl Agent {
 
     fn instructions(&self, project: &str, root: &std::path::Path) -> String {
         let mut s = format!("{BASE_PROMPT}\n\nProject root: {}", root.display());
+        if self.run.parent.is_some() {
+            s.push_str("\n\nYou are a subagent started by another agent. Nobody can answer questions, so decide yourself. Your last message is returned to that agent as the result: make it a complete, self-contained report.");
+        }
         for (t, x) in [("Model instructions", self.entry.instructions.as_str()), ("Project instructions", project)] {
             if !x.trim().is_empty() {
                 s.push_str(&format!("\n\n# {t}\n{x}"));
@@ -309,16 +312,12 @@ impl Agent {
     // ------------------------------------------------------------ 도구
 
     fn is_approved(&self, name: &str) -> bool {
-        self.approved.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+        self.run.approved.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 
     async fn tool(&self, root: &std::path::Path, c: Call) -> Step<()> {
         let item = new_id("it");
-        let parsed: Option<Value> = if c.args.trim().is_empty() {
-            Some(json!({}))
-        } else {
-            serde_json::from_str(&c.args).ok().filter(Value::is_object)
-        };
+        let parsed: Option<Value> = if c.args.trim().is_empty() { Some(json!({})) } else { serde_json::from_str(&c.args).ok().filter(Value::is_object) };
         let args = parsed.clone().unwrap_or_else(|| json!({"_raw": clip(&c.args, 4096)}));
         let sent = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| "{}".into());
         self.app.store.push_history(&self.thread, &model::call(&c.id, &c.name, &sent))?;
@@ -326,7 +325,10 @@ impl Agent {
         self.event("tool.started", json!({"item_id": item, "name": c.name, "arguments": args, "summary": summary}));
         let finish = |r: tools::ToolResult, for_model: Option<String>| -> Step<()> {
             self.app.store.push_history(&self.thread, &model::call_output(&c.id, for_model.as_deref().unwrap_or(&r.output)))?;
-            self.event("tool.completed", json!({"item_id": item, "ok": r.ok, "exit_code": r.exit_code, "output": r.output, "truncated": r.truncated, "diff": r.diff}));
+            self.event(
+                "tool.completed",
+                json!({"item_id": item, "ok": r.ok, "exit_code": r.exit_code, "output": r.output, "truncated": r.truncated, "diff": r.diff, "files": r.files}),
+            );
             Ok(())
         };
         if parsed.is_none() {
@@ -336,11 +338,17 @@ impl Agent {
         let policy = self.app.store.project(&self.project)?.map(|p| p.approval_policy).unwrap_or_default();
         if tools::needs_approval(&policy, &c.name) && !self.is_approved(&c.name) {
             let id = new_id("ap");
-            let mut rx = self.app.open_approval(&id, &self.thread, &self.run.turn_id)?;
+            let mut rx = self.app.open_approval(&id, &self.thread, &self.run.turn_id, self.run.parent.clone())?;
             let (r2, n2, a2) = (root.to_path_buf(), c.name.clone(), args.clone());
             let diff = tokio::task::spawn_blocking(move || tools::preview_diff(&r2, &n2, &a2)).await.unwrap_or(None);
-            self.event("approval.requested", json!({"approval_id": id, "item_id": item, "name": c.name, "summary": summary, "arguments": args, "diff": diff}));
-            self.app.changed(&self.thread);
+            let mut ask = json!({"approval_id": id, "item_id": item, "name": c.name, "summary": summary, "arguments": args, "diff": diff});
+            self.event("approval.requested", ask.clone());
+            if let Some(p) = &self.run.parent {
+                ask["item_id"] = json!(p.item);
+                ask["subagent"] = json!(self.thread);
+                self.app.event(&p.thread, &p.turn, "approval.requested", ask);
+            }
+            self.app.changed(self.run.parent.as_ref().map_or(&self.thread, |p| &p.thread));
             let d = tokio::select! {
                 d = &mut rx => d.unwrap_or_else(|_| "deny".into()),
                 _ = self.run.cancel.cancelled() => {
@@ -352,19 +360,167 @@ impl Agent {
             match d.as_str() {
                 "approve" => {}
                 "approve_for_turn" => {
-                    self.approved.lock().unwrap_or_else(|e| e.into_inner()).insert(c.name.clone());
+                    self.run.approved.lock().unwrap_or_else(|e| e.into_inner()).insert(c.name.clone());
                 }
                 _ => return finish(tools::ToolResult::fail("사용자가 실행을 거부했습니다"), None),
             }
         }
         let cap = (self.effort.context_limit as usize / 4 * 3).clamp(4096, 32768);
         let emit = |t: &str| self.event("tool.output", json!({"item_id": item, "text": self.app.secrets.redact(t)}));
-        let ctx = tools::Ctx { root, store: &self.app.store, stop: &self.run.cancel, cap, emit: &emit };
-        let mut r = tools::execute(&ctx, &c.name, &args).await;
+        let mut seen = None;
+        let mut r = match c.name.as_str() {
+            "subagent" if self.run.parent.is_none() => self.subagent(&item, &args, cap).await,
+            "generate_image" | "edit_image" | "generate_video" => {
+                self.run.parked.store(true, Ordering::SeqCst);
+                let r = crate::media::run(&self.app, root, &c.name, &args, &self.run.cancel, &emit).await;
+                self.run.parked.store(false, Ordering::SeqCst);
+                r.unwrap_or_else(tools::ToolResult::fail)
+            }
+            "view_image" if self.entry.capabilities.vision => match self.look(root, &args).await {
+                Ok(p) => {
+                    let r = tools::ToolResult {
+                        files: vec![json!({"path": p, "kind": "image"})],
+                        ..tools::ToolResult::done("The image is attached below.".into(), false)
+                    };
+                    seen = Some(p);
+                    r
+                }
+                Err(e) => tools::ToolResult::fail(e),
+            },
+            _ => {
+                let ctx = tools::Ctx { root, store: &self.app.store, stop: &self.run.cancel, cap, emit: &emit };
+                tools::execute(&ctx, &c.name, &args).await
+            }
+        };
         r.output = self.app.secrets.redact(&r.output);
         let m = r.exit_code.map(|n| format!("exit code: {n}\n{}", r.output));
         finish(r, m)?;
-        if self.run.cancel.is_cancelled() { Err(Stop::Interrupted) } else { Ok(()) }
+        if let Some(p) = seen {
+            self.app.store.push_history(&self.thread, &model::image(&p))?;
+        }
+        if self.run.cancel.is_cancelled() {
+            Err(Stop::Interrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 지금 쓸 수 있는 추가 도구. 설정은 실행 중에도 바뀔 수 있다.
+    fn extras(&self) -> tools::Extras {
+        let c = self.app.config();
+        let shown = |id: &str| c.doc["profiles"].as_array().is_some_and(|a| a.iter().any(|p| p["id"] == id && p["hidden"] != true));
+        let agents = c.cfg.catalog.iter().filter(|e| (shown(&e.id) || e.id == self.entry.id) && c.cfg.instance(&e.id).is_some_and(|b| !b.media()));
+        tools::Extras {
+            view: self.entry.capabilities.vision,
+            media: crate::media::available(&self.app),
+            agents: self.run.parent.is_none().then(|| agents.map(|e| (e.name.clone(), e.efforts.iter().map(|x| x.id.clone()).collect())).collect()),
+        }
+    }
+
+    /// 볼 이미지를 확인하고 실제 경로를 돌려준다
+    async fn look(&self, root: &std::path::Path, a: &Value) -> Result<String, String> {
+        let p = tools::resolve(root, a["path"].as_str().ok_or("path 가 필요합니다")?)?;
+        let p = p.to_str().ok_or("경로가 UTF-8 이 아닙니다")?.to_string();
+        self.picture(&p).await.map(|_| p)
+    }
+    /// 모델에 보낼 크기로 줄인 JPEG
+    async fn picture(&self, path: &str) -> Result<String, String> {
+        let _g = self.app.preview_lock.lock().await;
+        let (dir, p) = (self.app.paths.state.join("previews"), path.to_string());
+        let r = tokio::task::spawn_blocking(move || {
+            let v = crate::files::preview(&dir, &p, 1024).map_err(|e| e.message)?;
+            std::fs::read(v["preview_path"].as_str().unwrap_or("")).map_err(|e| e.to_string())
+        });
+        let b = r.await.map_err(|_| "이미지를 읽을 수 없습니다".to_string())??;
+        use base64::Engine;
+        Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(b)))
+    }
+    /// 대화 기록의 이미지 경로를 그림으로 바꾼다. 오래된 것과 볼 수 없는 것은 글로 둔다.
+    async fn attach(&self, mut input: Vec<Value>) -> Vec<Value> {
+        let mut left = if self.entry.capabilities.vision { 4 } else { 0 };
+        for i in input.iter_mut().rev().filter(|i| model::is_image(i)) {
+            let path = i["content"].as_array().into_iter().flatten().find_map(|c| c["path"].as_str()).unwrap_or("").to_string();
+            let url = if left > 0 { self.picture(&path).await.ok() } else { None };
+            left -= url.is_some() as i32;
+            let text = message_text(i);
+            *i = match url {
+                Some(u) => {
+                    json!({"type":"message","role":"user","content":[{"type":"input_text","text":text},{"type":"input_image","image_url":u}]})
+                }
+                None => model::user(&format!("{text} (not attached)")),
+            };
+        }
+        input
+    }
+
+    /// 다른 에이전트에게 일을 맡기고 마지막 답을 돌려받는다
+    async fn subagent(&self, item: &str, a: &Value, cap: usize) -> tools::ToolResult {
+        self.run.parked.store(true, Ordering::SeqCst);
+        let r = self.delegate(item, a, cap).await;
+        self.run.parked.store(false, Ordering::SeqCst);
+        r.unwrap_or_else(tools::ToolResult::fail)
+    }
+    async fn delegate(&self, item: &str, a: &Value, cap: usize) -> Result<tools::ToolResult, String> {
+        let task = a["task"].as_str().filter(|s| !s.trim().is_empty()).ok_or("task 가 필요합니다")?;
+        let c = self.app.config();
+        let entry = match a["profile"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(n) => c.cfg.by_alias(n).ok_or_else(|| {
+                let all: Vec<_> = self.extras().agents.unwrap_or_default().into_iter().map(|x| x.0).collect();
+                format!("'{n}' 프로파일이 없습니다. 쓸 수 있는 프로파일: {}", all.join(", "))
+            })?,
+            None => &self.entry,
+        };
+        let same = if entry.id == self.entry.id { &self.effort.id } else { &entry.default_effort };
+        let thinking = a["thinking"].as_str().filter(|t| !t.is_empty()).unwrap_or(same);
+        if !entry.efforts.iter().any(|e| e.id == thinking) {
+            return Err(format!("이 프로파일이 허용하는 thinking: {}", entry.efforts.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        let title: String = task.trim().lines().next().unwrap_or("").chars().take(40).collect();
+        let th = self.app.store.create_thread(&self.project, Some(&title), Some(&self.thread)).map_err(|e| e.to_string())?;
+        let child = th["id"].as_str().unwrap_or("").to_string();
+        let parent = Parent { thread: self.thread.clone(), turn: self.run.turn_id.clone(), item: item.into(), approved: self.run.approved.clone() };
+        let mut rx = self.app.watch_seq(&child);
+        self.app.start_turn_for(Some(parent), &child, item, task, &entry.id, thinking).map_err(|e| e.message)?;
+        self.event("subagent.started", json!({"item_id": item, "thread_id": child, "profile_id": entry.id, "profile": entry.name, "thinking": thinking}));
+        let run = self.app.running_turn(&child);
+        let (mut cur, mut answer, mut stopped) = (0, String::new(), false);
+        loop {
+            rx.borrow_and_update();
+            let evs = self.app.store.events_after(&child, cur).map_err(|e| e.to_string())?;
+            let more = !evs.is_empty();
+            for e in evs {
+                cur = e.seq;
+                let d = || serde_json::from_str::<Value>(&e.data).unwrap_or(Value::Null);
+                match e.kind.as_str() {
+                    "tool.started" => self.event("tool.output", json!({"item_id": item, "text": format!("{}\n", d()["summary"].as_str().unwrap_or(""))})),
+                    "message.completed" => answer = d()["text"].as_str().unwrap_or("").into(),
+                    "turn.completed" => {
+                        self.app.forget_thread(&child);
+                        let d = d();
+                        let text = clip_middle(&answer, cap);
+                        let short = text.len() < answer.len();
+                        return Ok(match d["status"].as_str() {
+                            Some("completed") => tools::ToolResult::done(text, short),
+                            Some("interrupted") => tools::ToolResult::fail(format!("서브에이전트가 중단됐습니다\n{text}")),
+                            _ => tools::ToolResult::fail(format!("서브에이전트가 실패했습니다: {}\n{text}", d["error"].as_str().unwrap_or(""))),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if more {
+                continue;
+            }
+            tokio::select! {
+                r = rx.changed() => if r.is_err() { return Err("서브에이전트의 상태를 알 수 없습니다".into()) },
+                _ = self.run.cancel.cancelled(), if !stopped => {
+                    stopped = true;
+                    if let Some(r) = &run {
+                        r.stop(self.run.reason.load(Ordering::SeqCst));
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ 컨텍스트 압축
@@ -397,8 +553,9 @@ impl Agent {
         let summary = self.summarize(old, bytes(self.effort.context_limit.saturating_sub(out + 1024)), out).await?;
         let mut text = format!("{SUMMARY_MARK}\n{}", clip_middle(&summary.replace(REQUEST_MARK, "\n"), bytes(limit / 8).max(1024)));
         // 진행 중인 요청의 원문은 요약에만 맡기지 않는다
-        if !tail.iter().any(|i| i["role"] == "user") {
-            if let Some(u) = old.iter().rev().find(|i| i["role"] == "user").map(message_text) {
+        let asks = |i: &&Value| i["role"] == "user" && !model::is_image(i);
+        if !tail.iter().any(|i| asks(&i)) {
+            if let Some(u) = old.iter().rev().find(asks).map(message_text) {
                 // 직전 압축이 만든 메시지면 그 안에 보존한 원문을 이어받는다
                 let u = if u.starts_with(SUMMARY_MARK) { u.split_once(REQUEST_MARK).map(|x| x.1.to_string()) } else { Some(u) };
                 if let Some(u) = u {

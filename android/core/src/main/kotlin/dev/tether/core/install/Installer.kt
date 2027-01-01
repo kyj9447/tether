@@ -13,11 +13,15 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import java.util.Base64
 
+/** 내장 GPU 는 [total] 이 UMA 전용 할당, [sharedTotal] 이 함께 쓰는 메모리의 한도다. */
+@Serializable data class ProbeGpu(val name: String = "", val total: Long? = null, val sharedTotal: Long? = null)
+
 @Serializable
 data class Probe(
     val os: String, val arch: String, val target: String? = null, val home: String, val downloader: String? = null,
     val sha256: Boolean = true, val systemdUser: Boolean = false, val linger: Boolean = false,
     val freeBytes: Long = 0, val installedVersion: String? = null,
+    val osName: String? = null, val cpu: String? = null, val threads: Int = 0, val memoryBytes: Long = 0, val gpus: List<ProbeGpu> = emptyList(), val npu: String? = null,
 )
 
 enum class InstallStep(val label: String) {
@@ -55,6 +59,7 @@ class Installer(
     private val serverVersion: String,
     private val bundle: ReleaseBundle?,
     private val downloader: Downloader,
+    private val onProbe: (Probe) -> Unit = {},
     private val onProgress: (StepProgress) -> Unit,
 ) {
     private class StepFailure(val step: InstallStep, val code: String, message: String) : Exception(message)
@@ -72,6 +77,7 @@ class Installer(
         try {
             val probe = step(InstallStep.PROBE) { probe() }
             onProgress(StepProgress(InstallStep.PROBE, StepState.OK, "${probe.os} ${probe.arch}" + (probe.installedVersion?.let { ", 설치된 버전 $it" } ?: "")))
+            onProbe(probe)
             val installed = probe.installedVersion
             before = installed
             val base = releaseBaseUrl.trim().trimEnd('/')

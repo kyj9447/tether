@@ -41,9 +41,9 @@ fun KeysScreen(pick: Boolean) {
         keys.forEach { k ->
             val users = profiles.filter { it.keyId == k.id }
             KeySummary(k) {
-                Hint(if (users.isEmpty()) "사용하는 프로필 없음" else "사용 중: " + users.joinToString { it.name })
+                Hint(if (users.isEmpty()) "사용하는 연결 없음" else "사용 중: " + users.joinToString { it.name })
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (pick) SoftButton("이 키 사용", { app.form = app.form.copy(keyId = k.id); nav.backTo<Screen.EditProfile>() })
+                    if (pick) SoftButton("이 키 사용", { app.form = app.form.copy(keyId = k.id); nav.backTo<Screen.EditConnection>() })
                     else SoftButton("공개키와 등록", { nav.go(Screen.RegisterKey(k.id)) })
                     Spacer(Modifier.weight(1f))
                     IconButton({ rename = k }) { Icon(Ico.Edit, "이름 바꾸기") }
@@ -51,7 +51,7 @@ fun KeysScreen(pick: Boolean) {
                 }
             }
         }
-        Hint("개인키는 Android Keystore 로 암호화해 이 휴대폰에만 저장하며, 꺼내 보거나 내보낼 수 없습니다. 하나의 키를 여러 프로필에서 쓸 수 있습니다.")
+        Hint("개인키는 Android Keystore 로 암호화해 이 휴대폰에만 저장하며, 꺼내 보거나 내보낼 수 없습니다. 하나의 키를 여러 연결에서 쓸 수 있습니다.")
     }
     rename?.let { k ->
         var name by remember(k.id) { mutableStateOf(k.name) }
@@ -60,7 +60,7 @@ fun KeysScreen(pick: Boolean) {
     remove?.let { k ->
         val users = profiles.filter { it.keyId == k.id }
         if (users.isNotEmpty()) AlertDialog({ remove = null }, title = { Text("사용 중인 키입니다") },
-            text = { Text("다음 프로필이 이 키로 접속합니다.\n\n${users.joinToString("\n") { "• ${it.name} (${it.address})" }}\n\n먼저 프로필에서 다른 키를 고르거나 프로필을 지우세요.") },
+            text = { Text("다음 연결이 이 키로 접속합니다.\n\n${users.joinToString("\n") { "• ${it.name} (${it.address})" }}\n\n먼저 연결 편집에서 다른 키를 고르거나 연결을 지우세요.") },
             confirmButton = { TextButton({ remove = null }) { Text("확인") } })
         else Confirm("'${k.name}' 키를 지울까요?", "지운 개인키는 되살릴 수 없습니다. 서버에 등록된 공개키는 그대로 남습니다.", "삭제", { act.run { app.keys.delete(k.id) } }, { remove = null }, danger = true)
     }
@@ -122,7 +122,7 @@ fun ImportKeyScreen(pick: Boolean) {
             is KeyImportResult.Ok -> {
                 val k = app.keys.add(r.key, name.ifBlank { label ?: "가져온 키" }, pass.ifEmpty { null }, savePass)
                 text = ""; pass = ""; file = null
-                if (pick) { app.form = app.form.copy(keyId = k.id); nav.backTo<Screen.EditProfile>() } else nav.replace(Screen.RegisterKey(k.id))
+                if (pick) { app.form = app.form.copy(keyId = k.id); nav.backTo<Screen.EditConnection>() } else nav.replace(Screen.RegisterKey(k.id))
             }
         }
     }
@@ -197,7 +197,7 @@ fun RegisterKeyScreen(keyId: String, pick: Boolean) {
                 val view = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
                 LaunchedEffect(p, o) { androidx.compose.runtime.withFrameNanos {}; view.bringIntoView() }
                 Box(Modifier.bringIntoViewRequester(view)) {
-                Notice((if (o == KeyRegistration.Outcome.ADDED) "등록했고 새 키로 로그인되는 것까지 확인했습니다." else "이미 등록되어 있고 이 키로 로그인됩니다.") + "\n'${p.name}' 프로필도 이 키로 바꿀까요? 기존 공개키는 서버에 그대로 남습니다.") {
+                Notice((if (o == KeyRegistration.Outcome.ADDED) "등록했고 새 키로 로그인되는 것까지 확인했습니다." else "이미 등록되어 있고 이 키로 로그인됩니다.") + "\n'${p.name}' 연결도 이 키로 바꿀까요? 기존 공개키는 서버에 그대로 남습니다.") {
                     SoftButton("이 키로 전환", { app.saveProfile(p.copy(keyId = key.id)); verified = null })
                 }
                 }
@@ -205,9 +205,9 @@ fun RegisterKeyScreen(keyId: String, pick: Boolean) {
         }
         if (app.form.keyId == key.id || pick) {
             val ready = app.form.copy(keyId = key.id)
-            BigButton("등록 완료, 접속 시험", { app.form = ready; if (ready.problem == null) saveAndConnect(app, nav, ready) else nav.backTo<Screen.EditProfile>() })
+            BigButton("등록 완료, 접속 시험", { app.form = ready; if (ready.problem == null) saveAndConnect(app, nav, ready) else nav.backTo<Screen.EditConnection>() })
             if (ready.problem != null) Hint("서버 주소와 사용자를 입력하면 바로 접속해 봅니다.")
-        } else BigButton("등록 완료, 접속 시험", { app.form = dev.tether.app.ProfileForm(keyId = key.id); nav.go(Screen.EditProfile) })
+        } else BigButton("등록 완료, 접속 시험", { app.form = dev.tether.app.ProfileForm(keyId = key.id); nav.go(Screen.EditConnection) })
     }
     target?.let { p ->
         Confirm("이 서버에 공개키를 등록할까요?", "", "등록", {

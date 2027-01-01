@@ -76,10 +76,18 @@ class Web(http.server.BaseHTTPRequestHandler):
         if u.path == "/api/models":
             m = {"id": REPO, "downloads": 5, "likes": 1, "pipeline_tag": "text-generation", "gated": False, "gguf": {"architecture": "llama", "chat_template": "{{tools}} enable_thinking"}}
             return self.out(json.dumps([m, {**m, "id": "acme/Embed", "pipeline_tag": "feature-extraction"}]).encode(), link=f'<{base}/api/models?cursor=zz%3D>; rel="next"')
+        if u.path == "/ms/openapi/v1/models":
+            ms = {"id": "acme/Only-MS-GGUF", "downloads": 3, "likes": 0, "params": 1000, "tags": ["library:gguf"], "tasks": ["text-generation"]}
+            return self.out(json.dumps({"success": True, "data": {"models": [ms], "total_count": 1}}).encode())
+        if u.path == "/ms/api/v1/models/acme/Only-MS-GGUF/repo/files":
+            fs = [{"Path": n, "Size": len(b), "Sha256": hashlib.sha256(b).hexdigest(), "Type": "blob"} for n, b in MODEL.items()]
+            return self.out(json.dumps({"Code": 200, "Data": {"Files": fs}}).encode())
         if u.path == "/api/models/" + REPO:
             sib = [{"rfilename": n, "size": len(b), "lfs": {"sha256": "0" * 64 if W.bad_hash else hashlib.sha256(b).hexdigest()}} for n, b in MODEL.items()]
             return self.out(json.dumps({"sha": SHA, "gated": False, "cardData": {"license": "mit"}, "siblings": sib, "gguf": {"chat_template": "{{tools}} enable_thinking", "context_length": 16384}}).encode())
         pre = f"/{REPO}/resolve/{SHA}/"
+        if u.path.startswith("/ms/models/acme/Only-MS-GGUF/resolve/master/"):
+            pre = "/ms/models/acme/Only-MS-GGUF/resolve/master/"
         b = MODEL.get(u.path[len(pre):]) if u.path.startswith(pre) else W.files.get(u.path)
         if b is None:
             return self.out(b"no", 404)
@@ -113,7 +121,7 @@ class T(unittest.TestCase):
         b = f"http://127.0.0.1:{self.web.server_port}"
         self.home = Path(tempfile.mkdtemp(prefix="tm-", dir=os.environ.get("TMPDIR")))
         (self.home / "proj").mkdir()
-        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "TETHER_HOME": str(self.home / "t 공백"), "TETHER_HF_URL": b, "TETHER_LLAMA_URL": b + "/llama", "TETHER_LLAMA_API": b + "/llama"}
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "TETHER_HOME": str(self.home / "t 공백"), "TETHER_HF_URL": b, "TETHER_MS_URL": b + "/ms", "TETHER_SHARED_BLOBS": str(self.home / "shared"), "TETHER_LLAMA_URL": b + "/llama", "TETHER_LLAMA_API": b + "/llama"}
 
     def tearDown(self):
         self.stop()
@@ -153,7 +161,7 @@ class T(unittest.TestCase):
 
     def chat(self, thread, cat, effort):
         n = f"c{time.time()}"
-        self.rpc("turn.start", thread_id=thread, client_id=n, text="안녕", catalog_id=cat, effort=effort)
+        self.rpc("turn.start", thread_id=thread, client_id=n, text="안녕", profile_id=cat, thinking=effort)
         for _ in range(200):
             t = self.rpc("thread.list", limit=5)["items"][0]
             if t["state"] == "idle" or t["state"] == "failed":
@@ -164,18 +172,18 @@ class T(unittest.TestCase):
 
     def test_all(self):
         # 처음에는 아무 모델도 없고 시험용 어댑터도 보이지 않는다
-        self.assertEqual([a["id"] for a in self.rpc("adapter.list")["adapters"]], ["llama_cpp", "halogen", "snowllm"])
+        self.assertEqual([a["id"] for a in self.rpc("adapter.list")["adapters"]], ["llama_cpp", "halogen", "snowllm", "flm", "sdcpp"])
         d = self.rpc("config.get")["document"]
-        self.assertEqual((d["backends"], d["catalog"], d["default_catalog_id"]), ([], [], None))
+        self.assertEqual((d["models"], d["profiles"], d["default_profile_id"]), ([], [], None))
         e = self.engine()
         self.assertTrue(e["supported"] and "cpu" in e["variants"] and e["installed"] is None and e["latest"] == "b1", e)
         # 검색
         r = self.rpc("model.search", engine="llama_cpp", query="tiny")
-        self.assertEqual([(m["id"], m["tools"]) for m in r["items"]], [(REPO, True)])
-        self.assertEqual(r["next_cursor"], "zz=")
-        self.assertEqual(Web.log[-1][1]["search"], "tiny")
+        self.assertEqual([(m["id"], m["tools"]) for m in r["items"]][0], (REPO, True))
+        self.assertEqual(json.loads(r["next_cursor"]), {"h": "zz=", "m": None})
+        self.assertEqual([x[1]["search"] for x in Web.log[-2:]], ["tiny"] * 2)
         v = self.rpc("model.files", engine="llama_cpp", id=REPO)
-        self.assertEqual({x["id"]: x["fit"] for x in v["variants"]}, {"Tiny-Q4_K_M": "ok", "Tiny-Q8_0": "ok"})
+        self.assertEqual({x["id"]: x["fit"] for x in v["variants"]}, {"Tiny-Q4_K_M": "ok", "Tiny-Q8_0": "ok"}, v)
         self.assertEqual([x["id"] for x in v["variants"] if x["recommended"]], ["Tiny-Q4_K_M"])
         for bad in ("../x", "a/b?c=1", "x"):
             self.rpc("model.install", ok=False, engine="llama_cpp", id=bad, variant="x")
@@ -188,16 +196,16 @@ class T(unittest.TestCase):
         self.assertEqual(got[0], None)
         self.assertRegex(got[1], r"^bytes=\d+-$")
         c = self.rpc("config.get")["document"]
-        self.assertEqual(c["default_catalog_id"], c["catalog"][0]["id"])
-        s = c["backends"][0]["settings"]
-        self.assertEqual((s["context_per_slot"], s["slots"], Path(s["model_path"]).read_bytes()), (16384, 1, MODEL["Tiny-Q4_K_M.gguf"]))
-        self.assertEqual([x["id"] for x in c["catalog"][0]["efforts"]], ["off", "on"])
+        self.assertEqual(c["default_profile_id"], c["profiles"][0]["id"])
+        md, pf = c["models"][0], c["profiles"][0]
+        self.assertEqual((pf["settings"]["context_per_slot"], Path(md["settings"]["model_path"]).read_bytes()), (16384, MODEL["Tiny-Q4_K_M.gguf"]))
+        self.assertEqual((pf["thinking"], md["vision"], Path(md["settings"]["mmproj"]).name), (["off", "on"], True, "mmproj-F16.gguf"))
         chk = self.rpc("config.validate", document=c)
         self.assertEqual((chk["ok"], chk["issues"]), (True, []))
         m = self.rpc("model.list")["items"]
-        self.assertEqual([(x["ready"], x["catalog_id"]) for x in m], [(True, c["catalog"][0]["id"])])
+        self.assertEqual([(x["ready"], x["profiles"]) for x in m], [(True, [pf["id"]])])
         # 받은 모델과 대화. 엔진은 자동으로 뜬다
-        cat, key = m[0]["catalog_id"], m[0]["key"]
+        cat, key = m[0]["profiles"][0], m[0]["key"]
         pr = self.rpc("project.create", name="p", path=str(self.home / "proj"))
         t = self.rpc("thread.create", project_id=pr["id"], title=None)["id"]
         out = self.chat(t, cat, "off")
@@ -213,17 +221,48 @@ class T(unittest.TestCase):
         # 조각난 모델, 같은 것을 다시 받아도 하나만 남는다
         for _ in range(2):
             self.assertEqual(self.job(self.get("Tiny-Q8_0"), "done", "failed")["state"], "done")
-        self.assertEqual(len(self.rpc("config.get")["document"]["catalog"]), 2)
+        self.assertEqual(len(self.rpc("config.get")["document"]["profiles"]), 2)
         # 쓰는 모델이 있으면 엔진을 지울 수 없다
         self.assertIn("conflict", self.rpc("engine.remove", ok=False, id="llama_cpp"))
         for x in self.rpc("model.list")["items"]:
             self.rpc("model.remove", key=x["key"])
         d = self.rpc("config.get")["document"]
-        self.assertEqual((d["backends"], d["catalog"], d["default_catalog_id"]), ([], [], None))
+        self.assertEqual((d["models"], d["profiles"], d["default_profile_id"]), ([], [], None))
         self.assertEqual(list((self.home / "t 공백/share/models").iterdir()), [])
-        self.assertIn("삭제", self.rpc("turn.start", ok=False, thread_id=t, client_id="z", text="x", catalog_id=cat, effort="on"))
+        self.assertIn("삭제", self.rpc("turn.start", ok=False, thread_id=t, client_id="z", text="x", profile_id=cat, thinking="on"))
         self.rpc("engine.remove", id="llama_cpp")
         self.assertIsNone(self.engine()["installed"])
+
+    def test_other_source_reuses_the_same_files(self):
+        self.job(self.rpc("engine.install", id="llama_cpp", variant="cpu")["job"]["id"], "done")
+        r = self.rpc("model.search", engine="llama_cpp", query="")
+        self.assertEqual({(x["source"], x["id"]) for x in r["items"]}, {("huggingface", REPO), ("modelscope", "acme/Only-MS-GGUF")}, r)
+        self.assertEqual(self.job(self.get(), "done", "failed")["state"], "done")
+        n = len(Web.log)
+        get = lambda **k: self.job(self.rpc("model.install", engine="llama_cpp", id="acme/Only-MS-GGUF", source="modelscope", **k)["job"]["id"], "done", "failed")
+        v = self.rpc("model.files", engine="llama_cpp", id="acme/Only-MS-GGUF", source="modelscope")
+        self.assertIn("Tiny-Q4_K_M", [x["id"] for x in v["variants"]])
+        j = get(variant="Tiny-Q4_K_M")
+        self.assertEqual(j["state"], "done", j)
+        # 내용이 같은 파일은 다시 받지 않고 디스크도 더 쓰지 않는다
+        self.assertEqual([x[0] for x in Web.log[n:] if "/resolve/" in x[0]], [])
+        ms = self.rpc("model.list")["items"]
+        f = [next((self.home / "t 공백/share/models" / m["key"]).glob("Tiny-Q4*")) for m in ms]
+        self.assertEqual((len(ms), f[0].stat().st_ino), (2, f[1].stat().st_ino))
+        # 하나를 지워도 다른 하나는 남고, 모두 지우면 디스크에서도 사라진다
+        self.rpc("model.remove", key=ms[0]["key"])
+        self.assertEqual(f[1].read_bytes(), MODEL["Tiny-Q4_K_M.gguf"])
+        self.rpc("model.remove", key=ms[1]["key"])
+        self.assertEqual(list((self.home / "t 공백/share/blobs").iterdir()), [])
+        # 이 컴퓨터의 다른 프로그램이 받아 둔 것도 쓴다
+        b = MODEL["Tiny-Q4_K_M.gguf"]
+        d = self.home / ".cache/huggingface/hub/models--acme--Tiny/blobs"
+        d.mkdir(parents=True)
+        (d / hashlib.sha256(b).hexdigest()).write_bytes(b)
+        n = len(Web.log)
+        self.assertEqual(get(variant="Tiny-Q4_K_M")["state"], "done")
+        self.assertEqual([x[0] for x in Web.log[n:] if "Q4_K_M" in x[0]], [])
+        self.assertIn("invalid_params", self.rpc("model.install", ok=False, engine="halogen", id="a/b", source="modelscope", variant="x"))
 
     def test_cancel_restart_and_failures(self):
         self.job(self.rpc("engine.install", id="llama_cpp", variant="cpu")["job"]["id"], "done")
@@ -238,6 +277,8 @@ class T(unittest.TestCase):
         # 데몬이 갑자기 죽어도 다음 데몬이 이어받는다
         pid = int((self.home / "t 공백/state/daemon.lock").read_text().split()[0])
         os.kill(pid, 9)
+        while (st := Path(f"/proc/{pid}/stat")).exists() and st.read_text().rsplit(")", 1)[1].split()[0] != "Z":
+            time.sleep(0.02)
         Web.slow = 0
         n = len(Web.log)
         self.assertEqual(self.job(a, "done", "failed")["state"], "done")
@@ -279,11 +320,11 @@ class T(unittest.TestCase):
         db.commit()
         db.close()
         g = self.rpc("config.get")
-        self.assertEqual((g["document"]["backends"], g["document"]["catalog"], g["document"]["default_catalog_id"]), ([], [], None))
+        self.assertEqual((g["document"]["models"], g["document"]["profiles"], g["document"]["default_profile_id"]), ([], [], None))
         self.assertEqual(self.rpc("secret.list")["names"], ["hf_token"])
-        self.assertIn("validation_failed", self.rpc("config.rollback", ok=False, revision=g["revision"] - 1, base_revision=g["revision"]))
+        self.assertIn("validation_failed", self.rpc("config.rollback", ok=False, revision=g["revision"], base_revision=g["revision"]))
         self.rpc("model.search", engine="llama_cpp", query="")
-        self.assertEqual(Web.log[-1][3], "Bearer hf_secret")
+        self.assertEqual({x[0]: x[3] for x in Web.log[-2:]}, {"/api/models": "Bearer hf_secret", "/ms/openapi/v1/models": None})
 
 
 if __name__ == "__main__":

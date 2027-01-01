@@ -73,24 +73,22 @@ class RealSshTest {
     private suspend fun TetherSession.online() = withTimeout(20_000) { (conn.first { it is ConnState.Online } as ConnState.Online).link }
 
     /** 제품에는 없는 가짜 모델. 시험용 컨테이너의 서버만 이 종류를 받아 준다. */
+    private val mockModel = """{"id":"mock","name":"가짜 모델","engine":"mock","model":"mock","settings":{"scenario":"echo"},"tools":true,"vision":false,"thinking":[{"id":"low","label":"낮음","params":{}}]}"""
+    private val mockProfile = """{"id":"mock-chat","model_id":"mock","name":"가짜 모델","order":0,"hidden":false,"settings":{"context_per_slot":32768},"thinking":["low"],"default_thinking":"low","max_output_tokens":4096,"compact_at":24576,"sampling":{"temperature":null,"top_p":null},"instructions":""}"""
+    private fun obj(s: String) = TetherJson.parseToJsonElement(s) as JsonObject
+    private fun JsonObject.plus(model: JsonObject, profile: JsonObject) = ConfigDoc.putProfile(with("models", JsonArray(ConfigDoc.models(this) + model)), profile)
     private suspend fun ensureMock(s: TetherSession) {
-        val c = s.refreshConfig(); if (ConfigDoc.backends(c.document).any { it.str("adapter") == "mock" }) return
-        val b = buildJsonObject { put("id", "mock"); put("name", "가짜 모델"); put("adapter", "mock"); putJsonObject("settings") { put("scenario", "echo") } }
-        val e = TetherJson.parseToJsonElement("""{"id":"mock-chat","name":"가짜 모델","backend_id":"mock","model":"mock","order":0,"capabilities":{"tools":true},"default_effort":"low","efforts":[{"id":"low","label":"낮음","context_limit":32768,"max_output_tokens":4096,"compact_at":24576,"params":{}}]}""") as JsonObject
-        s.requireApi().apply(c.revision, ConfigDoc.setDefault(ConfigDoc.putEntry(ConfigDoc.putBackend(c.document, null, b), null, e), "mock-chat"), restartNow = true, force = false)
+        val c = s.refreshConfig(); if (ConfigDoc.model(c.document, "mock") != null) return
+        s.requireApi().apply(c.revision, ConfigDoc.setDefault(c.document.plus(obj(mockModel), obj(mockProfile)), "mock-chat"), restartNow = true, force = false)
     }
 
     private suspend fun scenario(s: TetherSession, name: String, delayMs: Int = 5) {
-        ensureMock(s); val c = s.refreshConfig(); val mock = ConfigDoc.backends(c.document).first { it.str("adapter") == "mock" }
-        val next = mock.with("settings", mock.obj("settings").with("scenario", JsonPrimitive(name)).with("token_delay_ms", JsonPrimitive(delayMs)))
-        s.requireApi().apply(c.revision, ConfigDoc.putBackend(c.document, mock.str("id"), next), restartNow = true, force = false)
+        ensureMock(s); val c = s.refreshConfig(); val p = ConfigDoc.profile(c.document, "mock-chat")!!
+        val next = p.with("settings", p.obj("settings").with("scenario", JsonPrimitive(name)).with("token_delay_ms", JsonPrimitive(delayMs)))
+        s.requireApi().apply(c.revision, ConfigDoc.putProfile(c.document, next), restartNow = true, force = false)
         s.refreshConfig()
     }
-    private suspend fun model(s: TetherSession): Pair<String, String> {
-        ensureMock(s); val doc = s.refreshConfig().document; val mock = ConfigDoc.backends(doc).first { it.str("adapter") == "mock" }.str("id")
-        val e = ConfigDoc.catalog(doc).first { it.str("backend_id") == mock }
-        return e.str("id")!! to e.str("default_effort")!!
-    }
+    private suspend fun model(s: TetherSession): Pair<String, String> { ensureMock(s); return "mock-chat" to "low" }
     private suspend fun thread(s: TetherSession): ThreadInfo {
         val p = s.requireApi().projects().firstOrNull() ?: s.requireApi().createProject("시험", "/home/dev/proj", true)
         return s.createThread(p.id)
@@ -182,26 +180,27 @@ class RealSshTest {
     @Test fun `06 설정은 서버 설명만으로 만들고 검사 적용 되돌리기가 된다`() = runBlocking {
         val s = session(); val api = s.online().api
         val adapters = api.adapters()
-        assertTrue(adapters.map { it.id }.containsAll(listOf("mock", "openai", "llama_cpp", "halogen", "snowllm")))
+        assertTrue(adapters.map { it.id }.containsAll(listOf("mock", "openai", "llama_cpp", "halogen", "snowllm", "flm", "sdcpp")))
         val known = setOf("string", "int", "float", "bool", "enum", "path", "fixed", "secret", "string_list", "string_map")
         adapters.forEach { a -> a.fields.forEach { assertTrue("${a.id}.${it.key}: ${it.type}", it.type in known); val d = AdapterForm.defaults(a); if (!it.required) assertNull("${a.id}.${it.key}", AdapterForm.check(it, d)) } }
         val base = api.config()
         val openai = adapters.first { it.id == "openai" }
-        fun add(url: String) = ConfigDoc.putBackend(base.document, null, buildJsonObject {
-            put("id", "gw"); put("name", "게이트웨이"); put("adapter", "openai")
-            put("settings", AdapterForm.write(openai.fields.first { it.key == "base_url" }, FieldValue.Text(url), AdapterForm.defaults(openai)))
-        })
+        fun add(url: String) = base.document.plus(
+            obj(mockModel).with("id", JsonPrimitive("gw")).with("name", JsonPrimitive("게이트웨이")).with("engine", JsonPrimitive("openai")).with("settings", JsonObject(emptyMap())),
+            obj(mockProfile).with("id", JsonPrimitive("gw")).with("model_id", JsonPrimitive("gw")).with("name", JsonPrimitive("게이트웨이"))
+                .with("settings", AdapterForm.write(openai.fields.first { it.key == "base_url" }, FieldValue.Text(url), JsonObject(emptyMap()))))
         val bad = api.validate(add("이상한 주소"))
-        assertFalse(bad.ok); assertTrue(bad.issues.toString(), AdapterForm.issuesAt(bad.issues, "/backends/${ConfigDoc.backends(base.document).size}").isNotEmpty())
+        assertFalse(bad.ok); assertTrue(bad.issues.toString(), AdapterForm.issuesAt(bad.issues, "/profiles/${ConfigDoc.profiles(base.document).size}").isNotEmpty())
         assertTrue(api.validate(add("http://127.0.0.1:9/v1")).also { println(it) }.ok)
         val applied = api.apply(base.revision, add("http://127.0.0.1:9/v1"), false, false)
         val stale = runCatching { api.apply(base.revision, base.document, false, false) }.exceptionOrNull() as RpcException.Remote
         assertEquals("conflict", stale.kind)
-        val t = api.backendTest("gw", null, "connect"); assertFalse(t.ok); assertTrue(t.steps.isNotEmpty())
+        val t = api.testProfile("gw"); assertFalse(t.ok); assertTrue(t.steps.isNotEmpty())
         api.setSecret("k1", "s3cret"); assertEquals(listOf("k1"), api.secrets()); api.deleteSecret("k1")
         val back = api.rollback(base.revision, false, false); assertTrue(back.revision > applied.revision)
         assertEquals(base.document, api.config().document); assertTrue(api.history().size >= 3)
-        assertTrue(api.backendStatus().isNotEmpty()); assertNotNull(api.status().memory)
+        assertNotNull(api.status().memory)
+        val h = api.host(); assertTrue(h.cpu.isNotBlank() && h.threads > 0); val m = api.monitor(); assertTrue(m.memory.total > 0 && m.memory.daemon > 0)
         s.connection.stop()
     }
 

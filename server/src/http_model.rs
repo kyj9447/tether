@@ -99,8 +99,13 @@ fn chat_body(r: &ModelRequest) -> Value {
                     _ => msgs.push(json!({"role": "assistant", "content": null, "tool_calls": [tc]})),
                 }
             }
-            Some("function_call_output") => {
-                msgs.push(json!({"role": "tool", "tool_call_id": i["call_id"], "content": i["output"]}))
+            Some("function_call_output") => msgs.push(json!({"role": "tool", "tool_call_id": i["call_id"], "content": i["output"]})),
+            _ if is_image(i) => {
+                let parts = i["content"].as_array().into_iter().flatten().filter_map(|c| match c["type"].as_str() {
+                    Some("input_image") => c["image_url"].as_str().map(|u| json!({"type": "image_url", "image_url": {"url": u}})),
+                    _ => Some(json!({"type": "text", "text": c["text"]})),
+                });
+                msgs.push(json!({"role": i["role"], "content": parts.collect::<Vec<_>>()}))
             }
             _ => msgs.push(json!({"role": i["role"], "content": message_text(i)})),
         }
@@ -152,18 +157,12 @@ fn error_text(v: &Value) -> String {
 
 pub async fn run(ep: &HttpEndpoint, req: &ModelRequest, tx: Tx) -> Result<Finish, ModelError> {
     let url = format!("{}/{}", ep.base_url.trim_end_matches('/'), if ep.chat { "chat/completions" } else { "responses" });
-    let mut rb = client(ep)?
-        .post(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "text/event-stream")
-        .body(body(ep.chat, req).to_string());
+    let mut rb = client(ep)?.post(&url).header(CONTENT_TYPE, "application/json").header(ACCEPT, "text/event-stream").body(body(ep.chat, req).to_string());
     if let Some(a) = &ep.auth {
         rb = rb.header(AUTHORIZATION, format!("Bearer {a}"));
     }
     // read_timeout 은 응답 머리말을 기다리는 시간에도 적용된다
-    let resp = rb.send().await.map_err(|e| {
-        if e.is_connect() { ModelError::retry(describe(&e)) } else { ModelError::fatal(describe(&e)) }
-    })?;
+    let resp = rb.send().await.map_err(|e| if e.is_connect() { ModelError::retry(describe(&e)) } else { ModelError::fatal(describe(&e)) })?;
     let status = resp.status();
     let mut stream = resp.bytes_stream();
     if !status.is_success() {
@@ -174,9 +173,7 @@ pub async fn run(ep: &HttpEndpoint, req: &ModelRequest, tx: Tx) -> Result<Finish
                 break;
             }
         }
-        let detail = serde_json::from_slice(&b)
-            .map(|v| error_text(&v))
-            .unwrap_or_else(|_| clip(&String::from_utf8_lossy(&b), 500).to_string());
+        let detail = serde_json::from_slice(&b).map(|v| error_text(&v)).unwrap_or_else(|_| clip(&String::from_utf8_lossy(&b), 500).to_string());
         let m = match status.as_u16() {
             401 | 403 => format!("백엔드 인증에 실패했습니다 (HTTP {status}): {detail}"),
             _ => format!("백엔드 오류 (HTTP {status}): {detail}"),
@@ -386,7 +383,6 @@ pub async fn ping(ep: &HttpEndpoint) -> Result<u16, String> {
     }
     rb.send().await.map(|r| r.status().as_u16()).map_err(|e| describe(&e))
 }
-
 
 #[cfg(test)]
 mod tests {

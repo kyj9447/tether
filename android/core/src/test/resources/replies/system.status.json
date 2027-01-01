@@ -1,0 +1,29 @@
+{
+  "uptime_ms": 363150,
+  "active_turns": 0,
+  "persistence": "background",
+  "warnings": [
+    "백그라운드로 실행 중입니다. 서버를 재부팅하면 다음 접속 때 다시 시작됩니다"
+  ],
+  "update": {
+    "state": "current",
+    "version": null,
+    "error": null,
+    "checked_at": 1798773059577
+  },
+  "memory": {
+    "total": 131209408512,
+    "available": 90614743040
+  },
+  "gpus": [
+    {
+      "name": "AMD Radeon 8060S",
+      "integrated": true,
+      "total": 1073741824,
+      "used": 195461120,
+      "shared_total": 103079215104,
+      "shared_used": 19853504512,
+      "percent": 0
+    }
+  ]
+}

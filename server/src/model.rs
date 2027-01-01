@@ -90,6 +90,14 @@ pub fn call_output(call_id: &str, output: &str) -> Value {
     json!({"type":"function_call_output","call_id":call_id,"output":output})
 }
 
+pub fn is_image(item: &Value) -> bool {
+    item["content"].as_array().is_some_and(|a| a.iter().any(|c| c["type"] == "input_image"))
+}
+/// 대화 기록에는 경로만 남기고 모델에 보낼 때 그림을 붙인다
+pub fn image(path: &str) -> Value {
+    json!({"type":"message","role":"user","content":[{"type":"input_text","text":format!("[Image: {path}]")},{"type":"input_image","path":path}]})
+}
+
 pub fn message_text(item: &Value) -> String {
     match &item["content"] {
         Value::String(s) => s.clone(),
@@ -104,13 +112,11 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
 }
 pub fn item_tokens(item: &Value) -> u64 {
     let n = match item["type"].as_str() {
-        Some("function_call") => {
-            item["arguments"].as_str().map_or(0, str::len) + item["name"].as_str().map_or(0, str::len)
-        }
+        Some("function_call") => item["arguments"].as_str().map_or(0, str::len) + item["name"].as_str().map_or(0, str::len),
         Some("function_call_output") => item["output"].as_str().map_or(0, str::len),
         _ => message_text(item).len(),
     };
-    estimate_tokens(n) + 8
+    estimate_tokens(n) + if is_image(item) { 1500 } else { 8 }
 }
 
 /// 중단 등으로 결과가 없는 도구 호출에 결과를 채우고, 짝 없는 결과를 뺀다.

@@ -49,17 +49,21 @@ class FormsTest {
     }
 
     @Test fun `문제 위치 연결`() {
-        val i = listOf(Issue("/backends/1/settings/url"), Issue("/backends/10/settings/url"))
-        assertEquals(1, AdapterForm.issuesAt(i, "/backends/1").size)
+        val i = listOf(Issue("/profiles/1/settings/url"), Issue("/profiles/10/settings/url"))
+        assertEquals(1, AdapterForm.issuesAt(i, "/profiles/1").size)
     }
 
     @Test fun `설정 편집은 모르는 필드와 참조를 지킨다`() {
-        val doc = json("""{"schema":1,"x":9,"default_catalog_id":"c","backends":[{"id":"a","z":1}],"catalog":[{"id":"c","backend_id":"a","order":0,"y":2}]}""")
-        val d = ConfigDoc.putBackend(doc, "a", json("""{"id":"b","z":1}"""))
-        assertEquals("b", ConfigDoc.catalog(d).single().str("backend_id")); assertEquals(9, d.int("x"))
-        val d2 = ConfigDoc.putEntry(d, "c", ConfigDoc.catalog(d).single().with("id", JsonPrimitive("c2")))
-        assertEquals("c2", d2.str("default_catalog_id")); assertEquals(2, ConfigDoc.catalog(d2).single().int("y"))
-        assertEquals(JsonNull, ConfigDoc.removeEntry(d2, "c2")["default_catalog_id"])
+        val doc = json("""{"schema":2,"x":9,"default_profile_id":"c","models":[{"id":"a","z":1,"settings":{"slots":1,"device":"auto"},"thinking":[{"id":"off"},{"id":"on"}]},{"id":"img","thinking":[]}],
+            "profiles":[{"id":"c","model_id":"a","name":"빠름","order":0,"y":2,"settings":{"slots":3},"thinking":["on"]},{"id":"i","model_id":"img","name":"그림","order":1}]}""")
+        val c = ConfigDoc.profile(doc, "c")!!
+        assertEquals(3, ConfigDoc.settings(doc, c).int("slots")); assertEquals("auto", ConfigDoc.settings(doc, c).str("device"))
+        assertEquals(listOf("on"), ConfigDoc.thinking(doc, c).map { it.str("id") }); assertEquals(listOf("c"), ConfigDoc.chat(doc).map { it.str("id") })
+        val (d, id) = ConfigDoc.copyProfile(doc, c); assertEquals("c-2", id); assertEquals("빠름 2", ConfigDoc.profile(d, id)!!.str("name"))
+        val (d2, id2) = ConfigDoc.copyProfile(d, ConfigDoc.profile(d, id)!!); assertEquals("빠름 3", ConfigDoc.profile(d2, id2)!!.str("name"))
+        assertEquals(9, d2.int("x")); assertEquals(2, ConfigDoc.profile(d2, id2)!!.int("y")); assertEquals(1, ConfigDoc.model(d2, "a")!!.int("z"))
+        // 기본 프로파일을 지우면 대화용 가운데 다음 것이 기본이 된다
+        assertEquals("c-2", ConfigDoc.removeProfile(d, "c").str("default_profile_id")); assertEquals(JsonNull, ConfigDoc.removeProfile(doc, "c")["default_profile_id"])
         assertEquals("a-2", ConfigDoc.uniqueId("A", listOf("a")))
     }
 }

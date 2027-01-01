@@ -27,8 +27,8 @@ fun SetupScreen(reinstall: Boolean) {
     }
     fun editProfile() {
         active.profile?.let { p -> app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId) }
-        nav.popTo { it is Screen.EditProfile }
-        if (nav.top !is Screen.EditProfile) nav.go(Screen.EditProfile)
+        nav.popTo { it is Screen.EditConnection }
+        if (nav.top !is Screen.EditConnection) nav.go(Screen.EditConnection)
     }
 
     Page(if (reinstall) "서버 프로그램 설치" else "서버 준비") {
@@ -54,14 +54,15 @@ fun SetupScreen(reinstall: Boolean) {
             })
             is SetupPhase.Done -> Panel(color = MaterialTheme.colorScheme.primaryContainer) {
                 Text("준비가 끝났습니다", style = MaterialTheme.typography.titleMedium)
-                Text(if (p.models > 0) "서버 ${p.version} 이 실행 중입니다. 바로 대화를 시작할 수 있습니다." else "서버 ${p.version} 이 실행 중입니다. 대화하려면 모델을 하나 받으세요. 실행에 필요한 엔진은 자동으로 설치합니다.", style = MaterialTheme.typography.bodyMedium)
+                Text(if (p.models > 0) "서버 ${p.version} 이 실행 중입니다. 바로 대화를 시작할 수 있습니다." else "서버 ${p.version} 이 실행 중입니다. 다음은 이 서버에 맞는 백엔드를 고르고, 거기에 모델을 설치하는 단계입니다.", style = MaterialTheme.typography.bodyMedium)
                 p.note?.let { Hint(it, color = MaterialTheme.colorScheme.onPrimaryContainer) }
-                if (p.models == 0) BigButton("모델 받기", { active.setup.cancel(); nav.reset(Screen.Home, Screen.Models, Screen.FindModel) })
-                TextButton({ active.setup.cancel(); nav.reset(Screen.Home) }, Modifier.fillMaxWidth()) { Text("대화 목록으로") }
+                if (p.models == 0) BigButton("백엔드 추가", { active.setup.cancel(); nav.reset(Screen.Connections, Screen.Home, Screen.Settings, Screen.AddBackend) })
+                TextButton({ active.setup.cancel(); nav.reset(Screen.Connections, Screen.Home) }, Modifier.fillMaxWidth()) { Text("워크스페이스로") }
             }
             else -> Unit
         }
         if (s.phase !is SetupPhase.Failed) ErrorNotice(act)
+        s.host?.let { Label("조사한 서버 사양"); HostPanel(it); Label("진행 상황") }
         ListPanel {
             StepRow(s.connect.label, s.connect.state, s.connect.message, 0, 0)
             s.steps.forEach { StepRow(it.step.label, it.state, it.message, it.done, it.total) }
@@ -80,15 +81,15 @@ private fun FailedPanel(p: SetupPhase.Failed, onRetry: () -> Unit, onPick: () ->
         if (changed != null) {
             Text("서버를 다시 설치한 적이 없다면 누군가 연결을 가로채는 것일 수 있습니다. 이유를 확인하기 전에는 접속하지 마세요.", style = MaterialTheme.typography.bodyMedium)
             Text("고정: ${changed.pinned.fingerprint}\n지금: ${changed.presented.fingerprint}", style = Mono)
-            Hint("바뀐 것이 확실하면 프로필 편집에서 고정을 해제할 수 있습니다.", color = MaterialTheme.colorScheme.onErrorContainer)
-            SoftButton("프로필 편집", onEdit)
+            Hint("바뀐 것이 확실하면 연결 편집에서 고정을 해제할 수 있습니다.", color = MaterialTheme.colorScheme.onErrorContainer)
+            SoftButton("연결 편집", onEdit)
         } else {
             Text(p.message, style = MaterialTheme.typography.bodyMedium)
             (p.cause as? AppOutdatedException)?.let { AppUpdateButton(it) }
             if (p.cause is SshException.AuthFailed) BigButton("공개키 등록하기", onRegister)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SoftButton("다시 시도", onRetry, icon = Ico.Refresh)
-                if (p.cause is SshException) SoftButton("프로필 편집", onEdit)
+                if (p.cause is SshException) SoftButton("연결 편집", onEdit)
                 if (p.code == "missing" || p.code == "no_artifact" || p.code == "error" || p.code == "size") SoftButton("다른 파일", onPick)
             }
             if (p.code != null) Hint("끝난 단계는 건너뛰고 이어서 진행합니다.", color = MaterialTheme.colorScheme.onErrorContainer)

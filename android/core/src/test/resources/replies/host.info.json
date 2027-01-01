@@ -1,0 +1,29 @@
+{
+  "hostname": "tether-test",
+  "os": "Debian GNU/Linux 12 (bookworm)",
+  "kernel": "7.0.0-48-generic",
+  "arch": "x86_64",
+  "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "threads": 32,
+  "memory": 131209408512,
+  "gpus": [
+    {
+      "name": "AMD Radeon 8060S",
+      "integrated": true,
+      "total": 1073741824,
+      "used": 195461120,
+      "shared_total": 103079215104,
+      "shared_used": 19853504512,
+      "percent": 0
+    }
+  ],
+  "npu": {
+    "name": "AMD RyzenAI-npu5",
+    "percent": 0.0
+  },
+  "disk": {
+    "path": "/home/dev/.local/share/tether",
+    "total": 2013991550976,
+    "free": 1565398327296
+  }
+}

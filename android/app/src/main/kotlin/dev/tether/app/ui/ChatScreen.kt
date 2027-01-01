@@ -73,7 +73,7 @@ class RowBuilder(private val projectPath: String?) {
                 listOf(ChatRow.MessageEnd("${it.key}-end", it.text, if (shown) emptyList() else images(it.text)))
             } else emptyList()
         is TimelineItem.Reasoning -> listOf(ChatRow.Thinking(it.key, it))
-        is TimelineItem.Tool -> listOf(ChatRow.Tool(it.key, it, if (it.running || it.ok == false) emptyList() else images(argument(it).orEmpty() + "\n" + if (it.name == "shell") it.output else "")))
+        is TimelineItem.Tool -> listOf(ChatRow.Tool(it.key, it, if (it.files.isNotEmpty()) it.files.filterNot { f -> f.video }.map { f -> f.path } else if (it.running || it.ok == false || it.subagent != null) emptyList() else images(argument(it).orEmpty() + "\n" + if (it.name == "shell") it.output else "")))
         is TimelineItem.Compacted -> listOf(ChatRow.Compacted(it.key, it.before, it.after))
         is TimelineItem.TurnEnd -> if (it.status == "completed" && it.outputTokens == null && it.durationMs == null) emptyList() else listOf(ChatRow.End(it.key, it))
     }
@@ -81,18 +81,18 @@ class RowBuilder(private val projectPath: String?) {
     private fun images(text: String) = ImagePaths.find(text, 4).mapNotNull { ImagePaths.resolve(it, projectPath) }.distinct()
 }
 
-fun argument(t: TimelineItem.Tool): String? = listOf("command", "path", "pattern", "query").firstNotNullOfOrNull { t.arguments.str(it) }
+fun argument(t: TimelineItem.Tool): String? = listOf("command", "path", "pattern", "query", "task", "prompt").firstNotNullOfOrNull { t.arguments.str(it) }
 
 @Composable
-fun ChatScreen(threadId: String) {
+fun ChatScreen(threadId: String, sub: Screen.Subagent? = null) {
     val nav = LocalNav.current; val active = LocalProfile.current; val session = active.session
     val threads by session.threads.collectAsStateWithLifecycle()
     val projects by session.projects.collectAsStateWithLifecycle()
     val conn by session.conn.collectAsStateWithLifecycle()
     val thread = threads.firstOrNull { it.id == threadId }
     val app = LocalApp.current
-    LaunchedEffect(threadId) { app.setLastThread(active.id, threadId) }
-    val project = projects.firstOrNull { it.id == thread?.projectId }
+    if (sub == null) LaunchedEffect(threadId) { app.setLastThread(active.id, threadId) }
+    val project = projects.firstOrNull { it.id == (thread?.projectId ?: sub?.projectId) }
     val sync by produceState<ThreadSync?>(null, threadId) {
         value = session.open(threadId)
         try { kotlinx.coroutines.awaitCancellation() } finally { active.release(threadId) }
@@ -116,10 +116,10 @@ fun ChatScreen(threadId: String) {
             TopAppBar(
                 title = {
                     Column {
-                        Text(thread?.title?.ifBlank { null } ?: "새 대화", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(sub?.let { "서브에이전트: ${it.name}" } ?: thread?.title?.ifBlank { null } ?: "새 세션", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             ConnDot(conn); Spacer(Modifier.width(6.dp))
-                            Hint(if (conn is ConnState.Online && view.sync == SyncState.SYNCING) "대화를 맞추는 중" else listOfNotNull(project?.name, connLabel(conn).takeIf { conn !is ConnState.Online }).joinToString(", "))
+                            Hint(if (conn is ConnState.Online && view.sync == SyncState.SYNCING) "기록을 맞추는 중" else listOfNotNull(project?.name, connLabel(conn).takeIf { conn !is ConnState.Online }).joinToString(", "))
                         }
                     }
                 },
@@ -132,19 +132,20 @@ fun ChatScreen(threadId: String) {
                 ConnBanner(active)
                 if (view.sync == SyncState.ERROR) Notice(view.error.orEmpty(), error = true) { SoftButton("다시 맞추기", { act.run { sync?.retry() } }) }
                 ErrorNotice(act); ErrorNotice(stop)
-                Composer(threadId, thread, project, running, stopping = stop.busy, onStop = { stop.run { session.requireApi().interrupt(threadId) } }) { text, cat, eff -> active.launchSend { session.send(threadId, text, cat, eff) } }
+                if (sub != null) Hint("서브에이전트의 작업 기록입니다. 지시는 원래 세션에서 합니다.", Modifier.padding(4.dp))
+                else Composer(threadId, thread, project, running, stopping = stop.busy, onStop = { stop.run { session.requireApi().interrupt(threadId) } }) { text, profile, thinking -> active.launchSend { session.send(threadId, text, profile, thinking) } }
             }
         },
     ) { pad ->
         val list = rows
         if (list == null) Box(Modifier.padding(pad).fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
-        else MessageList(list, Modifier.padding(pad), onOpenText = { t, s -> full = t to s }, projectPath = project?.path, session = session)
+        else MessageList(list, Modifier.padding(pad), onOpenText = { t, s -> full = t to s }, projectPath = project?.path, session = session, projectId = project?.id)
     }
     full?.let { (t, s) -> TextViewer(t, s) { full = null } }
 }
 
 @Composable
-fun MessageList(rows: List<ChatRow>, modifier: Modifier, onOpenText: (String, String) -> Unit, projectPath: String?, session: TetherSession?) {
+fun MessageList(rows: List<ChatRow>, modifier: Modifier, onOpenText: (String, String) -> Unit, projectPath: String?, session: TetherSession?, projectId: String? = null) {
     val state = rememberLazyListState()
     var stick by remember { mutableStateOf(true) }
     // 사용자가 손으로 올렸으면 새 글이 와도 끌어내리지 않는다.
@@ -160,14 +161,14 @@ fun MessageList(rows: List<ChatRow>, modifier: Modifier, onOpenText: (String, St
     val scope = rememberCoroutineScope()
     Box(modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp), reverseLayout = true) {
-            items(rows, key = { it.key }, contentType = { it::class }) { r -> Box(Modifier.fillMaxWidth().padding(vertical = 5.dp)) { RowView(r, onOpenText, projectPath, session) } }
+            items(rows, key = { it.key }, contentType = { it::class }) { r -> Box(Modifier.fillMaxWidth().padding(vertical = 5.dp)) { RowView(r, onOpenText, projectPath, session, projectId) } }
         }
         if (!stick) SmallFloatingActionButton({ stick = true; scope.launch { state.scrollToItem(0) } }, Modifier.align(Alignment.BottomEnd).padding(12.dp), shape = CircleShape, containerColor = MaterialTheme.colorScheme.surfaceContainerHighest) { Icon(Ico.Down, "맨 아래로") }
     }
 }
 
 @Composable
-private fun RowView(r: ChatRow, onOpenText: (String, String) -> Unit, projectPath: String?, session: TetherSession?) {
+private fun RowView(r: ChatRow, onOpenText: (String, String) -> Unit, projectPath: String?, session: TetherSession?, projectId: String?) {
     val context = ctx()
     when (r) {
         is ChatRow.User -> Column(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalAlignment = Alignment.End) {
@@ -187,7 +188,7 @@ private fun RowView(r: ChatRow, onOpenText: (String, String) -> Unit, projectPat
             if (r.text.isNotBlank()) IconButton({ copyText(context, r.text) }, Modifier.size(32.dp).offset(x = (-8).dp)) { Icon(Ico.Copy, "답변 복사", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.outline) }
         }
         is ChatRow.Thinking -> ThinkingRow(r.item)
-        is ChatRow.Tool -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { ToolCard(r.item, onOpenText, session); r.images.forEach { RemoteImage(it, "") } }
+        is ChatRow.Tool -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { ToolCard(r.item, onOpenText, session, projectId); r.images.forEach { RemoteImage(it, "") }; r.item.files.filter { it.video }.forEach { VideoCard(it.path) } }
         is ChatRow.Compacted -> Divided("대화를 요약해 문맥을 줄였습니다 (${tokens(r.before.toInt())} → ${tokens(r.after.toInt())} 토큰)")
         is ChatRow.End -> EndRow(r.item)
         is ChatRow.Working -> Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Hint("작업 중") }
@@ -235,13 +236,14 @@ private fun ThinkingRow(r: TimelineItem.Reasoning) {
     }
 }
 
-private fun toolTitle(name: String) = when (name) { "read_file" -> "파일 읽기"; "list_files" -> "목록 보기"; "search" -> "검색"; "write_file" -> "파일 쓰기"; "edit_file" -> "파일 고치기"; "shell" -> "명령 실행"; else -> name }
-private fun toolIcon(name: String) = when (name) { "shell" -> Ico.Terminal; "search" -> Ico.Search; "list_files" -> Ico.Folder; "edit_file", "write_file" -> Ico.Edit; else -> Ico.File }
+private fun toolTitle(name: String) = when (name) { "read_file" -> "파일 읽기"; "list_files" -> "목록 보기"; "search" -> "검색"; "write_file" -> "파일 쓰기"; "edit_file" -> "파일 고치기"; "shell" -> "명령 실행"
+    "generate_image" -> "이미지 만들기"; "edit_image" -> "이미지 고치기"; "generate_video" -> "영상 만들기"; "view_image" -> "이미지 보기"; "subagent" -> "서브에이전트"; else -> name }
+private fun toolIcon(name: String) = when (name) { "shell" -> Ico.Terminal; "search" -> Ico.Search; "list_files" -> Ico.Folder; "edit_file", "write_file" -> Ico.Edit; "generate_image", "edit_image", "view_image" -> Ico.Image; "generate_video" -> Ico.Play; "subagent" -> Ico.Agent; else -> Ico.File }
 
 @Composable
-fun ToolCard(t: TimelineItem.Tool, onOpenText: (String, String) -> Unit, session: TetherSession?) {
+fun ToolCard(t: TimelineItem.Tool, onOpenText: (String, String) -> Unit, session: TetherSession?, projectId: String? = null) {
     val c = MaterialTheme.colorScheme
-    val waiting = t.approval?.open == true
+    val waiting = t.approval?.open == true; val nav = LocalNav.current
     var open by remember(t.key) { mutableStateOf(false) }
     val diff = remember(t.diff) { t.diff?.let(Diff::parse) }
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = c.surfaceContainerLow, border = BorderStroke(1.dp, if (waiting) c.tertiary else c.outlineVariant)) {
@@ -249,8 +251,8 @@ fun ToolCard(t: TimelineItem.Tool, onOpenText: (String, String) -> Unit, session
             Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 12.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(toolIcon(t.name), null, Modifier.size(18.dp), tint = c.onSurfaceVariant); Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(toolTitle(t.name), style = MaterialTheme.typography.labelLarge)
-                    val sub = t.summary.ifBlank { argument(t).orEmpty() }
+                    Text(toolTitle(t.name) + (t.subagent?.let { ": ${it.profile}" } ?: ""), style = MaterialTheme.typography.labelLarge)
+                    val sub = t.summary.substringAfter(": ", t.summary).ifBlank { argument(t).orEmpty() }
                     if (sub.isNotEmpty()) Text(sub.lineSequence().first(), style = Mono, color = c.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(8.dp))
@@ -271,7 +273,16 @@ fun ToolCard(t: TimelineItem.Tool, onOpenText: (String, String) -> Unit, session
                 if (diff != null) DiffView(diff.take(MAX_INLINE_CODE_LINES))
                 if (diff != null && diff.size > MAX_INLINE_CODE_LINES) TextButton({ onOpenText("변경 내용", t.diff.orEmpty()) }) { Text("변경 전체 보기 (${diff.size}줄)") }
                 if (t.output.isNotEmpty() && diff == null) OutputView(t.output, t.running, t.truncated, onOpenText)
+                val ask = t.approval?.request
+                // 서브에이전트가 대신 요청한 승인은 그 도구의 내용을 보여 준다
+                if (waiting && ask != null) {
+                    Text("서브에이전트의 요청: ${toolTitle(ask.name)}", style = MaterialTheme.typography.titleSmall)
+                    val q = TimelineItem.Tool(t.key + "-ask", ask.name, ask.summary, ask.arguments, "", false, null, null, false, ask.diff, null)
+                    Arguments(q); val d = remember(ask) { ask.diff?.let(Diff::parse) }
+                    if (d == null) Proposed(q, 40, onOpenText) else { DiffView(d.take(MAX_INLINE_CODE_LINES)); if (d.size > MAX_INLINE_CODE_LINES) TextButton({ onOpenText("변경 내용", ask.diff.orEmpty()) }) { Text("변경 전체 보기 (${d.size}줄)") } }
+                }
                 if (waiting) ApprovalButtons(t, session)
+                t.subagent?.let { a -> TextButton({ nav.go(Screen.Subagent(a.threadId, a.profile, projectId)) }, contentPadding = PaddingValues(0.dp)) { Text("작업 과정 보기") } }
             }
         }
     }
@@ -288,7 +299,7 @@ private fun Proposed(t: TimelineItem.Tool, limit: Int, onOpenText: (String, Stri
         if (lines.size > limit || lines.any { it.text.length > 2000 }) TextButton({ onOpenText("변경 내용", lines.joinToString("\n") { it.text }) }) { Text("전체 보기 (${lines.size}줄)") }
     }
     if (argument(t) == null) return
-    val main = listOf("command", "path", "pattern", "query").first { t.arguments.str(it) != null }
+    val main = listOf("command", "path", "pattern", "query", "task", "prompt").first { t.arguments.str(it) != null }
     val rest = JsonObject(t.arguments.filterKeys { it != main && it !in SHOWN_ARGUMENTS })
     if (rest.isNotEmpty()) Hint(pretty(rest).take(2000))
 }
@@ -336,7 +347,7 @@ private fun ApprovalButtons(t: TimelineItem.Tool, session: TetherSession?) {
     fun answer(d: String) = act.run {
         try { session?.requireApi()?.respond(id, d) } catch (e: RpcException.Remote) { if (e.kind != "conflict") throw e } // 이미 처리됨: 곧 이벤트가 온다
     }
-    if (t.name == "shell") Hint("이 명령은 프로젝트 폴더에서 시작하지만 서버 계정의 모든 권한으로 실행됩니다.", color = MaterialTheme.colorScheme.tertiary)
+    if (t.name == "shell") Hint("이 명령은 워크스페이스 폴더에서 시작하지만 서버 계정의 모든 권한으로 실행됩니다.", color = MaterialTheme.colorScheme.tertiary)
     ErrorNotice(act)
     Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
         OutlinedButton({ answer("deny") }, Modifier.weight(1f), enabled = !act.busy, shape = MaterialTheme.shapes.medium) { Text("거부") }
@@ -365,15 +376,15 @@ fun TextViewer(title: String, text: String, onClose: () -> Unit) {
 
 // ---- 입력창 ----
 
-/** 고른 모델이 사라졌으면 대화 → 프로젝트 → 서버 기본값 순서로 고른다. */
-fun pickModel(doc: JsonObject?, wanted: Pair<String?, String?>, thread: ThreadInfo?, project: Project?): Pair<JsonObject, JsonObject?>? {
-    val all = doc?.let(ConfigDoc::catalog) ?: return null
-    val id = listOf(wanted.first, thread?.catalogId, project?.defaultCatalogId, doc.str("default_catalog_id")).firstOrNull { w -> w != null && all.any { it.str("id") == w } }
-    val e = all.firstOrNull { it.str("id") == id } ?: all.firstOrNull { it.bool("hidden") != true } ?: return null
-    val same = e.str("id")
-    val effId = listOf(wanted.second, thread?.effort.takeIf { thread?.catalogId == same }, project?.defaultEffort.takeIf { project?.defaultCatalogId == same }, e.str("default_effort"))
-    val efforts = ConfigDoc.efforts(e)
-    return e to (effId.firstNotNullOfOrNull { w -> efforts.firstOrNull { it.str("id") == w } } ?: efforts.firstOrNull())
+/** 고른 프로파일이 사라졌으면 세션 → 워크스페이스 → 서버 기본값 순서로 고른다. 결과는 (프로파일, thinking). */
+fun pickProfile(doc: JsonObject?, wanted: Pair<String?, String?>, thread: ThreadInfo?, project: Project?): Pair<JsonObject, JsonObject?>? {
+    val all = doc?.let(ConfigDoc::chat) ?: return null
+    val id = listOf(wanted.first, thread?.profileId, project?.defaultProfileId, doc.str("default_profile_id")).firstOrNull { w -> w != null && all.any { it.str("id") == w } }
+    val p = all.firstOrNull { it.str("id") == id } ?: all.firstOrNull { it.bool("hidden") != true } ?: return null
+    val same = p.str("id")
+    val want = listOf(wanted.second, thread?.thinking.takeIf { thread?.profileId == same }, project?.defaultThinking.takeIf { project?.defaultProfileId == same }, p.str("default_thinking"))
+    val levels = ConfigDoc.thinking(doc, p)
+    return p to (want.firstNotNullOfOrNull { w -> levels.firstOrNull { it.str("id") == w } } ?: levels.firstOrNull())
 }
 
 @Composable
@@ -384,7 +395,7 @@ fun Composer(draftKey: String, thread: ThreadInfo?, project: Project?, running: 
     var text by remember(draftKey, tick) { mutableStateOf(active.composer[draftKey].orEmpty()) }
     var wanted by remember(draftKey) { mutableStateOf(active.choice[draftKey] ?: (null to null)) }
     var picker by remember { mutableStateOf(false) }
-    val pick = pickModel(config?.document, wanted, thread, project)
+    val pick = pickProfile(config?.document, wanted, thread, project)
     val c = MaterialTheme.colorScheme
     Surface(shape = RoundedCornerShape(24.dp), color = c.surfaceContainerLowest, border = BorderStroke(1.dp, c.outlineVariant), shadowElevation = 1.dp) {
         Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp)) {
@@ -394,37 +405,39 @@ fun Composer(draftKey: String, thread: ThreadInfo?, project: Project?, running: 
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Row(Modifier.clip(CircleShape).clickable { picker = true }.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(pick?.first?.let { it.str("name") ?: it.str("id") } ?: "모델 없음", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    pick?.second?.let { Text("  ${it.str("label") ?: it.str("id")}", style = MaterialTheme.typography.labelLarge, color = c.onSurfaceVariant, maxLines = 1) }
-                    Icon(Ico.Down, "모델 고르기", Modifier.size(18.dp), tint = c.onSurfaceVariant)
+                    Text(pick?.first?.let { it.str("name") ?: it.str("id") } ?: "프로파일 없음", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    pick?.second?.takeIf { ConfigDoc.thinking(config!!.document, pick.first).size > 1 }?.let { Text("  ${it.str("label") ?: it.str("id")}", style = MaterialTheme.typography.labelLarge, color = c.onSurfaceVariant, maxLines = 1) }
+                    Icon(Ico.Down, "프로파일 고르기", Modifier.size(18.dp), tint = c.onSurfaceVariant)
                 } }
                 if (running) FilledIconButton(onStop, Modifier.size(42.dp), enabled = !stopping, colors = IconButtonDefaults.filledIconButtonColors(containerColor = c.onSurface, contentColor = c.surface)) { if (stopping) Spinner() else Icon(Ico.Stop, "중단") }
                 else FilledIconButton({ val t = text.trim(); text = ""; active.composer.remove(draftKey); onSend(t, pick?.first?.str("id"), pick?.second?.str("id")) }, Modifier.size(42.dp), enabled = enabled && !busy && text.isNotBlank() && pick != null) { if (busy) Spinner() else Icon(Ico.Send, "보내기") }
             }
         }
     }
-    if (picker) ModelSheet(config?.document, pick, { picker = false }) { m, e -> wanted = m to e; active.choice[draftKey] = m to e }
+    if (picker) ProfileSheet(config?.document, pick, { picker = false }) { p, t -> wanted = p to t; active.choice[draftKey] = p to t }
 }
 
 @Composable
-private fun ModelSheet(doc: JsonObject?, pick: Pair<JsonObject, JsonObject?>?, onDismiss: () -> Unit, onPick: (String, String?) -> Unit) {
+private fun ProfileSheet(doc: JsonObject?, pick: Pair<JsonObject, JsonObject?>?, onDismiss: () -> Unit, onPick: (String, String?) -> Unit) {
     val nav = LocalNav.current
     ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
-            val entries = doc?.let(ConfigDoc::catalog).orEmpty().filter { it.bool("hidden") != true || it.str("id") == pick?.first?.str("id") }
-            if (entries.isEmpty()) { Hint("아직 받은 모델이 없습니다.", Modifier.padding(horizontal = 20.dp, vertical = 12.dp)); BigButton("모델 받기", { onDismiss(); nav.go(Screen.FindModel) }, Modifier.padding(horizontal = 20.dp)) }
-            entries.forEach { e ->
-                val on = e.str("id") == pick?.first?.str("id")
-                Row(Modifier.fillMaxWidth().clickable { onPick(e.str("id")!!, e.str("default_effort")) }.padding(horizontal = 20.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { Text(e.str("name") ?: e.str("id")!!, style = MaterialTheme.typography.bodyLarge); e.str("description")?.ifBlank { null }?.let { Hint(it) } }
+            val list = doc?.let(ConfigDoc::chat).orEmpty().filter { it.bool("hidden") != true || it.str("id") == pick?.first?.str("id") }
+            if (list.isEmpty()) { Hint("아직 설치한 모델이 없습니다.", Modifier.padding(horizontal = 20.dp, vertical = 12.dp)); BigButton("백엔드와 모델 설치", { onDismiss(); nav.go(Screen.Settings) }, Modifier.padding(horizontal = 20.dp)) }
+            list.forEach { p ->
+                val id = p.str("id")!!; val on = id == pick?.first?.str("id"); val levels = ConfigDoc.thinking(doc!!, p)
+                Row(Modifier.fillMaxWidth().clickable { onPick(id, p.str("default_thinking")) }.padding(horizontal = 20.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(p.str("name") ?: id, style = MaterialTheme.typography.bodyLarge)
+                        val s = ConfigDoc.settings(doc, p); Hint(listOfNotNull(ConfigDoc.modelOf(doc, p)?.str("name")?.takeIf { it != p.str("name") }, deviceLabel(s.str("device")), s.int("context_per_slot")?.let { "컨텍스트 ${tokens(it)}" }).joinToString(", "))
+                    }
                     if (on) Icon(Ico.Check, "선택됨", tint = MaterialTheme.colorScheme.primary)
                 }
-                val efforts = ConfigDoc.efforts(e)
-                if (on && efforts.isNotEmpty()) FlowRow(Modifier.padding(horizontal = 20.dp), Arrangement.spacedBy(8.dp)) {
-                    efforts.forEach { f -> FilterChip(f.str("id") == pick?.second?.str("id"), { onPick(e.str("id")!!, f.str("id")) }, { Text("${f.str("label") ?: f.str("id")}, ${tokens(f.int("context_limit"))}") }) }
+                if (on && levels.size > 1) FlowRow(Modifier.padding(horizontal = 20.dp), Arrangement.spacedBy(8.dp)) {
+                    levels.forEach { l -> FilterChip(l.str("id") == pick?.second?.str("id"), { onPick(id, l.str("id")) }, { Text(l.str("label") ?: l.str("id")!!) }) }
                 }
             }
-            TextButton({ onDismiss(); nav.go(Screen.Models) }, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { Text("모델 관리") }
+            TextButton({ onDismiss(); nav.go(Screen.Profiles) }, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { Text("프로파일 관리") }
         }
     }
 }
@@ -436,27 +449,27 @@ fun NewChatScreen(projectId: String?) {
     var chosen by remember { mutableStateOf(projectId ?: threads.firstOrNull()?.projectId) }
     val project = projects.firstOrNull { it.id == chosen } ?: projects.firstOrNull()
     val act = rememberAction()
-    Page("새 대화", bottom = {
+    Page("새 세션", bottom = {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
             ConnBanner(active); ErrorNotice(act)
-            Composer("new", null, project, false, false, {}, enabled = project != null, busy = act.busy) { text, cat, eff ->
+            Composer("new", null, project, false, false, {}, enabled = project != null, busy = act.busy) { text, profile, thinking ->
                 act.run {
                     val t = try { session.createThread(project!!.id) } catch (e: Exception) { active.composer["new"] = text; active.composerTick.value++; throw e }
-                    active.choice[t.id] = cat to eff
+                    active.choice[t.id] = profile to thinking
                     active.choice.remove("new")
-                    active.launchSend { session.send(t.id, text, cat, eff) }
+                    active.launchSend { session.send(t.id, text, profile, thinking) }
                     nav.replace(Screen.Chat(t.id))
                 }
             }
         }
     }) {
-        Label("프로젝트")
+        Label("워크스페이스")
         ListPanel {
             projects.forEachIndexed { i, p ->
                 if (i > 0) Line()
                 Row2(p.name, p.path + (p.git?.branch?.let { "\n$it" + if (p.git?.dirty == true) ", 변경 있음" else "" } ?: ""), Ico.Folder, trailing = { if (p.id == project?.id) Icon(Ico.Check, "선택됨", tint = MaterialTheme.colorScheme.primary) }) { chosen = p.id }
             }
         }
-        if (project?.approvalPolicy == "full") Notice("이 프로젝트는 승인 없이 모든 명령을 실행하도록 설정돼 있습니다.")
+        if (project?.approvalPolicy == "full") Notice("이 워크스페이스는 승인 없이 모든 명령을 실행하도록 설정돼 있습니다.")
     }
 }

@@ -173,12 +173,12 @@ impl Client {
     pub fn mock(&mut self, set: Value) {
         let mut d = self.ok("config.get", json!({}))["document"].clone();
         for (k, v) in set.as_object().unwrap() {
-            d["backends"][0]["settings"][k] = v.clone();
+            d["models"][0]["settings"][k] = v.clone();
         }
         self.apply(d);
     }
     pub fn turn(&mut self, t: &str, client: &str, text: &str) -> Value {
-        self.ok("turn.start", json!({"thread_id": t, "client_id": client, "text": text, "catalog_id": "mock-chat", "effort": "low"}))["turn_id"].clone()
+        self.ok("turn.start", json!({"thread_id": t, "client_id": client, "text": text, "profile_id": "mock-chat", "thinking": "low"}))["turn_id"].clone()
     }
     pub fn subscribe(&mut self, t: &str, after: i64) {
         self.ok("events.subscribe", json!({"thread_id": t, "after_seq": after}));
@@ -234,7 +234,9 @@ impl Fake {
         let r2 = reqs.clone();
         std::thread::spawn(move || {
             for s in l.incoming() {
-                let (Ok(s), f, reqs) = (s, f.clone(), r2.clone()) else { return };
+                let (Ok(s), f, reqs) = (s, f.clone(), r2.clone()) else {
+                    return;
+                };
                 std::thread::spawn(move || serve(s, f, reqs));
             }
         });
@@ -294,10 +296,10 @@ pub fn data(s: &mut TcpStream, v: &str) {
 }
 
 pub fn openai_doc(port: u16, api: &str, secret: Option<&str>) -> Value {
-    json!({"schema": 1, "default_catalog_id": "mock-chat",
-        "backends": [{"id": "gw", "name": "gw", "adapter": "openai", "settings": {"base_url": format!("http://127.0.0.1:{port}/v1"), "api": api, "auth_secret": secret, "idle_timeout_ms": 3000}}],
-        "catalog": [{"id": "mock-chat", "name": "m", "backend_id": "gw", "model": "test-model", "capabilities": {"tools": true, "reasoning": true},
-            "default_effort": "low", "efforts": [{"id": "low", "label": "낮음", "context_limit": 32768, "max_output_tokens": 4096, "compact_at": 24576, "params": {}}]}]})
+    json!({"schema": 2, "default_profile_id": "mock-chat",
+        "models": [{"id": "gw", "name": "gw", "engine": "openai", "model": "test-model", "thinking": [{"id": "low"}],
+            "settings": {"base_url": format!("http://127.0.0.1:{port}/v1"), "api": api, "auth_secret": secret, "idle_timeout_ms": 3000}}],
+        "profiles": [{"id": "mock-chat", "name": "m", "model_id": "gw", "settings": {}, "thinking": ["low"], "default_thinking": "low", "max_output_tokens": 4096, "compact_at": 24576}]})
 }
 
 pub fn exists(p: &Path) -> bool {

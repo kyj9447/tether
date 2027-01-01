@@ -144,7 +144,7 @@ class ActiveProfile(val id: String, private val app: AppState, store: EventStore
     val profile get() = app.profiles.get(id)
 
     private suspend fun openSsh(): SshConnection {
-        val p = profile ?: throw SshException.KeyUnusable("프로필이 삭제되었습니다.")
+        val p = profile ?: throw SshException.KeyUnusable("연결이 삭제되었습니다.")
         return app.connector.connect(p.target, app.keys.credentials(p.keyId), p.pin)
     }
 
@@ -160,7 +160,7 @@ class ActiveProfile(val id: String, private val app: AppState, store: EventStore
     val composer = ConcurrentHashMap<String, String>()
     /** composer 를 화면 밖에서 바꿨을 때 올린다. */
     val composerTick = MutableStateFlow(0)
-    /** 대화별로 고른 모델과 effort. */
+    /** 세션별로 고른 프로파일과 thinking. */
     val choice = ConcurrentHashMap<String, Pair<String?, String?>>()
 
     /** 화면이 닫혀도 끝까지 가야 하는 보내기 작업. */
@@ -248,7 +248,11 @@ sealed interface SetupPhase {
     data class Done(val version: String, val note: String?, val models: Int = 0) : SetupPhase
 }
 
-/** 접속 → 설치 → hello → 상태 확인을 순서대로 진행한다. 어디서 실패해도 다시 부르면 이어진다. */
+/** 설치 전에 조사한 사양. 설치가 끝나면 서버가 더 자세히 알려 준다. */
+fun Probe.host() = if (cpu == null && memoryBytes == 0L) null else HostInfo(os = osName ?: os, arch = arch, cpu = cpu.orEmpty(), threads = threads, memory = memoryBytes,
+    gpus = gpus.map { HostGpu(it.name, it.sharedTotal != null, it.total, sharedTotal = it.sharedTotal) }, npu = npu?.let { HostNpu(it) }, disk = HostDisk(home, 0, freeBytes))
+
+/** 접속 → 조사 → 설치 → hello → 상태 확인을 순서대로 진행한다. 어디서 실패해도 다시 부르면 이어진다. */
 class SetupController(private val app: AppState, private val active: ActiveProfile, private val openSsh: suspend () -> SshConnection) {
     data class Extra(val label: String, val state: StepState, val message: String = "")
     data class State(
@@ -257,6 +261,7 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
         val steps: List<StepProgress> = InstallStep.entries.map { StepProgress(it, StepState.WAITING) },
         val hello: Extra = Extra("프로토콜 확인", StepState.WAITING),
         val selfTest: Extra = Extra("서버 상태 확인", StepState.WAITING),
+        val host: HostInfo? = null,
     )
 
     private val _state = MutableStateFlow(State())
@@ -292,7 +297,7 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
             try {
                 val bundle = Bundles.picked(app.context) ?: if (BuildConfig.RELEASE_BASE_URL.isEmpty()) Bundles.fromAssets(app.context) else null
                 Installer(ssh, app.asset("installer/bootstrap.sh"), ReleaseVerifier(app.asset("installer/signing.pub").toString(Charsets.US_ASCII)),
-                    BuildConfig.RELEASE_BASE_URL, BuildConfig.SERVER_VERSION, bundle, HttpDownloader(File(app.context.cacheDir, "release"))) { p ->
+                    BuildConfig.RELEASE_BASE_URL, BuildConfig.SERVER_VERSION, bundle, HttpDownloader(File(app.context.cacheDir, "release")), { p -> _state.update { it.copy(host = p.host()) } }) { p ->
                     _state.update { s -> s.copy(steps = s.steps.map { if (it.step == p.step) p else it }) }
                 }.run(reinstall)
             } catch (e: CancellationException) { throw e } catch (e: Exception) { fail(e.message ?: "설치에 실패했습니다.", e); return }
@@ -318,7 +323,7 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
 
         try {
             val status = link.api.status()
-            val models = ConfigDoc.catalog(active.session.refreshConfig(link.api).document).size
+            val models = ConfigDoc.models(active.session.refreshConfig(link.api).document).size
             _state.update { it.copy(selfTest = it.selfTest.copy(state = StepState.OK, message = "메모리 ${status.memory?.available?.let { n -> "${n shr 30} GB 사용 가능" } ?: "확인 안 됨"}")) }
             val note = (listOfNotNull("서버가 작업 중이라 버전을 바꾸지 않고 연결했습니다. 작업은 그대로 이어집니다.".takeIf { deferred }) + status.warnings).joinToString("\n").ifBlank { null }
             active.profile?.let { app.profiles.save(it.copy(setupDone = true)) }

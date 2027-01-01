@@ -13,43 +13,118 @@ const MAX_FILE: u64 = 8 * 1024 * 1024;
 const MAX_DIFF: usize = 64 * 1024;
 const MAX_STREAM: usize = 256 * 1024;
 
+#[derive(Default)]
 pub struct ToolResult {
     pub ok: bool,
     pub exit_code: Option<i32>,
     pub output: String,
     pub truncated: bool,
     pub diff: Option<String>,
+    /// 만든 이미지·영상: {path, kind}
+    pub files: Vec<Value>,
 }
 impl ToolResult {
     pub fn fail(m: impl Into<String>) -> Self {
-        Self { ok: false, exit_code: None, output: m.into(), truncated: false, diff: None }
+        Self { ok: false, exit_code: None, output: m.into(), ..Default::default() }
     }
-    fn done(output: String, truncated: bool) -> Self {
-        Self { ok: true, exit_code: None, output, truncated, diff: None }
+    pub fn done(output: String, truncated: bool) -> Self {
+        Self { ok: true, output, truncated, ..Default::default() }
     }
 }
 
-pub fn definitions() -> Vec<Value> {
+/// 이 세션에서 지금 쓸 수 있는 추가 도구
+#[derive(Default)]
+pub struct Extras {
+    /// 이미지를 볼 수 있는 모델인가
+    pub view: bool,
+    /// (종류, 프로파일 별명)
+    pub media: Vec<(&'static crate::media::Preset, String)>,
+    /// 서브에이전트로 부를 수 있는 프로파일: (별명, thinking 목록)
+    pub agents: Option<Vec<(String, Vec<String>)>>,
+}
+
+pub fn definitions(x: &Extras) -> Vec<Value> {
     let d = |name: &str, desc: &str, props: Value, req: &[&str]| {
         json!({"type": "function", "name": name, "description": desc, "strict": false,
                "parameters": {"type": "object", "properties": props, "required": req, "additionalProperties": false}})
     };
     let s = |d: &str| json!({"type": "string", "description": d});
     let i = |d: &str| json!({"type": "integer", "description": d});
-    vec![
-        d("read_file", "Read a UTF-8 text file in the project. Lines are returned without numbers.",
-          json!({"path": s("Path relative to the project root"), "offset": i("1-based first line (default 1)"), "limit": i("Maximum number of lines (default 2000)")}), &["path"]),
-        d("list_files", "List files and directories. Directories end with '/'. Files ignored by .gitignore are skipped.",
-          json!({"path": s("Directory relative to the project root (default '.')"), "depth": i("Recursion depth 1-10 (default 2)")}), &[]),
-        d("search", "Search file contents with a regular expression. Returns path:line: text.",
-          json!({"pattern": s("Rust regular expression"), "path": s("File or directory (default '.')"), "glob": s("Only files whose path matches this glob, e.g. *.rs")}), &["pattern"]),
-        d("write_file", "Create or overwrite a text file in the project. Parent directories are created.",
-          json!({"path": s("Path relative to the project root"), "content": s("Full new content")}), &["path", "content"]),
-        d("edit_file", "Replace an exact string in a file. old_string must occur exactly once unless replace_all is true.",
-          json!({"path": s("Path relative to the project root"), "old_string": s("Exact text to replace"), "new_string": s("Replacement text"), "replace_all": {"type": "boolean"}}), &["path", "old_string", "new_string"]),
-        d("shell", "Run a shell command in the project root and return combined stdout and stderr. No stdin or terminal.",
-          json!({"command": s("Command line"), "timeout_s": i("Timeout in seconds (default 600, max 86400)")}), &["command"]),
-    ]
+    let mut v = vec![
+        d(
+            "read_file",
+            "Read a UTF-8 text file in the project. Lines are returned without numbers.",
+            json!({"path": s("Path relative to the project root"), "offset": i("1-based first line (default 1)"), "limit": i("Maximum number of lines (default 2000)")}),
+            &["path"],
+        ),
+        d(
+            "list_files",
+            "List files and directories. Directories end with '/'. Files ignored by .gitignore are skipped.",
+            json!({"path": s("Directory relative to the project root (default '.')"), "depth": i("Recursion depth 1-10 (default 2)")}),
+            &[],
+        ),
+        d(
+            "search",
+            "Search file contents with a regular expression. Returns path:line: text.",
+            json!({"pattern": s("Rust regular expression"), "path": s("File or directory (default '.')"), "glob": s("Only files whose path matches this glob, e.g. *.rs")}),
+            &["pattern"],
+        ),
+        d(
+            "write_file",
+            "Create or overwrite a text file in the project. Parent directories are created.",
+            json!({"path": s("Path relative to the project root"), "content": s("Full new content")}),
+            &["path", "content"],
+        ),
+        d(
+            "edit_file",
+            "Replace an exact string in a file. old_string must occur exactly once unless replace_all is true.",
+            json!({"path": s("Path relative to the project root"), "old_string": s("Exact text to replace"), "new_string": s("Replacement text"), "replace_all": {"type": "boolean"}}),
+            &["path", "old_string", "new_string"],
+        ),
+        d(
+            "shell",
+            "Run a shell command in the project root and return combined stdout and stderr. No stdin or terminal.",
+            json!({"command": s("Command line"), "timeout_s": i("Timeout in seconds (default 600, max 86400)")}),
+            &["command"],
+        ),
+    ];
+    let pick = |f: fn(&crate::media::Preset) -> bool| x.media.iter().filter(|m| f(m.0)).map(|m| m.1.as_str()).collect::<Vec<_>>();
+    let model = |names: &[&str]| json!({"type": "string", "enum": names, "description": "Model to use (default: the first)"});
+    let out = |e: &str| s(&format!("Output path inside the project, ending in {e} (default: a new file under generated/)"));
+    let edge = |d: &str| i(&format!("{d} in pixels, 256-2048 (default: model's native size)"));
+    let names = pick(|p| p.image);
+    if !names.is_empty() {
+        v.push(d("generate_image", "Create a new image from a text description and save it in the project as PNG. The user sees the result. Describe the picture in detail, in English.",
+          json!({"prompt": s("Detailed description of the image"), "path": out(".png"), "width": edge("Width"), "height": edge("Height"), "seed": i("Random seed for a reproducible result"), "model": model(&names)}), &["prompt"]));
+    }
+    let names = pick(|p| p.edit);
+    if !names.is_empty() {
+        v.push(d("edit_image", "Edit or combine existing images following an instruction and save the result as a new PNG.",
+          json!({"prompt": s("What to change, in English"), "images": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4, "description": "Project paths of the source images"},
+                 "path": out(".png"), "width": edge("Width"), "height": edge("Height"), "seed": i("Random seed"), "model": model(&names)}), &["prompt", "images"]));
+    }
+    let names = pick(|p| p.video);
+    if !names.is_empty() {
+        v.push(d("generate_video", "Create a short video (up to 5 seconds, no sound) from a text description, optionally starting from an image. This takes several minutes.",
+          json!({"prompt": s("Detailed description of the scene and motion, in English"), "image": s("Project path of the first frame (optional)"), "seconds": {"type": "number", "description": "Length 1-5 (default 2)"},
+                 "path": out(crate::media::VIDEO_EXT), "width": edge("Width"), "height": edge("Height"), "seed": i("Random seed"), "model": model(&names)}), &["prompt"]));
+    }
+    if x.view {
+        v.push(d(
+            "view_image",
+            "Look at an image file in the project. The image is attached to the conversation.",
+            json!({"path": s("Path relative to the project root")}),
+            &["path"],
+        ));
+    }
+    if let Some(a) = &x.agents {
+        let list = a.iter().map(|(n, t)| format!("{n:?} (thinking: {})", t.join(", "))).collect::<Vec<_>>().join("; ");
+        v.push(d("subagent", "Delegate a self-contained task to another agent that works in the same project with its own context, and get its final report. Use it for large investigations or for work better suited to another profile. It cannot see this conversation, so include everything it needs.",
+          json!({"task": s("Complete instructions for the subagent, including what to report back"),
+                 "profile": {"type": "string", "enum": a.iter().map(|x| &x.0).collect::<Vec<_>>(), "description": format!("Profile to run it with (default: same as this session). Available: {list}")},
+                 "thinking": s("Thinking level allowed by that profile (default: its default)")}), &["task"]));
+    }
+    v
 }
 
 /// 승인이 필요한 정책인가
@@ -57,7 +132,7 @@ pub fn needs_approval(policy: &str, tool: &str) -> bool {
     match policy {
         "full" => false,
         "auto_edit" => tool == "shell",
-        _ => matches!(tool, "shell" | "write_file" | "edit_file"),
+        _ => matches!(tool, "shell" | "write_file" | "edit_file" | "generate_image" | "edit_image" | "generate_video"),
     }
 }
 
@@ -65,7 +140,11 @@ pub fn summary(name: &str, a: &Value) -> String {
     let p = a["path"].as_str().unwrap_or(".");
     let one = |s: &str| {
         let l = s.trim().replace('\n', " ⏎ ");
-        if l.chars().count() > 160 { format!("{}…", l.chars().take(160).collect::<String>()) } else { l }
+        if l.chars().count() > 160 {
+            format!("{}…", l.chars().take(160).collect::<String>())
+        } else {
+            l
+        }
     };
     match name {
         "read_file" => format!("파일 읽기: {}", one(p)),
@@ -73,6 +152,13 @@ pub fn summary(name: &str, a: &Value) -> String {
         "search" => format!("검색: {}", one(a["pattern"].as_str().unwrap_or(""))),
         "write_file" => format!("파일 쓰기: {}", one(p)),
         "edit_file" => format!("파일 편집: {}", one(p)),
+        "generate_image" => format!("이미지 만들기: {}", one(a["prompt"].as_str().unwrap_or(""))),
+        "edit_image" => format!("이미지 고치기: {}", one(a["prompt"].as_str().unwrap_or(""))),
+        "generate_video" => format!("영상 만들기: {}", one(a["prompt"].as_str().unwrap_or(""))),
+        "view_image" => format!("이미지 보기: {}", one(p)),
+        "subagent" => {
+            format!("서브에이전트{}: {}", a["profile"].as_str().map(|p| format!(" ({})", one(p))).unwrap_or_default(), one(a["task"].as_str().unwrap_or("")))
+        }
         "shell" => format!("명령 실행: {}", one(a["command"].as_str().unwrap_or(""))),
         _ => format!("알 수 없는 도구: {}", one(name)),
     }
@@ -81,11 +167,11 @@ pub fn summary(name: &str, a: &Value) -> String {
 /// 심볼릭 링크를 모두 푼 실제 경로를 돌려준다. 프로젝트 밖이면 거부한다.
 /// 아직 없는 파일은 존재하는 가장 가까운 상위 폴더를 기준으로 확인한다.
 pub fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
-    let outside = || "프로젝트 폴더 밖의 경로는 쓸 수 없습니다".to_string();
+    let outside = || "워크스페이스 폴더 밖의 경로는 쓸 수 없습니다".to_string();
     if p.contains('\0') {
         return Err("경로가 잘못됐습니다".into());
     }
-    let root = root.canonicalize().map_err(|_| "프로젝트 폴더를 찾을 수 없습니다".to_string())?;
+    let root = root.canonicalize().map_err(|_| "워크스페이스 폴더를 찾을 수 없습니다".to_string())?;
     let full = root.join(p);
     let mut cur = full.as_path();
     let mut rest: Vec<std::ffi::OsString> = vec![];
@@ -120,15 +206,11 @@ pub fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
 
 fn read_text(path: &Path) -> Result<String, String> {
     // FIFO 나 장치 파일에서 멈추지 않도록 O_NONBLOCK 으로 열고 종류를 확인한다
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "파일이 없습니다".to_string(),
-            std::io::ErrorKind::PermissionDenied => "읽을 권한이 없습니다".to_string(),
-            _ => format!("파일을 열 수 없습니다: {e}"),
-        })?;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "파일이 없습니다".to_string(),
+        std::io::ErrorKind::PermissionDenied => "읽을 권한이 없습니다".to_string(),
+        _ => format!("파일을 열 수 없습니다: {e}"),
+    })?;
     let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.is_file() {
         return Err("일반 파일이 아닙니다".into());
@@ -152,7 +234,11 @@ fn make_diff(rel: &str, old: &str, new: &str) -> String {
         .context_radius(3)
         .header(&format!("a/{rel}"), &format!("b/{rel}"))
         .to_string();
-    if d.len() > MAX_DIFF { format!("{}\n…(diff 생략)\n", clip(&d, MAX_DIFF)) } else { d }
+    if d.len() > MAX_DIFF {
+        format!("{}\n…(diff 생략)\n", clip(&d, MAX_DIFF))
+    } else {
+        d
+    }
 }
 
 /// 쓰기·편집의 결과 내용을 계산한다. (실제 경로, 새 내용, diff)
@@ -207,7 +293,7 @@ fn write(root: &Path, name: &str, a: &Value) -> Result<ToolResult, String> {
         // 만드는 사이 링크로 바뀌지 않았는지 다시 확인
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         if !d.canonicalize().is_ok_and(|c| c.starts_with(&root) && c == d) {
-            return Err("프로젝트 폴더 밖의 경로는 쓸 수 없습니다".into());
+            return Err("워크스페이스 폴더 밖의 경로는 쓸 수 없습니다".into());
         }
     }
     // 데몬의 umask 는 0077 이므로 새 파일 권한을 명시한다
@@ -355,10 +441,7 @@ impl OutBuf {
         if kept == self.total {
             return (String::from_utf8_lossy(&[self.head, tail].concat()).into_owned(), false);
         }
-        (
-            format!("{}\n…({} 바이트 생략)…\n{}", String::from_utf8_lossy(&self.head), self.total - kept, String::from_utf8_lossy(&tail)),
-            true,
-        )
+        (format!("{}\n…({} 바이트 생략)…\n{}", String::from_utf8_lossy(&self.head), self.total - kept, String::from_utf8_lossy(&tail)), true)
     }
 }
 
@@ -400,7 +483,11 @@ async fn shell(ctx: &Ctx<'_>, a: &Value) -> Result<ToolResult, String> {
     unsafe {
         c.pre_exec(|| {
             libc::umask(0o022);
-            if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         });
     }
     let mut child = c.spawn().map_err(|e| format!("명령을 시작할 수 없습니다: {e}"))?;
@@ -477,7 +564,7 @@ async fn shell(ctx: &Ctx<'_>, a: &Value) -> Result<ToolResult, String> {
     if let Some(n) = note {
         output.push_str(&format!("\n({n})"));
     }
-    Ok(ToolResult { ok, exit_code: code, output, truncated, diff: None })
+    Ok(ToolResult { ok, exit_code: code, output, truncated, ..Default::default() })
 }
 
 pub struct Ctx<'a> {
@@ -530,7 +617,20 @@ mod tests {
         symlink("../new-outside", p.join("dangling")).unwrap();
         symlink("rel", p.join("chain")).unwrap();
         symlink("ok.txt", p.join("inside")).unwrap();
-        for x in ["../secret", "rel", "abs", "chain", "up/secret", "up/new", "up/x/y", "dangling", "/etc/passwd", "sub/../../secret", "nodir/../../secret", "none/../ok.txt"] {
+        for x in [
+            "../secret",
+            "rel",
+            "abs",
+            "chain",
+            "up/secret",
+            "up/new",
+            "up/x/y",
+            "dangling",
+            "/etc/passwd",
+            "sub/../../secret",
+            "nodir/../../secret",
+            "none/../ok.txt",
+        ] {
             assert!(resolve(&p, x).is_err(), "{x} 가 허용됨");
             let r = write(&p, "write_file", &json!({"path": x, "content": "침입"}));
             assert!(r.is_err(), "{x} 쓰기가 허용됨");

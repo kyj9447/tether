@@ -6,45 +6,48 @@ import kotlinx.serialization.json.*
  * 설정 문서 편집 함수. 앱이 모르는 필드를 잃지 않도록 원본 [JsonObject] 를 그대로 다룬다.
  */
 object ConfigDoc {
-    fun backends(doc: JsonObject): List<JsonObject> = doc.objects("backends")
-    fun catalog(doc: JsonObject): List<JsonObject> = doc.objects("catalog").sortedBy { it.int("order") ?: 0 }
-    fun backend(doc: JsonObject, id: String) = backends(doc).firstOrNull { it.str("id") == id }
-    fun entry(doc: JsonObject, id: String) = catalog(doc).firstOrNull { it.str("id") == id }
-    fun efforts(entry: JsonObject): List<JsonObject> = entry.objects("efforts")
+    fun models(doc: JsonObject): List<JsonObject> = doc.objects("models")
+    fun profiles(doc: JsonObject): List<JsonObject> = doc.objects("profiles").sortedBy { it.int("order") ?: 0 }
+    fun profilesOf(doc: JsonObject, modelId: String) = profiles(doc).filter { it.str("model_id") == modelId }
+    fun model(doc: JsonObject, id: String?) = models(doc).firstOrNull { it.str("id") == id }
+    fun profile(doc: JsonObject, id: String?) = profiles(doc).firstOrNull { it.str("id") == id }
+    fun modelOf(doc: JsonObject, profile: JsonObject) = model(doc, profile.str("model_id"))
 
-    /** id 가 [originalId] 인 항목을 교체하고, 없으면 추가한다. id 를 바꾸면 참조도 따라간다. */
-    fun putBackend(doc: JsonObject, originalId: String?, value: JsonObject): JsonObject {
-        val newId = value.str("id")
-        var out = doc.with("backends", put(doc.objects("backends"), originalId, value))
-        if (originalId != null && newId != null && originalId != newId) {
-            out = out.with("catalog", JsonArray(out.objects("catalog").map {
-                if (it.str("backend_id") == originalId) it.with("backend_id", JsonPrimitive(newId)) else it
-            }))
-        }
-        return out
+    /** 이 프로파일에서 고를 수 있는 thinking. 순서는 모델이 정한 대로다. */
+    fun thinking(doc: JsonObject, profile: JsonObject): List<JsonObject> {
+        val allowed = profile.strings("thinking")
+        return modelOf(doc, profile)?.objects("thinking").orEmpty().filter { it.str("id") in allowed }
     }
 
-    fun removeBackend(doc: JsonObject, id: String) =
-        doc.with("backends", JsonArray(doc.objects("backends").filterNot { it.str("id") == id }))
+    /** 프로파일에서 바꾼 값이 모델의 값보다 우선한다. */
+    fun settings(doc: JsonObject, profile: JsonObject): JsonObject =
+        JsonObject(modelOf(doc, profile)?.obj("settings").orEmpty() + profile.obj("settings"))
 
-    fun putEntry(doc: JsonObject, originalId: String?, value: JsonObject): JsonObject {
-        var out = doc.with("catalog", put(doc.objects("catalog"), originalId, value))
-        val def = doc.str("default_catalog_id")
-        if (def == null || (originalId != null && def == originalId)) out = out.with("default_catalog_id", value["id"] ?: JsonNull)
-        return out
+    fun putProfile(doc: JsonObject, value: JsonObject): JsonObject = doc.with("profiles", put(doc.objects("profiles"), value))
+
+    /** 같은 모델의 다른 프로파일을 본떠 만든다. 별명은 겹치지 않게 번호를 붙인다. */
+    fun copyProfile(doc: JsonObject, source: JsonObject): Pair<JsonObject, String> {
+        val all = doc.objects("profiles")
+        val id = uniqueId(source.str("id") ?: "profile", all.mapNotNull { it.str("id") })
+        val base = source.str("name").orEmpty().replace(Regex(" \\d+$"), ""); val names = all.mapNotNull { it.str("name")?.trim()?.lowercase() }
+        var n = 2
+        while ("$base $n".lowercase() in names) n++
+        val p = source.with("id", JsonPrimitive(id)).with("name", JsonPrimitive("$base $n")).with("order", JsonPrimitive(all.size))
+        return putProfile(doc, p) to id
     }
 
-    fun removeEntry(doc: JsonObject, id: String): JsonObject {
-        val rest = doc.objects("catalog").filterNot { it.str("id") == id }
-        var out = doc.with("catalog", JsonArray(rest))
-        if (doc.str("default_catalog_id") == id) out = out.with("default_catalog_id", rest.firstOrNull()?.get("id") ?: JsonNull)
-        return out
+    fun removeProfile(doc: JsonObject, id: String): JsonObject {
+        val out = doc.with("profiles", JsonArray(doc.objects("profiles").filterNot { it.str("id") == id }))
+        return if (doc.str("default_profile_id") == id) out.with("default_profile_id", chat(out).firstOrNull()?.get("id") ?: JsonNull) else out
     }
 
-    fun setDefault(doc: JsonObject, id: String) = doc.with("default_catalog_id", JsonPrimitive(id))
+    /** 대화에 쓰는 프로파일. 이미지·영상 모델은 도구로만 쓰이며 thinking 이 없다. */
+    fun chat(doc: JsonObject) = profiles(doc).filter { modelOf(doc, it)?.objects("thinking").orEmpty().isNotEmpty() }
+
+    fun setDefault(doc: JsonObject, id: String) = doc.with("default_profile_id", JsonPrimitive(id))
 
     /** 표시 순서를 [ids] 순서대로 다시 매긴다. */
-    fun reorder(doc: JsonObject, ids: List<String>): JsonObject = doc.with("catalog", JsonArray(doc.objects("catalog").map {
+    fun reorder(doc: JsonObject, ids: List<String>): JsonObject = doc.with("profiles", JsonArray(doc.objects("profiles").map {
         val i = ids.indexOf(it.str("id"))
         if (i >= 0) it.with("order", JsonPrimitive(i)) else it
     }))
@@ -57,23 +60,8 @@ object ConfigDoc {
         return "$clean-$n"
     }
 
-    fun newEntry(id: String, name: String, backendId: String, model: String, order: Int): JsonObject = buildJsonObject {
-        put("id", id); put("name", name); put("description", ""); put("backend_id", backendId); put("model", model)
-        put("order", order); put("hidden", false)
-        putJsonObject("capabilities") { put("tools", true); put("images", false); put("reasoning", false) }
-        put("default_effort", "default")
-        putJsonArray("efforts") { add(newEffort("default", "기본")) }
-        putJsonObject("sampling") { put("temperature", JsonNull); put("top_p", JsonNull) }
-        put("instructions", "")
-    }
-
-    fun newEffort(id: String, label: String): JsonObject = buildJsonObject {
-        put("id", id); put("label", label); put("context_limit", 32768); put("max_output_tokens", 8192); put("compact_at", 24576)
-        putJsonObject("params") {}
-    }
-
-    private fun put(list: List<JsonObject>, originalId: String?, value: JsonObject): JsonArray {
-        val i = if (originalId == null) -1 else list.indexOfFirst { it.str("id") == originalId }
+    private fun put(list: List<JsonObject>, value: JsonObject): JsonArray {
+        val i = list.indexOfFirst { it.str("id") == value.str("id") }
         return JsonArray(if (i < 0) list + value else list.toMutableList().also { it[i] = value })
     }
 }
@@ -86,3 +74,4 @@ fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrN
 fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 fun JsonObject.obj(key: String): JsonObject = this[key] as? JsonObject ?: JsonObject(emptyMap())
 fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
+fun JsonObject.strings(key: String): List<String> = (this[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()

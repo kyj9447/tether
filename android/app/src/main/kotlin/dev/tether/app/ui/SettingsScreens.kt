@@ -10,6 +10,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tether.app.ActiveProfile
 import dev.tether.app.BuildConfig
+import dev.tether.app.ProfileForm
 import dev.tether.core.model.*
 import dev.tether.core.rpc.RpcException
 import dev.tether.core.sync.ConnState
@@ -35,29 +36,56 @@ fun DraftBar() {
     }
 }
 
+/** 사양 한 줄 요약. */
+fun hostLine(h: HostInfo) = listOfNotNull(h.cpu.ifBlank { null }, h.memory?.let { "RAM ${bytes(it)}" }, h.gpus.firstOrNull()?.name, h.npu?.let { "NPU" }, h.disk?.let { "여유 공간 ${bytes(it.free)}" }).joinToString(", ")
+
+@Composable
+fun HostPanel(h: HostInfo) = Panel {
+    Pair2("OS", listOf(h.os, h.arch).filter { it.isNotBlank() }.joinToString(", "))
+    Pair2("CPU", h.cpu + if (h.threads > 0) " (스레드 ${h.threads}개)" else "")
+    Pair2("RAM", bytes(h.memory))
+    if (h.gpus.isEmpty()) Pair2("GPU", "없음")
+    h.gpus.forEach { g ->
+        Pair2("GPU", g.name + if (g.integrated) " (내장)" else "")
+        if (g.total != null) Pair2(if (g.integrated) "전용 할당(UMA)" else "VRAM", bytes(g.total))
+        g.sharedTotal?.let { Pair2("RAM 공유 한도", bytes(it)) }
+    }
+    Pair2("NPU", h.npu?.name ?: "없음")
+    h.disk?.let { Pair2("저장 공간", "${bytes(it.free)} 남음" + if (it.total > 0) " / ${bytes(it.total)}" else "") }
+}
+
+/** 연결 하나의 설정 전부. 백엔드 → 모델 → 프로파일 순서로 들어간다. */
 @Composable
 fun SettingsScreen() {
-    val nav = LocalNav.current; val active = LocalProfile.current; val doc = currentDoc(active)
-    val config by active.session.config.collectAsStateWithLifecycle(); val conn by active.session.conn.collectAsStateWithLifecycle()
-    Page("설정", bottom = { DraftBar() }) {
+    val nav = LocalNav.current; val active = LocalProfile.current; val doc = currentDoc(active); val app = LocalApp.current
+    val config by active.session.config.collectAsStateWithLifecycle(); val conn by active.session.conn.collectAsStateWithLifecycle(); val online = conn is ConnState.Online
+    val adapters by active.session.adapters.collectAsStateWithLifecycle(); val (_, engines) = rememberEngines()
+    val host = rememberLoaded(online) { if (online) active.session.requireApi().host() else null }
+    Page("${active.profile?.name ?: "연결"} 설정", bottom = { DraftBar() }) {
         ConnBanner(active)
-        if ((config?.pendingRestart).orEmpty().isNotEmpty()) Notice("재시작해야 적용되는 모델: ${config!!.pendingRestart.joinToString { id -> doc?.let { ConfigDoc.backend(it, id)?.str("name") } ?: id }}") { SoftButton("모델 보기", { nav.go(Screen.Models) }) }
-        Label("모델")
+        if ((config?.pendingRestart).orEmpty().isNotEmpty()) Notice("껐다 켜야 적용되는 프로파일: ${config!!.pendingRestart.joinToString { id -> doc?.let { ConfigDoc.profile(it, id)?.str("name") } ?: id }}")
+        JobsPanel()
+        Label("SSH 연결")
         ListPanel {
-            Row2("모델", doc?.let { d -> "${ConfigDoc.backends(d).size}개, 기본: ${d.str("default_catalog_id")?.let { ConfigDoc.entry(d, it)?.str("name") } ?: "없음"}" }, Ico.File) { nav.go(Screen.Models) }; Line()
-            Row2("모델 엔진", "모델을 실행하는 프로그램 설치와 업데이트", Ico.Server) { nav.go(Screen.Engines) }; Line()
-            Row2("Hugging Face 토큰", "동의가 필요한 모델을 받을 때만", Ico.Key) { nav.go(Screen.HfToken) }; Line()
-            Row2("변경 기록", config?.let { "현재 버전 ${it.revision}" }, Ico.Refresh) { nav.go(Screen.History) }
+            Row2(active.profile?.address.orEmpty(), "주소, 계정, SSH 키", Ico.Server) { active.profile?.let { p -> app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId) }; nav.go(Screen.EditConnection) }; Line()
+            Row2("서버 정보", host.value?.let(::hostLine) ?: "사양, 버전, 업데이트", Ico.Terminal) { nav.go(Screen.ServerStatus) }; Line()
+            Row2("상태 모니터", "메모리, CPU, GPU, NPU 사용량", Ico.Chart) { nav.go(Screen.Monitor) }
         }
-        Label("서버")
+        Label("백엔드")
+        val models = doc?.let(ConfigDoc::models).orEmpty()
+        val ids = (engines.orEmpty().filter { it.installed != null }.map { it.id } + models.mapNotNull { it.str("engine") }).distinct()
         ListPanel {
-            Row2("서버 상태", (conn as? ConnState.Online)?.link?.hello?.let { "Tether ${it.serverVersion}" } ?: connLabel(conn), Ico.Terminal) { nav.go(Screen.ServerStatus) }; Line()
-            Row2("프로젝트", null, Ico.Folder) { nav.go(Screen.Projects) }
+            ids.forEach { id ->
+                val n = models.count { it.str("engine") == id }; val e = engines?.firstOrNull { it.id == id }
+                Row2(e?.name ?: engineName(id, adapters), listOfNotNull("모델 ${n}개", e?.installed?.version, "업데이트 있음".takeIf { e?.outdated == true }).joinToString(", "), Ico.Folder) { nav.go(Screen.Backend(id)) }; Line()
+            }
+            Row2("백엔드 추가", if (ids.isEmpty()) "이 서버에서 쓸 수 있는 백엔드를 골라 설치합니다" else null, Ico.Add) { nav.go(Screen.AddBackend) }
         }
-        Label("이 휴대폰")
+        Label("프로파일")
         ListPanel {
-            Row2("SSH 프로필", active.profile?.let { "${it.name}, ${it.address}" }, Ico.Server) { nav.go(Screen.Profiles) }; Line()
-            Row2("SSH 키", null, Ico.Key) { nav.go(Screen.Keys()) }
+            Row2("모든 프로파일", doc?.let { d -> "${ConfigDoc.profiles(d).size}개, 기본: ${ConfigDoc.profile(d, d.str("default_profile_id"))?.str("name") ?: "없음"}" }, Ico.Settings) { nav.go(Screen.Profiles) }; Line()
+            Row2("변경 기록", config?.let { "현재 버전 ${it.revision}" }, Ico.Refresh) { nav.go(Screen.History) }; Line()
+            Row2("Hugging Face 토큰", "동의가 필요한 모델을 받을 때만", Ico.Key) { nav.go(Screen.HfToken) }
         }
         Hint("Tether ${BuildConfig.VERSION_NAME}")
     }
@@ -68,10 +96,12 @@ fun ServerStatusScreen() {
     val active = LocalProfile.current; val nav = LocalNav.current
     val conn by active.session.conn.collectAsStateWithLifecycle()
     val s = rememberLoaded(conn is ConnState.Online) { active.session.requireApi().status() }
-    Page("서버 상태", actions = { IconButton({ s.reload() }) { Icon(Ico.Refresh, "새로 고침") } }) {
+    val host = rememberLoaded(conn is ConnState.Online) { active.session.requireApi().host() }
+    Page("서버 정보", actions = { IconButton({ s.reload() }) { Icon(Ico.Refresh, "새로 고침") } }) {
         ConnBanner(active)
         VersionNotice(active)
         s.error?.let { if (conn is ConnState.Online) Notice(it, error = true) }
+        host.value?.let { Label(it.hostname.ifBlank { "사양" }); HostPanel(it); Label("Tether") }
         s.value?.let { v ->
             v.warnings.forEach { Notice(it) }
             Panel {
@@ -79,8 +109,6 @@ fun ServerStatusScreen() {
                 v.update?.let { u -> Pair2("자동 업데이트", updateLabel(u)) }
                 Pair2("실행 시간", duration(v.uptimeMs)); Pair2("진행 중인 작업", "${v.activeTurns}개")
                 Pair2("유지 방식", when (v.persistence) { "systemd-linger" -> "systemd (로그아웃해도 유지)"; "systemd" -> "systemd (로그아웃하면 멈출 수 있음)"; else -> "백그라운드 프로세스" })
-                Pair2("메모리", "${bytes(v.memory?.available)} 사용 가능 / ${bytes(v.memory?.total)}")
-                v.gpus.forEach { g -> Pair2(g.name, "${bytes(g.used)} 사용 / ${bytes(g.total)}") }
             }
         }
         SoftButton("업데이트 확인 및 설치", { nav.go(Screen.Setup()) }, Modifier.fillMaxWidth(), Ico.Download)
@@ -123,36 +151,37 @@ fun HfTokenScreen() {
 
 @Composable
 fun PlanView(plan: Plan, doc: JsonObject?) {
-    fun name(id: String) = doc?.let { ConfigDoc.backend(it, id)?.str("name") } ?: id
+    fun name(id: String) = doc?.let { ConfigDoc.profile(it, id)?.str("name") } ?: id
     Panel {
         Text("적용 계획", style = MaterialTheme.typography.titleMedium)
         if (plan.immediate.isEmpty() && plan.restartRequired.isEmpty()) Hint("바뀌는 항목이 없습니다.")
         if (plan.immediate.isNotEmpty()) { Text("바로 적용", style = MaterialTheme.typography.labelLarge); plan.immediate.take(30).forEach { Hint(pointerLabel(it, doc)) } }
         plan.restartRequired.forEach { r ->
-            Text("${name(r.backendId)} 재시작 필요", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary)
+            Text("${name(r.profileId)} 재시작 필요", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary)
             r.pointers.forEach { Hint(pointerLabel(it, doc)) }
         }
         if (plan.affectedTurns > 0) Notice("지금 진행 중인 작업 ${plan.affectedTurns}개가 영향을 받습니다.")
         if (plan.memory.isNotEmpty()) {
             Text("예상 메모리", style = MaterialTheme.typography.labelLarge)
-            plan.memory.forEach { m -> Column { Text("${name(m.backendId)}: ${if (m.estimatedBytes == null) "알 수 없음" else "약 " + bytes(m.estimatedBytes)}", style = MaterialTheme.typography.bodyMedium); if (m.basis.isNotBlank()) Hint(m.basis) } }
+            plan.memory.forEach { m -> Column { Text("${name(m.profileId)}: ${if (m.estimatedBytes == null) "알 수 없음" else "약 " + bytes(m.estimatedBytes)}", style = MaterialTheme.typography.bodyMedium); if (m.basis.isNotBlank()) Hint(m.basis) } }
         }
     }
 }
 
-private val POINTER_NAMES = mapOf("name" to "이름", "description" to "설명", "model" to "모델", "backend_id" to "엔진", "order" to "순서", "hidden" to "목록에서 숨기기", "capabilities" to "기능", "default_effort" to "기본 effort",
-    "efforts" to "Effort", "sampling" to "샘플링", "instructions" to "지침", "label" to "표시 이름", "context_limit" to "컨텍스트 한도", "max_output_tokens" to "최대 출력", "compact_at" to "요약 시점", "params" to "추가 인자", "adapter" to "방식")
+private val POINTER_NAMES = mapOf("name" to "별명", "model" to "모델", "model_id" to "모델", "engine" to "백엔드", "order" to "순서", "hidden" to "목록에서 숨기기", "thinking" to "허용 thinking", "default_thinking" to "기본 thinking",
+    "sampling" to "샘플링", "instructions" to "지침", "label" to "표시 이름", "max_output_tokens" to "최대 출력", "compact_at" to "자동 압축 시점", "params" to "추가 인자", "settings" to "설정")
 
 @Composable
 fun pointerLabel(p: String, doc: JsonObject?): String { val a by LocalProfile.current.session.adapters.collectAsStateWithLifecycle(); return pointerLabel(p, doc, a) }
 
-/** `/backends/0/settings/slots` 를 읽을 수 있는 말로 바꾼다. 백엔드 설정의 이름은 어댑터 설명에서 가져온다. */
+/** `/profiles/0/settings/slots` 를 읽을 수 있는 말로 바꾼다. 설정의 이름은 서버의 백엔드 설명에서 가져온다. */
 fun pointerLabel(p: String, doc: JsonObject?, adapters: List<dev.tether.core.model.Adapter>): String {
     val s = p.trim('/').split('/')
-    val kind = when (s.getOrNull(0)) { "backends" -> "엔진 설정"; "catalog" -> "모델"; "default_catalog_id" -> return "기본 모델"; else -> return p.ifEmpty { "전체" } }
+    val kind = when (s.getOrNull(0)) { "profiles" -> "프로파일"; "models" -> "모델"; "default_profile_id" -> return "기본 프로파일"; else -> return p.ifEmpty { "전체" } }
     val item = s.getOrNull(1)?.toIntOrNull()?.let { i -> doc?.objects(s[0])?.getOrNull(i) }
-    val rest = if (s[0] == "backends" && s.getOrNull(2) == "settings") s.drop(3).map { k -> adapters.firstOrNull { it.id == item?.str("adapter") }?.fields?.firstOrNull { it.key == k }?.label ?: k }
-        else s.drop(2).mapIndexed { n, k -> if (k.toIntOrNull() != null && s.getOrNull(n + 1) == "efforts") item?.objects("efforts")?.getOrNull(k.toInt())?.let { it.str("label") ?: it.str("id") } ?: k else POINTER_NAMES[k] ?: k }
+    val model = if (s[0] == "models") item else item?.let { ConfigDoc.modelOf(doc!!, it) }
+    val rest = if (s.getOrNull(2) == "settings" && s.size > 3) s.drop(3).map { k -> adapters.firstOrNull { it.id == model?.str("engine") }?.fields?.firstOrNull { it.key == k }?.label ?: k }
+        else s.drop(2).filterIndexed { n, k -> n == 0 || k.toIntOrNull() == null }.map { POINTER_NAMES[it] ?: it }
     return (listOf(kind, item?.str("name") ?: item?.str("id") ?: s.getOrNull(1).orEmpty()) + rest).filter { it.isNotEmpty() }.joinToString(" › ")
 }
 

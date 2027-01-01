@@ -64,7 +64,7 @@ class KeyRepo(private val db: AppDb, private val box: SecretBox) {
     suspend fun delete(id: String) = withContext(Dispatchers.IO) { db.deleteKey(id); sessionPass.remove(id); reload() }
 
     suspend fun credentials(id: String): SshCredentials = withContext(Dispatchers.IO) {
-        val info = get(id) ?: throw SshException.KeyUnusable("키가 삭제되었습니다. 프로필에서 다른 키를 고르세요.")
+        val info = get(id) ?: throw SshException.KeyUnusable("키가 삭제되었습니다. 연결 편집에서 다른 키를 고르세요.")
         val (key, pass) = db.sealedKey(id) ?: throw SshException.KeyUnusable("키가 삭제되었습니다.")
         try {
             val p = sessionPass[id] ?: pass?.let { box.open(it, "pass:$id") }
@@ -111,7 +111,7 @@ class ProfileRepo(private val db: AppDb) {
  */
 class RemoteKeyRegistrar(private val connector: SshConnector, private val keys: KeyRepo) {
     suspend fun registerAndVerify(profile: Profile, newKey: KeyInfo, onStep: (String) -> Unit): KeyRegistration.Outcome {
-        val pin = requireNotNull(profile.pin) { "먼저 이 프로필로 한 번 접속해야 합니다." }
+        val pin = requireNotNull(profile.pin) { "먼저 이 연결로 한 번 접속해야 합니다." }
         onStep("기존 키로 접속하는 중")
         val outcome = connector.connect(profile.target, keys.credentials(profile.keyId), pin).use {
             onStep("공개키를 등록하는 중")

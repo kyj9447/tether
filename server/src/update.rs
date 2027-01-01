@@ -129,7 +129,10 @@ fn choose(manifest: &[u8], sig: &[u8], key: &str) -> anyhow::Result<Option<Relea
     let a = m["artifacts"].as_array().into_iter().flatten().find(|a| a["target"] == target.as_str());
     let a = a.ok_or_else(|| anyhow::anyhow!("{target} 용 파일이 없습니다"))?;
     let (file, sha256, size) = (a["file"].as_str().unwrap_or(""), a["sha256"].as_str().unwrap_or(""), a["size"].as_u64().unwrap_or(0));
-    anyhow::ensure!(!file.is_empty() && !file.contains('/') && sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) && size > 0, "배포 목록이 올바르지 않습니다");
+    anyhow::ensure!(
+        !file.is_empty() && !file.contains('/') && sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) && size > 0,
+        "배포 목록이 올바르지 않습니다"
+    );
     Ok(Some(Release { version: version.into(), file: file.into(), sha256: sha256.to_lowercase(), size }))
 }
 

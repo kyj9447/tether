@@ -9,6 +9,15 @@ SCRIPT = (HERE / "../../installer/bootstrap.sh").resolve()
 OLD, NEW = (Path(p).resolve() for p in sys.argv[1:3])
 SHELLS = [s for s in (["dash"], ["bash"], ["bash", "--posix"], ["busybox", "sh"]) if shutil.which(s[0])]
 
+def mock(doc):
+    """가짜 모델의 설정. 0.1 서버와 지금 서버의 설정 모양이 다르다."""
+    return (doc["profiles"] if doc["schema"] == 2 else doc["backends"])[0]["settings"]
+
+
+def pick(doc):
+    return {"profile_id": "mock-chat", "thinking": "low"} if doc["schema"] == 2 else {"catalog_id": "mock-chat", "effort": "low"}
+
+
 
 def version(b):
     return json.loads(subprocess.check_output([b, "version", "--json"]))["version"]
@@ -163,11 +172,11 @@ class T(unittest.TestCase):
     def test_busy_keeps_running_version(self):
         self.good(self.install(OLD))
         d = self.rpc("config.get")
-        d["document"]["backends"][0]["settings"].update(scenario="long", long_tokens=100000)
+        mock(d["document"]).update(scenario="long", long_tokens=100000)
         self.rpc("config.apply", {"base_revision": d["revision"], "document": d["document"], "restart": "next_start"})
         p = self.rpc("project.create", {"name": "p", "path": str(self.home), "create_dir": False})
         t = self.rpc("thread.create", {"project_id": p["id"], "title": None})
-        self.rpc("turn.start", {"thread_id": t["id"], "client_id": "a", "text": "x", "catalog_id": "mock-chat", "effort": "low"})
+        self.rpc("turn.start", {"thread_id": t["id"], "client_id": "a", "text": "x", **pick(d["document"])})
         rc, out, _ = self.install(NEW)
         self.assertEqual((rc, out[-1]["code"], out[-2]["name"], self.running()), (1, "busy", "activate", version(OLD)))
         self.assertEqual(self.rpc("system.status")["active_turns"], 1)
@@ -227,11 +236,11 @@ class T(unittest.TestCase):
         self.release(NEW)
         self.good(self.install(OLD))
         d = self.rpc("config.get")
-        d["document"]["backends"][0]["settings"].update(scenario="long", long_tokens=100000)
+        mock(d["document"]).update(scenario="long", long_tokens=100000)
         self.rpc("config.apply", {"base_revision": d["revision"], "document": d["document"], "restart": "next_start"})
         p = self.rpc("project.create", {"name": "p", "path": str(self.home), "create_dir": False})
         t = self.rpc("thread.create", {"project_id": p["id"], "title": None})
-        self.rpc("turn.start", {"thread_id": t["id"], "client_id": "a", "text": "x", "catalog_id": "mock-chat", "effort": "low"})
+        self.rpc("turn.start", {"thread_id": t["id"], "client_id": "a", "text": "x", **pick(d["document"])})
         self.rpc("system.update")
         time.sleep(4)
         s = self.rpc("system.status")
@@ -261,7 +270,7 @@ class T(unittest.TestCase):
 
     def test_self_update_rejects_bad_signature_and_old(self):
         self.release(NEW)
-        Web.files["/r/manifest.json"] = Web.files["/r/manifest.json"].replace(b"99.0.0", b"99.0.1")
+        Web.files["/r/manifest.json"] = Web.files["/r/manifest.json"].replace(version(NEW).encode(), b"99.0.1")
         self.good(self.install(OLD))
         self.until("거부", lambda: self.state() == "failed")
         self.assertNotIn("/r/bin", [p for p, _ in Web.log])

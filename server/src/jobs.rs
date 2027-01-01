@@ -71,7 +71,9 @@ impl Jobs {
                        "done": 0, "total": 0, "error": null, "log": [], "created_at": now_ms()});
         l.push(Job { v: v.clone(), cancel: CancellationToken::new() });
         while l.len() > KEEP {
-            let Some(i) = l.iter().position(|j| !active(&j.v)) else { break };
+            let Some(i) = l.iter().position(|j| !active(&j.v)) else {
+                break;
+            };
             l.remove(i);
         }
         self.save(&l);
@@ -207,7 +209,7 @@ pub async fn run(app: Arc<App>) {
             let s = |k: &str| p[k].as_str().unwrap_or("");
             match v["kind"].as_str() {
                 Some("engine") => crate::engine::install(&app, &ctx, s("engine"), p["variant"].as_str()).await,
-                Some("model") => crate::models::install(&app, &ctx, s("engine"), s("id"), s("variant")).await,
+                Some("model") => crate::models::install(&app, &ctx, s("engine"), p["source"].as_str().unwrap_or("huggingface"), s("id"), s("variant")).await,
                 _ => anyhow::bail!("알 수 없는 작업입니다"),
             }
         };
@@ -228,7 +230,11 @@ pub async fn run(app: Arc<App>) {
         };
         ctx.set(true, |v| {
             v["state"] = json!(state);
-            v["step"] = json!(match state { "done" => "완료", "cancelled" => "취소됨", _ => "실패" });
+            v["step"] = json!(match state {
+                "done" => "완료",
+                "cancelled" => "취소됨",
+                _ => "실패",
+            });
             if let (Err(e), "failed") = (&r, state) {
                 v["error"] = json!(app.secrets.redact(clip(&crate::hub::why(e), 1000)));
             }

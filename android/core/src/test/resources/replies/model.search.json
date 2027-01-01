@@ -1,0 +1,48 @@
+{
+ "items": [
+  {
+   "id": "turintech/Qwen3.5-0.8B-Artemis-GGUF",
+   "name": "Qwen3.5-0.8B-Artemis-GGUF",
+   "author": "turintech",
+   "downloads": 1273728,
+   "likes": 41,
+   "updated_at": "2026-11-16T12:09:00.000Z",
+   "gated": false,
+   "official": false,
+   "source": "huggingface",
+   "params": 752393024,
+   "tools": true,
+   "fit": "ok"
+  },
+  {
+   "id": "unsloth/Qwen3.5-0.8B-GGUF",
+   "name": "Qwen3.5-0.8B-GGUF",
+   "author": "unsloth",
+   "downloads": 96804,
+   "likes": 62,
+   "updated_at": "2026-03-02T16:05:24Z",
+   "gated": false,
+   "official": false,
+   "tools": null,
+   "source": "modelscope",
+   "params": 752393024,
+   "fit": "ok"
+  },
+  {
+   "id": "unsloth/Qwen3.5-0.8B-MTP-GGUF",
+   "name": "Qwen3.5-0.8B-MTP-GGUF",
+   "author": "unsloth",
+   "downloads": 8240,
+   "likes": 3,
+   "updated_at": "2026-05-16T19:11:36Z",
+   "gated": false,
+   "official": false,
+   "tools": null,
+   "source": "modelscope",
+   "params": 772845888,
+   "fit": "ok"
+  }
+ ],
+ "next_cursor": "{\"h\":\"eyIkb3IiOlt7ImRvd25sb2FkcyI6NDY1MSwiX2lkIjp7IiRndCI6IjZhYjZjZDIxNGVkYmEyYjQzODFjMjYxNyJ9fSx7ImRvd25sb2FkcyI6eyIkbHQiOjQ2NTF9fSx7ImRvd25sb2FkcyI6bnVsbH1dLCJzZWFyY2hTZXF1ZW5jZVRva2VuIjoiQ09UcHJ3SWFDU0VBQUFBQUFDdXlRQm9PV2d4cXRzMGhUdHVpdERnY0poY2lEbG9NYXJiTklVN2JvclE0SENZWCJ9\",\"m\":\"2\"}",
+ "warnings": []
+}

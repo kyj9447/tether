@@ -8,8 +8,8 @@ import kotlinx.serialization.json.Json
 
 @Serializable
 sealed interface Screen {
-    @Serializable data object EditProfile : Screen
-    @Serializable data object Profiles : Screen
+    @Serializable data object EditConnection : Screen
+    @Serializable data object Connections : Screen
     @Serializable data class Keys(val pick: Boolean = false) : Screen
     @Serializable data class NewKey(val pick: Boolean) : Screen
     @Serializable data class ImportKey(val pick: Boolean) : Screen
@@ -18,17 +18,21 @@ sealed interface Screen {
     @Serializable data object Home : Screen
     @Serializable data class NewChat(val projectId: String? = null) : Screen
     @Serializable data class Chat(val threadId: String) : Screen
+    /** 서브에이전트의 기록. 읽기와 승인만 한다. */
+    @Serializable data class Subagent(val threadId: String, val name: String, val projectId: String?) : Screen
     @Serializable data class ImageView(val path: String) : Screen
-    @Serializable data object Projects : Screen
+    @Serializable data class VideoView(val path: String) : Screen
     @Serializable data class EditProject(val id: String?) : Screen
     @Serializable data object Settings : Screen
-    @Serializable data object Engines : Screen
-    @Serializable data object Models : Screen
-    @Serializable data object FindModel : Screen
-    @Serializable data class ModelFiles(val engine: String, val id: String) : Screen
+    @Serializable data object AddBackend : Screen
+    @Serializable data class Backend(val id: String) : Screen
+    @Serializable data class FindModel(val engine: String) : Screen
+    @Serializable data class ModelFiles(val engine: String, val source: String, val id: String) : Screen
     @Serializable data class Model(val key: String) : Screen
-    @Serializable data class EditBackend(val id: String) : Screen
-    @Serializable data class EditEntry(val id: String) : Screen
+    /** 모델 프로파일 하나. */
+    @Serializable data class Profile(val id: String) : Screen
+    @Serializable data object Profiles : Screen
+    @Serializable data object Monitor : Screen
     @Serializable data object HfToken : Screen
     @Serializable data object Review : Screen
     @Serializable data object History : Screen

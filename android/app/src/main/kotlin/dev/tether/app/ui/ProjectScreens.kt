@@ -16,28 +16,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tether.core.model.*
 import dev.tether.core.sync.ConnState
 
-@Composable
-fun ProjectsScreen() {
-    val nav = LocalNav.current; val active = LocalProfile.current
-    val projects by active.session.projects.collectAsStateWithLifecycle()
-    val conn by active.session.conn.collectAsStateWithLifecycle()
-    Page("프로젝트") {
-        ConnBanner(active)
-        if (projects.isEmpty()) Hint("프로젝트가 없습니다. 서버의 폴더를 골라 추가하세요.")
-        else ListPanel { projects.forEachIndexed { i, p ->
-            if (i > 0) Line()
-            Row2(p.name, p.path + "\n" + listOfNotNull(policyLabel(p.approvalPolicy), p.git?.branch?.let { "$it" + if (p.git?.dirty == true) " (변경 있음)" else "" }).joinToString(", "), Ico.Folder) { nav.go(Screen.EditProject(p.id)) }
-        } }
-        SoftButton("프로젝트 추가", { nav.go(Screen.EditProject(null)) }, Modifier.fillMaxWidth(), Ico.Add, enabled = conn is ConnState.Online)
-    }
-}
-
 private val POLICIES = listOf("ask" to "매번 물어보기", "auto_edit" to "파일 수정은 자동 승인", "full" to "모두 자동 승인")
 fun policyLabel(p: String) = POLICIES.firstOrNull { it.first == p }?.second ?: p
 private fun policyHelp(p: String) = when (p) {
     "ask" -> "파일 쓰기, 고치기, 명령 실행 전에 항상 승인을 받습니다."
-    "auto_edit" -> "프로젝트 안의 파일은 바로 고치고, 명령 실행만 승인을 받습니다."
-    else -> "명령도 승인 없이 실행합니다. 명령은 서버 계정의 모든 권한을 가지므로 프로젝트 밖의 파일도 바꿀 수 있습니다."
+    "auto_edit" -> "워크스페이스 안의 파일은 바로 고치고, 명령 실행만 승인을 받습니다."
+    else -> "명령도 승인 없이 실행합니다. 명령은 서버 계정의 모든 권한을 가지므로 워크스페이스 밖의 파일도 바꿀 수 있습니다."
 }
 
 @Composable
@@ -45,44 +29,44 @@ fun EditProjectScreen(id: String?) {
     val nav = LocalNav.current; val active = LocalProfile.current; val session = active.session; val act = rememberAction()
     val projects by session.projects.collectAsStateWithLifecycle(); val config by session.config.collectAsStateWithLifecycle()
     val old = projects.firstOrNull { it.id == id }
-    if (id != null && old == null) { Page("프로젝트") { Hint("삭제된 프로젝트입니다.") }; return }
+    if (id != null && old == null) { Page("워크스페이스") { Hint("삭제된 워크스페이스입니다.") }; return }
     var name by remember(id) { mutableStateOf(old?.name.orEmpty()) }
     var path by remember(id) { mutableStateOf(old?.path.orEmpty()) }
     var createDir by remember { mutableStateOf(false) }
     var policy by remember(id) { mutableStateOf(old?.approvalPolicy ?: "ask") }
-    var model by remember(id) { mutableStateOf(old?.defaultCatalogId) }
-    var effort by remember(id) { mutableStateOf(old?.defaultEffort) }
+    var profile by remember(id) { mutableStateOf(old?.defaultProfileId) }
+    var thinking by remember(id) { mutableStateOf(old?.defaultThinking) }
     var instructions by remember(id) { mutableStateOf(old?.instructions.orEmpty()) }
     var browse by remember { mutableStateOf(false) }; var remove by remember { mutableStateOf(false) }
-    val catalog = config?.document?.let(ConfigDoc::catalog).orEmpty()
+    val doc = config?.document; val all = doc?.let(ConfigDoc::chat).orEmpty()
 
-    Page(if (old == null) "프로젝트 추가" else old.name, actions = { if (old != null) IconButton({ remove = true }) { Icon(Ico.Delete, "삭제") } }) {
+    Page(if (old == null) "워크스페이스 추가" else old.name, actions = { if (old != null) IconButton({ remove = true }) { Icon(Ico.Delete, "삭제") } }) {
         ConnBanner(active)
         if (old == null) {
             Field("서버 폴더", path, { path = it }, placeholder = "/home/…", code = true, trailing = { IconButton({ browse = true }) { Icon(Ico.Folder, "폴더 고르기") } })
             SoftButton("폴더 고르기", { browse = true }, Modifier.fillMaxWidth(), Ico.Folder)
             Toggle("폴더가 없으면 만들기", createDir, { createDir = it })
         } else { Hint(old.path); old.git?.let { Hint("Git: ${it.branch ?: "분리된 HEAD"}" + if (it.dirty) ", 저장 안 된 변경 있음" else "") } }
-        Field("이름", name, { name = it }, placeholder = path.trimEnd('/').substringAfterLast('/').ifEmpty { "프로젝트 이름" })
+        Field("이름", name, { name = it }, placeholder = path.trimEnd('/').substringAfterLast('/').ifEmpty { "워크스페이스 이름" })
         Choice("승인 방식", POLICIES, policy, { policy = it }, policyHelp(policy))
         if (policy == "full") Notice("모델이 실행하는 모든 명령이 확인 없이 실행됩니다.")
-        Choice("기본 모델", listOf("" to "서버 기본값") + catalog.map { it.str("id")!! to (it.str("name") ?: it.str("id")!!) }, model ?: "", { model = it.ifEmpty { null }; effort = null })
-        val efforts = catalog.firstOrNull { it.str("id") == model }?.let(ConfigDoc::efforts).orEmpty()
-        if (efforts.isNotEmpty()) Choice("기본 effort", listOf("" to "모델 기본값") + efforts.map { it.str("id")!! to (it.str("label") ?: it.str("id")!!) }, effort ?: "", { effort = it.ifEmpty { null } })
-        Field("지침", instructions, { instructions = it }, lines = 4, maxLines = 12, help = "이 프로젝트의 모든 대화에 함께 전달합니다.")
+        Choice("기본 프로파일", listOf("" to "서버 기본값") + all.map { it.str("id")!! to (it.str("name") ?: it.str("id")!!) }, profile ?: "", { profile = it.ifEmpty { null }; thinking = null })
+        val levels = all.firstOrNull { it.str("id") == profile }?.let { ConfigDoc.thinking(doc!!, it) }.orEmpty()
+        if (levels.size > 1) Choice("기본 thinking", listOf("" to "프로파일 기본값") + levels.map { it.str("id")!! to (it.str("label") ?: it.str("id")!!) }, thinking ?: "", { thinking = it.ifEmpty { null } })
+        Field("지침", instructions, { instructions = it }, lines = 4, maxLines = 12, help = "이 워크스페이스의 모든 세션에 함께 전달합니다.")
         ErrorNotice(act)
         BigButton(if (old == null) "추가" else "저장", { act.run {
             val api = session.requireApi()
             val label = name.trim().ifEmpty { path.trimEnd('/').substringAfterLast('/') }
             val base = old ?: api.createProject(label, path.trim(), createDir)
-            val wanted = base.copy(name = label, approvalPolicy = policy, defaultCatalogId = model, defaultEffort = effort, instructions = instructions)
+            val wanted = base.copy(name = label, approvalPolicy = policy, defaultProfileId = profile, defaultThinking = thinking, instructions = instructions)
             if (old != null || wanted != base) api.updateProject(wanted)
             session.refreshProjects()
             nav.back()
         } }, enabled = path.isNotBlank(), busy = act.busy)
     }
     if (browse) PathPicker(path.ifBlank { null }, dirs = true, { browse = false }) { path = it }
-    if (remove && old != null) Confirm("프로젝트를 지울까요?", "Tether 의 프로젝트와 대화 목록에서만 지웁니다. 서버의 파일은 지우지 않습니다.", "삭제", { act.run { session.requireApi().deleteProject(old.id); session.refreshProjects(); session.refreshThreads(); nav.back() } }, { remove = false }, danger = true)
+    if (remove && old != null) Confirm("워크스페이스를 지울까요?", "Tether 의 워크스페이스와 세션 목록에서만 지웁니다. 서버의 파일은 지우지 않습니다.", "삭제", { act.run { session.requireApi().deleteProject(old.id); session.refreshProjects(); session.refreshThreads(); nav.back() } }, { remove = false }, danger = true)
 }
 
 /** 서버 폴더 탐색기. [dirs] 면 폴더를, 아니면 파일을 고른다. */

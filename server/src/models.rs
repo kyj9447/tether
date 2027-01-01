@@ -24,13 +24,16 @@ pub fn manifests(p: &Paths) -> Vec<Value> {
     v
 }
 
-fn key(p: &Paths, engine: &str, id: &str, variant: &str) -> String {
+fn key(p: &Paths, engine: &str, source: &str, id: &str, variant: &str) -> String {
     let all = manifests(p);
-    if let Some(m) = all.iter().find(|m| m["engine"] == engine && m["id"] == id && m["variant"] == variant) {
+    if let Some(m) =
+        all.iter().find(|m| m["engine"] == engine && m["id"] == id && m["variant"] == variant && m["source"].as_str().unwrap_or("huggingface") == source)
+    {
         return m["key"].as_str().unwrap_or("").into();
     }
     let base = match engine {
-        "snowllm" => variant.to_string(),
+        "snowllm" | "flm" => variant.to_string(),
+        "sdcpp" => format!("{}-{variant}", id.rsplit('/').next().unwrap_or(id).trim_end_matches("-GGUF")),
         "halogen" => id.rsplit('/').next().unwrap_or(id).into(),
         _ => variant.rsplit('/').next().unwrap_or(variant).into(),
     };
@@ -54,11 +57,8 @@ fn context(f: &Fetched, free: u64) -> u64 {
     c.min(max.max(2048))
 }
 
-fn efforts(f: &Fetched, ctx: u64) -> Vec<Value> {
-    let out = (ctx / 4).min(16384);
-    let one = |id: &str, label: &str, params: Value| {
-        json!({"id": id, "label": label, "context_limit": ctx, "max_output_tokens": out, "compact_at": ctx - out - ctx / 16, "params": params})
-    };
+fn thinking(f: &Fetched) -> Vec<Value> {
+    let one = |id: &str, label: &str, params: Value| json!({"id": id, "label": label, "params": params});
     if f.efforts.is_empty() {
         return vec![one("default", "기본", json!({}))];
     }
@@ -86,20 +86,20 @@ fn efforts(f: &Fetched, ctx: u64) -> Vec<Value> {
         .collect()
 }
 
-pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, id: &str, variant: &str) -> anyhow::Result<()> {
+pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, source: &str, id: &str, variant: &str) -> anyhow::Result<()> {
     if engine::installed(&app.paths, engine).is_none() {
         engine::install(app, ctx, engine, None).await?;
     }
-    let k = key(&app.paths, engine, id, variant);
+    let k = key(&app.paths, engine, source, id, variant);
     let dir = root(&app.paths).join(&k);
     std::fs::create_dir_all(&dir)?;
     let mark = |ready: bool, name: &str, bytes: u64| {
-        let v = json!({"key": k, "engine": engine, "id": id, "variant": variant, "name": name, "bytes": bytes, "ready": ready});
+        let v = json!({"key": k, "engine": engine, "source": source, "id": id, "variant": variant, "name": name, "bytes": bytes, "ready": ready});
         atomic_write(&dir.join("tether.json"), v.to_string().as_bytes(), 0o600)
     };
     // 받다가 멈춰도 목록에 보여 이어받거나 지울 수 있게 먼저 남긴다
     mark(false, id.rsplit('/').next().unwrap_or(id), 0)?;
-    let f = hub::fetch_model(app, ctx, engine, id, variant, &dir).await?;
+    let f = hub::fetch_model(app, ctx, engine, source, id, variant, &dir).await?;
     ctx.step("모델 등록".into());
     register(app, engine, &k, &f).await?;
     mark(true, &f.name, f.bytes)?;
@@ -108,29 +108,25 @@ pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, id: &str, variant:
 
 async fn register(app: &Arc<App>, engine: &str, key: &str, f: &Fetched) -> anyhow::Result<()> {
     let ctx = context(f, hub::budget().await.0);
-    let mut settings = f.settings.clone();
-    settings["slots"] = json!(1);
-    settings["context_per_slot"] = json!(ctx);
-    let eff = efforts(f, ctx);
-    let default = eff.last().and_then(|e| e["id"].as_str()).unwrap_or("default").to_string();
+    let levels = thinking(f);
     for _ in 0..5 {
         let cur = app.config();
         let mut doc = cur.doc.clone();
-        // 다시 받은 것이면 사용자가 바꾼 설정을 그대로 둔다
-        if cur.cfg.backend(key).is_none() {
-            doc["backends"].as_array_mut().ok_or_else(|| anyhow::anyhow!("설정이 올바르지 않습니다"))?.push(json!({"id": key, "name": f.name, "adapter": engine, "settings": settings}));
-        }
-        if !cur.cfg.catalog.iter().any(|c| c.backend_id == key) {
-            let order = cur.cfg.catalog.len();
-            let id = if cur.cfg.entry(key).is_none() { key.to_string() } else { new_id("model") };
-            doc["catalog"].as_array_mut().ok_or_else(|| anyhow::anyhow!("설정이 올바르지 않습니다"))?.push(json!({
-                "id": id, "name": f.name, "description": engine::name(engine), "backend_id": key, "model": f.model.as_deref().unwrap_or(key), "order": order, "hidden": false,
-                "capabilities": {"tools": f.tools, "images": false, "reasoning": !f.efforts.is_empty()},
-                "default_effort": default, "efforts": eff, "sampling": {"temperature": null, "top_p": null}, "instructions": ""
+        let bad = || anyhow::anyhow!("설정이 올바르지 않습니다");
+        // 다시 받은 것이면 사용자가 바꾼 이름과 프로파일을 그대로 둔다
+        if cur.cfg.model(key).is_none() {
+            doc["models"].as_array_mut().ok_or_else(bad)?.push(json!({
+                "id": key, "name": f.name, "engine": engine, "model": f.model.as_deref().unwrap_or(key), "settings": f.settings,
+                "tools": f.tools, "vision": f.vision, "thinking": levels, "max_context": f.context, "kv": f.kv, "weights": f.weights,
             }));
-            if doc["default_catalog_id"].is_null() {
-                doc["default_catalog_id"] = json!(id);
+        }
+        if !cur.cfg.profiles.iter().any(|c| c.model_id == key) {
+            let media = crate::adapters::find(engine).is_some_and(|a| a.media);
+            let p = if media { media_profile(&cur.cfg, key, &f.name) } else { new_profile(&cur.cfg, key, &f.name, &levels, ctx) };
+            if doc["default_profile_id"].is_null() && !media {
+                doc["default_profile_id"] = p["id"].clone();
             }
+            doc["profiles"].as_array_mut().ok_or_else(bad)?.push(p);
         }
         match app.apply(Some(cur.revision), doc, false, false, Some(format!("모델 추가: {}", f.name))).await {
             Ok(_) => return Ok(()),
@@ -141,13 +137,33 @@ async fn register(app: &Arc<App>, engine: &str, key: &str, f: &Fetched) -> anyho
     anyhow::bail!("설정이 계속 바뀌어 모델을 등록하지 못했습니다")
 }
 
+fn alias(cfg: &crate::config::Config, name: &str) -> String {
+    (1..).map(|n| if n == 1 { name.to_string() } else { format!("{name} {n}") }).find(|n| cfg.by_alias(n).is_none()).unwrap_or_default()
+}
+fn media_profile(cfg: &crate::config::Config, model: &str, name: &str) -> Value {
+    json!({"id": if cfg.entry(model).is_none() { model.to_string() } else { new_id("profile") }, "model_id": model, "name": alias(cfg, name),
+           "order": cfg.profiles.len(), "hidden": false, "settings": {}})
+}
+
+/// 모델을 받으면 바로 쓸 수 있게 만드는 첫 프로파일
+fn new_profile(cfg: &crate::config::Config, model: &str, name: &str, levels: &[Value], ctx: u64) -> Value {
+    let out = (ctx / 4).min(16384);
+    json!({
+        "id": if cfg.entry(model).is_none() { model.to_string() } else { new_id("profile") }, "model_id": model, "name": alias(cfg, name),
+        "order": cfg.profiles.len(), "hidden": false, "settings": {"context_per_slot": ctx},
+        "thinking": levels.iter().map(|l| l["id"].clone()).collect::<Vec<_>>(), "default_thinking": levels.last().map(|l| l["id"].clone()),
+        "max_output_tokens": out, "compact_at": ctx - out - ctx / 16,
+        "sampling": {"temperature": null, "top_p": null}, "instructions": "",
+    })
+}
+
 pub fn list(app: &App) -> Value {
     let c = app.config();
     let items: Vec<Value> = manifests(&app.paths)
         .into_iter()
         .map(|mut m| {
             let k = m["key"].as_str().unwrap_or("").to_string();
-            m["catalog_id"] = json!(c.cfg.catalog.iter().find(|e| e.backend_id == k).map(|e| &e.id));
+            m["profiles"] = json!(c.cfg.profiles.iter().filter(|e| e.model_id == k).map(|e| &e.id).collect::<Vec<_>>());
             m
         })
         .collect();
@@ -157,23 +173,30 @@ pub fn list(app: &App) -> Value {
 /// 엔진을 멈추고 설정에서 뺀 뒤 파일을 지운다
 pub async fn remove(app: &Arc<App>, key: &str, force: bool) -> RpcResult {
     let m = manifests(&app.paths).into_iter().find(|m| m["key"] == key).ok_or_else(|| RpcError::not_found("모델을 찾을 수 없습니다"))?;
-    let params = json!({"engine": m["engine"], "id": m["id"], "variant": m["variant"]});
-    if app.jobs.list()["items"].as_array().is_some_and(|a| a.iter().any(|j| j["params"] == params && matches!(j["state"].as_str(), Some("queued" | "running")))) {
+    let params = json!({"engine": m["engine"], "source": m["source"].as_str().unwrap_or("huggingface"), "id": m["id"], "variant": m["variant"]});
+    if app.jobs.list()["items"].as_array().is_some_and(|a| a.iter().any(|j| j["params"] == params && matches!(j["state"].as_str(), Some("queued" | "running"))))
+    {
         return Err(RpcError::busy("이 모델을 받는 중입니다. 먼저 취소하세요"));
     }
-    if app.active_by_backend().get(key).copied().unwrap_or(0) > 0 {
+    // 이 모델을 쓰는 실행 항목 전부
+    let users = |c: &crate::config::Config| c.backends.iter().filter(|b| b.model_id == key).map(|b| b.id.clone()).collect::<Vec<_>>();
+    let ids = users(&app.config().cfg);
+    let active = app.active_by_backend();
+    if ids.iter().any(|i| active.get(i).copied().unwrap_or(0) > 0) {
         if !force {
             return Err(RpcError::busy("이 모델을 쓰는 작업이 진행 중입니다"));
         }
-        app.stop_turns_on(key, crate::app::BY_USER).await;
+        for i in &ids {
+            app.stop_turns_on(i, crate::app::BY_USER).await;
+        }
     }
     loop {
         let cur = app.config();
-        if cur.cfg.backend(key).is_none() {
+        if cur.cfg.model(key).is_none() {
             break;
         }
         let mut doc = cur.doc.clone();
-        drop_backends(&mut doc, |b| b["id"] == key);
+        drop_models(&mut doc, |b| b["id"] == key);
         match app.apply(Some(cur.revision), doc, false, false, Some(format!("모델 삭제: {}", m["name"].as_str().unwrap_or(key)))).await {
             Err(e) if e.kind == "conflict" => {}
             r => {
@@ -181,33 +204,36 @@ pub async fn remove(app: &Arc<App>, key: &str, force: bool) -> RpcResult {
             }
         }
     }
-    app.backends.stop(key).await;
+    for i in &ids {
+        app.backends.stop(i).await;
+    }
     let d = root(&app.paths).join(key);
     // 기록에 적힌 이름이 폴더 밖을 가리킬 수 없게 한다
     if key.is_empty() || key.contains('/') || key.starts_with('.') {
         return Err(RpcError::internal("모델 폴더 이름이 올바르지 않습니다"));
     }
-    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(d))
+    let paths = app.paths.clone();
+    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(d).inspect(|_| crate::blobs::prune(&paths)))
         .await
         .map_err(|_| RpcError::internal("내부 오류가 발생했습니다"))?
         .map_err(|e| RpcError::internal(format!("파일을 지우지 못했습니다: {e}")))?;
     Ok(json!({}))
 }
 
-/// 조건에 맞는 백엔드와 그것을 쓰는 카탈로그 항목을 뺀다. 바뀌었으면 true
-pub fn drop_backends(doc: &mut Value, gone: impl Fn(&Value) -> bool) -> bool {
+/// 조건에 맞는 모델과 그 프로파일을 뺀다. 바뀌었으면 true
+pub fn drop_models(doc: &mut Value, gone: impl Fn(&Value) -> bool) -> bool {
     let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    let (backends, catalog) = (arr(&doc["backends"]), arr(&doc["catalog"]));
-    let keep: Vec<Value> = backends.iter().filter(|b| !gone(b)).cloned().collect();
-    let cat: Vec<Value> = catalog.iter().filter(|c| keep.iter().any(|b| b["id"] == c["backend_id"])).cloned().collect();
-    if keep.len() == backends.len() && cat.len() == catalog.len() {
+    let (models, profiles) = (arr(&doc["models"]), arr(&doc["profiles"]));
+    let keep: Vec<Value> = models.iter().filter(|b| !gone(b)).cloned().collect();
+    let left: Vec<Value> = profiles.iter().filter(|c| keep.iter().any(|b| b["id"] == c["model_id"])).cloned().collect();
+    if keep.len() == models.len() && left.len() == profiles.len() {
         return false;
     }
-    if !cat.iter().any(|c| c["id"] == doc["default_catalog_id"]) {
-        doc["default_catalog_id"] = cat.first().map_or(Value::Null, |c| c["id"].clone());
+    if !left.iter().any(|c| c["id"] == doc["default_profile_id"]) {
+        doc["default_profile_id"] = left.first().map_or(Value::Null, |c| c["id"].clone());
     }
-    doc["backends"] = json!(keep);
-    doc["catalog"] = json!(cat);
+    doc["models"] = json!(keep);
+    doc["profiles"] = json!(left);
     true
 }
 
@@ -216,7 +242,19 @@ mod tests {
     use super::*;
 
     fn fetched(kv: Option<u64>, context: Option<u64>, weights: u64) -> Fetched {
-        Fetched { name: "M".into(), model: None, settings: json!({}), efforts: vec!["off", "on"], template: true, tools: true, kv, context, weights, bytes: weights }
+        Fetched {
+            name: "M".into(),
+            model: None,
+            settings: json!({}),
+            efforts: vec!["off", "on"],
+            template: true,
+            tools: true,
+            vision: false,
+            kv,
+            context,
+            weights,
+            bytes: weights,
+        }
     }
 
     #[test]
@@ -229,23 +267,25 @@ mod tests {
     }
 
     #[test]
-    fn efforts_are_valid() {
+    fn first_profile_is_valid() {
+        let empty = crate::config::parse(&json!({"schema": 2, "models": [], "profiles": []})).unwrap();
+        let levels = thinking(&fetched(None, None, 1));
         for c in [4096u64, 8192, 65536] {
-            for e in efforts(&fetched(None, None, 1), c) {
-                let n = |k: &str| e[k].as_u64().unwrap();
-                assert!(n("max_output_tokens") < c && n("compact_at") + n("max_output_tokens") <= c && n("compact_at") > 0);
-            }
+            let p = new_profile(&empty, "m", "M", &levels, c);
+            let n = |k: &str| p[k].as_u64().unwrap();
+            assert!(n("max_output_tokens") < c && n("compact_at") + n("max_output_tokens") <= c && n("compact_at") > 0);
+            assert_eq!((&p["thinking"], &p["default_thinking"]), (&json!(["off", "on"]), &json!("on")));
         }
     }
 
     #[test]
     fn dropping_keeps_references_valid() {
-        let mut d = json!({"schema": 1, "default_catalog_id": "a", "backends": [{"id": "x", "adapter": "openai"}, {"id": "y", "adapter": "llama_cpp"}],
-            "catalog": [{"id": "a", "backend_id": "x"}, {"id": "b", "backend_id": "y"}]});
-        assert!(drop_backends(&mut d, |b| b["adapter"] == "openai"));
-        assert_eq!((d["default_catalog_id"].as_str(), d["catalog"].as_array().unwrap().len()), (Some("b"), 1));
-        assert!(!drop_backends(&mut d, |b| b["adapter"] == "openai"));
-        assert!(drop_backends(&mut d, |_| true));
-        assert!(d["default_catalog_id"].is_null());
+        let mut d = json!({"schema": 2, "default_profile_id": "a", "models": [{"id": "x", "engine": "openai"}, {"id": "y", "engine": "llama_cpp"}],
+            "profiles": [{"id": "a", "model_id": "x"}, {"id": "b", "model_id": "y"}]});
+        assert!(drop_models(&mut d, |b| b["engine"] == "openai"));
+        assert_eq!((d["default_profile_id"].as_str(), d["profiles"].as_array().unwrap().len()), (Some("b"), 1));
+        assert!(!drop_models(&mut d, |b| b["engine"] == "openai"));
+        assert!(drop_models(&mut d, |_| true));
+        assert!(d["default_profile_id"].is_null());
     }
 }

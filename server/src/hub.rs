@@ -1,4 +1,4 @@
-//! 모델 제공자. Hugging Face 하나로 고정하고, 엔진이 실행할 수 있는 것만 찾아 준다.
+//! 모델 배포처. Hugging Face 와 ModelScope 로 고정하고, 이 서버에서 실행할 수 있는 것만 찾아 준다.
 //! halogen 은 공식 저장소의 정해진 파일만, SnowLLM 은 설치된 패키지에 든 레시피만 지원한다.
 use crate::app::App;
 use crate::engine;
@@ -15,6 +15,11 @@ const GIB: u64 = 1 << 30;
 pub fn env(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
+/// 배포처 (id, 이름)
+pub const SOURCES: [(&str, &str); 2] = [("huggingface", "Hugging Face"), ("modelscope", "ModelScope")];
+fn ms() -> String {
+    env("TETHER_MS_URL").unwrap_or_else(|| "https://www.modelscope.cn".into())
+}
 fn base() -> String {
     env("TETHER_HF_URL").unwrap_or_else(|| "https://huggingface.co".into())
 }
@@ -22,11 +27,7 @@ fn base() -> String {
 // ---------------------------------------------------------------- HTTP
 
 pub fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent("tether")
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()?)
+    Ok(reqwest::Client::builder().user_agent("tether").connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build()?)
 }
 
 /// 사용자에게 보일 실패 이유. 주소의 서명 등 불필요한 것을 싣지 않는다.
@@ -72,7 +73,12 @@ pub fn need_space(dir: &Path, bytes: u64) -> anyhow::Result<()> {
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0 {
         let free = s.f_bavail as u64 * s.f_frsize as u64;
-        anyhow::ensure!(free > bytes + GIB, "디스크 공간이 부족합니다 (필요 {:.1} GiB, 남음 {:.1} GiB)", (bytes + GIB) as f64 / GIB as f64, free as f64 / GIB as f64);
+        anyhow::ensure!(
+            free > bytes + GIB,
+            "디스크 공간이 부족합니다 (필요 {:.1} GiB, 남음 {:.1} GiB)",
+            (bytes + GIB) as f64 / GIB as f64,
+            free as f64 / GIB as f64
+        );
     }
     Ok(())
 }
@@ -187,7 +193,7 @@ async fn fetch(http: &reqwest::Client, ctx: &Ctx, f: &File, part: &Path, before:
     res
 }
 
-fn sha256(p: &Path, c: &tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
+pub fn sha256(p: &Path, c: &tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(p)?;
     let mut h = ring::digest::Context::new(&ring::digest::SHA256);
@@ -209,7 +215,7 @@ pub async fn budget() -> (u64, u64) {
     let (total, avail) = crate::sys::memory();
     let g = crate::sys::gpus().await;
     let sum = |k: &str| g.iter().filter_map(|x| x[k].as_u64()).sum::<u64>();
-    let (vram, used) = (sum("total"), sum("used"));
+    let (vram, used) = (sum("total"), sum("used")); // 내장 GPU 의 전용 메모리는 작아서 아래에서 시스템 쪽이 이긴다
     (vram.saturating_sub(used).max(avail.unwrap_or(0) / 10 * 9), vram.max(total.unwrap_or(0) / 100 * 85))
 }
 fn fit(bytes: u64, b: (u64, u64)) -> &'static str {
@@ -285,33 +291,196 @@ fn matches(q: &str, hay: &str) -> bool {
     q.to_lowercase().split_whitespace().all(|w| h.contains(w))
 }
 
+/// 엔진이 지원하는 모델을 모든 배포처에서 찾는다. 이 서버의 메모리로는 안 되는 것은 뺀다.
 pub async fn search(app: &App, engine: &str, q: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
-    match engine {
-        "llama_cpp" => search_gguf(app, q, cursor).await,
-        "halogen" => Ok(json!({"next_cursor": null, "items": HGN.iter().filter(|h| matches(q, &format!("{} {}", h.repo, h.name))).map(|h| json!({
-            "id": h.repo, "name": format!("{} ({})", h.name, h.label), "author": "peonist-ai", "official": true, "tools": true,
-        })).collect::<Vec<_>>()})),
+    let b = budget().await;
+    let fixed = |items: Vec<Value>| json!({"items": items, "next_cursor": null, "warnings": []});
+    Ok(match engine {
+        "llama_cpp" => return search_gguf(app, q, cursor, b).await,
+        "halogen" => fixed(
+            HGN.iter()
+                .filter(|h| matches(q, &format!("{} {}", h.repo, h.name)))
+                .map(|h| {
+                    json!({
+                        "id": h.repo, "name": format!("{} ({})", h.name, h.label), "author": "peonist-ai", "official": true, "tools": true, "source": "huggingface",
+                    })
+                })
+                .collect(),
+        ),
+        "sdcpp" => fixed(
+            crate::media::PRESETS
+                .iter()
+                .filter(|p| matches(q, &format!("{} {}", p.repo, p.name)))
+                .map(|p| {
+                    json!({
+                        "id": p.repo, "name": p.name, "author": p.repo.split('/').next(), "official": true, "tools": null, "source": "huggingface",
+                        "kinds": kinds(p),
+                    })
+                })
+                .collect(),
+        ),
+        "flm" => fixed(
+            flm_models(app)?
+                .into_iter()
+                .filter(|m| matches(q, &format!("{} {}", m.tag, m.repo)) && fit(m.memory, b) != "no")
+                .map(|m| {
+                    json!({
+                        "id": m.repo, "name": m.tag, "author": m.repo.split('/').next(), "official": true, "tools": true, "source": "huggingface", "fit": fit(m.memory, b),
+                    })
+                })
+                .collect(),
+        ),
         "snowllm" => {
             let mut items: Vec<Value> = vec![];
             for r in recipes(app).await? {
                 let m = r["model"].as_str().unwrap_or("");
-                if matches(q, &format!("{m} {}", r["family"].as_str().unwrap_or(""))) && !items.iter().any(|i| i["id"] == m) {
-                    items.push(json!({"id": m, "name": m, "author": r["repo"].as_str().and_then(|x| x.split('/').next()), "official": true, "tools": true}));
+                let small = fit(r["bytes"].as_u64().unwrap_or(0), b) != "no";
+                if small && matches(q, &format!("{m} {}", r["family"].as_str().unwrap_or(""))) && !items.iter().any(|i| i["id"] == m) {
+                    items.push(
+                        json!({"id": m, "name": m, "author": r["repo"].as_str().and_then(|x| x.split('/').next()), "official": true, "tools": true, "source": "huggingface"}),
+                    );
                 }
             }
-            Ok(json!({"items": items, "next_cursor": null}))
+            fixed(items)
         }
         _ => anyhow::bail!("없는 엔진입니다"),
+    })
+}
+fn kinds(p: &crate::media::Preset) -> Vec<&'static str> {
+    [(p.image, "image"), (p.edit, "edit"), (p.video, "video")].into_iter().filter(|x| x.0).map(|x| x.1).collect()
+}
+
+/// 이름에 적힌 가중치 수 (35B, 8x7B, 270M). 배포처의 값은 파일을 잘못 더해 틀릴 때가 있어 이름을 먼저 믿는다
+fn named_size(name: &str) -> Option<u64> {
+    name.split(|c: char| !c.is_ascii_alphanumeric() && c != '.').find_map(|t| {
+        let t = t.to_ascii_lowercase();
+        let (n, unit) = t.strip_suffix('b').map(|n| (n, 1e9)).or_else(|| t.strip_suffix('m').map(|n| (n, 1e6)))?;
+        let (times, n) = n.split_once('x').unwrap_or(("1", n));
+        let digits = |s: &str| s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_digit() || c == '.');
+        (digits(times) && digits(n)).then(|| Some((times.parse::<f64>().ok()? * n.parse::<f64>().ok()? * unit) as u64))?
+    })
+}
+
+/// 가중치 수로 어림한 크기. 가장 작은 양자화도 안 들어가면 "no", 흔한 4비트가 안 들어가면 "tight"
+fn rough(params: Option<u64>, b: (u64, u64)) -> Option<&'static str> {
+    let n = params.filter(|n| *n > 0)?;
+    Some(match (fit(n / 10 * 3, b), fit(n / 100 * 58, b)) {
+        ("no", _) => "no",
+        (_, "no") => "tight",
+        (_, f) => f,
+    })
+}
+
+async fn search_gguf(app: &App, q: &str, cursor: Option<&str>, b: (u64, u64)) -> anyhow::Result<Value> {
+    // 커서는 배포처마다 따로 나아간다. 빈 값은 더 없다는 뜻이다
+    let cur: Option<Value> = cursor.map(serde_json::from_str).transpose().map_err(|_| anyhow::anyhow!("cursor 가 잘못됐습니다"))?;
+    let at = |k: &str| cur.as_ref().map(|c| c[k].as_str().map(String::from));
+    let (h, m) = (at("h"), at("m"));
+    let hf = async {
+        match h {
+            Some(None) => Ok((vec![], None)),
+            c => search_hf(app, q, c.flatten().as_deref()).await,
+        }
+    };
+    let msc = async {
+        match m {
+            Some(None) => Ok((vec![], None)),
+            c => search_ms(q, c.flatten().as_deref()).await,
+        }
+    };
+    let (x, y) = tokio::join!(hf, msc);
+    let mut warnings = vec![];
+    if let (Err(e), Err(_)) = (&x, &y) {
+        anyhow::bail!("{}", why(e));
     }
+    let mut part = |r: anyhow::Result<(Vec<Value>, Option<String>)>, i: usize| {
+        r.unwrap_or_else(|e| {
+            warnings.push(json!(format!("{} 에서 찾지 못했습니다: {}", SOURCES[i].1, why(&e))));
+            (vec![], None)
+        })
+    };
+    let ((a, na), (c, nc)) = (part(x, 0), part(y, 1));
+    let mut items: Vec<Value> = vec![];
+    let (mut a, mut c) = (a.into_iter(), c.into_iter());
+    loop {
+        // 두 배포처를 번갈아 섞고, 같은 저장소는 먼저 나온 쪽만 보인다
+        let two = [a.next(), c.next()];
+        if two.iter().all(Option::is_none) {
+            break;
+        }
+        for mut v in two.into_iter().flatten() {
+            if let Some(n) = named_size(v["name"].as_str().unwrap_or("")) {
+                v["params"] = json!(n);
+            }
+            let f = rough(v["params"].as_u64(), b);
+            let id = v["id"].as_str().unwrap_or("").to_lowercase();
+            if f != Some("no") && !items.iter().any(|i| i["id"].as_str().is_some_and(|x| x.to_lowercase() == id)) {
+                v["fit"] = json!(f);
+                items.push(v);
+            }
+        }
+    }
+    let next = (na.is_some() || nc.is_some()).then(|| json!({"h": na, "m": nc}).to_string());
+    Ok(json!({"items": items, "next_cursor": next, "warnings": warnings}))
+}
+
+async fn search_ms(q: &str, cursor: Option<&str>) -> anyhow::Result<(Vec<Value>, Option<String>)> {
+    const SIZE: u64 = 20;
+    let page: u64 = cursor.and_then(|c| c.parse().ok()).unwrap_or(1);
+    let mut u = reqwest::Url::parse(&format!("{}/openapi/v1/models", ms()))?;
+    u.query_pairs_mut()
+        .append_pair("filter.library", "gguf")
+        .append_pair("sort", "downloads")
+        .append_pair("search", q.trim())
+        .append_pair("page_size", &SIZE.to_string())
+        .append_pair("page_number", &page.to_string());
+    let v = json(&client()?, u.as_str(), None).await?;
+    let list = v["data"]["models"].as_array().ok_or_else(|| anyhow::anyhow!("응답을 읽을 수 없습니다"))?;
+    let items = list
+        .iter()
+        .filter(|m| {
+            let t = m["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let gguf = m["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == "library:gguf"));
+            gguf && m["private"] != true
+                && (t.is_empty() || t.iter().any(|x| matches!(x.as_str(), Some("text-generation" | "image-text-to-text" | "any-to-any"))))
+        })
+        .filter_map(|m| {
+            let id = m["id"].as_str().filter(|i| valid_repo(i))?;
+            let (author, name) = id.split_once('/')?;
+            Some(json!({"id": id, "name": name, "author": author, "downloads": m["downloads"], "likes": m["likes"], "updated_at": m["last_modified"],
+                        "gated": gated(m), "official": false, "tools": null, "source": "modelscope", "params": m["params"]}))
+        })
+        .collect();
+    Ok((items, (list.len() as u64 == SIZE).then(|| (page + 1).to_string())))
 }
 
 /// 대화에 쓸 수 없는 GGUF (임베딩, 음성, 그림 등)
 const NOT_CHAT: [&str; 22] = [
-    "bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "modern-bert", "neo-bert", "eurobert", "gemma-embedding", "t5", "t5encoder",
-    "clip", "whisper", "wavtokenizer-dec", "flux", "sd1", "sd3", "sdxl", "wan", "qwen_image", "ltxv", "lumina2",
+    "bert",
+    "nomic-bert",
+    "nomic-bert-moe",
+    "jina-bert-v2",
+    "jina-bert-v3",
+    "modern-bert",
+    "neo-bert",
+    "eurobert",
+    "gemma-embedding",
+    "t5",
+    "t5encoder",
+    "clip",
+    "whisper",
+    "wavtokenizer-dec",
+    "flux",
+    "sd1",
+    "sd3",
+    "sdxl",
+    "wan",
+    "qwen_image",
+    "ltxv",
+    "lumina2",
 ];
 
-async fn search_gguf(app: &App, q: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
+async fn search_hf(app: &App, q: &str, cursor: Option<&str>) -> anyhow::Result<(Vec<Value>, Option<String>)> {
     let mut u = reqwest::Url::parse(&format!("{}/api/models", base()))?;
     {
         let mut p = u.query_pairs_mut();
@@ -342,10 +511,10 @@ async fn search_gguf(app: &App, q: &str, cursor: Option<&str>) -> anyhow::Result
             let id = m["id"].as_str().unwrap_or("");
             let (author, name) = id.split_once('/').unwrap_or(("", id));
             json!({"id": id, "name": name, "author": author, "downloads": m["downloads"], "likes": m["likes"], "updated_at": m["lastModified"],
-                   "gated": gated(m), "official": false, "tools": m["gguf"]["chat_template"].as_str().map(|t| t.contains("tools"))})
+                   "gated": gated(m), "official": false, "source": "huggingface", "params": m["gguf"]["total"], "tools": m["gguf"]["chat_template"].as_str().map(|t| t.contains("tools"))})
         })
         .collect();
-    Ok(json!({"items": items, "next_cursor": next}))
+    Ok((items, next))
 }
 
 fn gated(m: &Value) -> bool {
@@ -374,6 +543,8 @@ pub struct Remote {
     pub sha256: Option<String>,
 }
 struct Repo {
+    source: &'static str,
+    /// 내려받을 판 (커밋 또는 브랜치)
     sha: String,
     license: Option<String>,
     gated: bool,
@@ -382,12 +553,17 @@ struct Repo {
     files: Vec<Remote>,
 }
 
-async fn repo(app: &App, id: &str) -> anyhow::Result<Repo> {
+async fn repo(app: &App, source: &str, id: &str, rev: Option<&str>) -> anyhow::Result<Repo> {
     anyhow::ensure!(valid_repo(id), "모델 저장소 이름이 올바르지 않습니다");
-    let v = json(&client()?, &format!("{}/api/models/{id}?blobs=true", base()), app.secrets.get(TOKEN).as_deref()).await?;
+    if source == "modelscope" {
+        return repo_ms(id).await;
+    }
+    let rev = rev.map(|r| format!("/revision/{r}")).unwrap_or_default();
+    let v = json(&client()?, &format!("{}/api/models/{id}{rev}?blobs=true", base()), app.secrets.get(TOKEN).as_deref()).await?;
     let sha = v["sha"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()), "저장소 정보를 읽을 수 없습니다");
     Ok(Repo {
+        source: "huggingface",
         sha,
         license: v["cardData"]["license"].as_str().map(String::from),
         gated: gated(&v),
@@ -403,6 +579,103 @@ async fn repo(app: &App, id: &str) -> anyhow::Result<Repo> {
             })
             .collect(),
     })
+}
+
+async fn repo_ms(id: &str) -> anyhow::Result<Repo> {
+    let http = client()?;
+    let v = json(&http, &format!("{}/api/v1/models/{id}/repo/files?Recursive=true&Revision=master", ms()), None).await?;
+    let files: Vec<Remote> = v["Data"]["Files"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("저장소 정보를 읽을 수 없습니다"))?
+        .iter()
+        .filter(|f| f["Type"] == "blob")
+        .filter_map(|f| {
+            let path = f["Path"].as_str().filter(|p| valid_path(p))?.to_string();
+            // 판을 고정할 수 없으므로 해시가 있는 것만 받는다
+            Some(Remote { path, size: f["Size"].as_u64()?, sha256: Some(f["Sha256"].as_str().filter(|s| s.len() == 64)?.to_string()) })
+        })
+        .collect();
+    let d = json(&http, &format!("{}/api/v1/models/{id}", ms()), None).await.unwrap_or(Value::Null);
+    let g = &d["Data"]["ModelInfos"]["gguf"];
+    Ok(Repo {
+        source: "modelscope",
+        sha: "master".into(),
+        license: d["Data"]["License"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        gated: false,
+        template: g["chat_template"].as_str().unwrap_or("").into(),
+        context: g["context_length"].as_u64(),
+        files,
+    })
+}
+
+fn remote_file(r: &Repo, id: &str, f: &Remote, to: &Path) -> anyhow::Result<File> {
+    let mut u = reqwest::Url::parse(&if r.source == "modelscope" { ms() } else { base() })?;
+    {
+        let mut p = u.path_segments_mut().map_err(|_| anyhow::anyhow!("주소 오류"))?;
+        p.pop_if_empty();
+        if r.source == "modelscope" {
+            p.push("models");
+        }
+        p.extend(id.split('/')).extend(["resolve", &r.sha]).extend(f.path.split('/'));
+    }
+    Ok(File { url: u.into(), path: to.join(&f.path), size: f.size, sha256: f.sha256.clone() })
+}
+fn page(source: &str, id: &str) -> String {
+    if source == "modelscope" {
+        format!("https://www.modelscope.cn/models/{id}")
+    } else {
+        format!("https://huggingface.co/{id}")
+    }
+}
+
+// ---------------------------------------------------------------- FastFlowLM
+
+struct Flm {
+    tag: String,
+    repo: String,
+    rev: Option<String>,
+    dir: String,
+    files: Vec<String>,
+    memory: u64,
+    context: u64,
+    think: bool,
+}
+
+/// 설치된 FastFlowLM 이 지원하는 모델 중 도구를 쓸 수 있는 것
+fn flm_models(app: &App) -> anyhow::Result<Vec<Flm>> {
+    anyhow::ensure!(engine::installed(&app.paths, "flm").is_some(), "FastFlowLM 은 엔진을 먼저 설치해야 지원 모델을 볼 수 있습니다");
+    let v: Value = serde_json::from_slice(&std::fs::read(engine::dir(&app.paths, "flm").join("current/model_list.json"))?)?;
+    Ok(parse_flm(&v))
+}
+fn parse_flm(v: &Value) -> Vec<Flm> {
+    let mut out = vec![];
+    for (family, sizes) in v["models"].as_object().into_iter().flatten() {
+        for (size, m) in sizes.as_object().into_iter().flatten() {
+            let npu = m["supported_platforms"].as_array().is_some_and(|a| a.iter().any(|p| p == "aie2p"));
+            // 초안 모델만 든 항목은 본체가 따로 있어야 해서 뺀다
+            let whole = m["files"].as_array().is_some_and(|f| f.iter().any(|x| x == "tokenizer.json"));
+            let url = m["url"].as_str().and_then(|u| u.strip_prefix("https://huggingface.co/"));
+            let (Some(url), Some(dir), true) = (url, m["name"].as_str(), npu && whole && m["tools"] == true) else {
+                continue;
+            };
+            let (repo, rev) = url.split_once("/resolve/").map_or((url, None), |(a, b)| (a, Some(b.trim_matches('/').to_string())));
+            let ok = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b));
+            if !valid_repo(repo) || !rev.iter().all(|r| ok(r)) || !valid_path(dir) || dir.contains('/') || !ok(family) || !ok(size) {
+                continue;
+            }
+            out.push(Flm {
+                tag: format!("{family}:{size}"),
+                repo: repo.into(),
+                rev,
+                dir: dir.into(),
+                files: m["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().filter(|p| valid_path(p)).map(String::from)).collect(),
+                memory: (m["footprint"].as_f64().unwrap_or(0.0) * 1e9) as u64,
+                context: m["default_context_length"].as_u64().unwrap_or(32768),
+                think: m["details"]["think"] == true,
+            });
+        }
+    }
+    out
 }
 
 /// 같은 양자화의 조각을 묶는다. (id, 이름, 파일들)
@@ -438,15 +711,17 @@ fn group(files: &[Remote]) -> Vec<(String, String, Vec<&Remote>)> {
 
 const PREFER: [&str; 9] = ["Q4_K_M", "UD-Q4_K_M", "UD-Q4_K_XL", "Q4_K_XL", "Q4_K_S", "UD-Q4_K_S", "Q4_0", "Q5_K_M", "Q8_0"];
 
-pub async fn variants(app: &App, engine: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow::Result<Value> {
     let b = budget().await;
-    let have: Vec<(String, String)> = crate::models::manifests(&app.paths).into_iter().map(|m| (m["id"].as_str().unwrap_or("").into(), m["variant"].as_str().unwrap_or("").into())).collect();
-    let var = |vid: &str, label: &str, bytes: u64, memory: u64| {
-        json!({"id": vid, "label": label, "bytes": bytes, "fit": fit(memory, b), "installed": have.contains(&(id.into(), vid.into())), "recommended": false})
-    };
+    let have: Vec<(String, String)> = crate::models::manifests(&app.paths)
+        .into_iter()
+        .filter(|m| m["engine"] == engine)
+        .map(|m| (m["id"].as_str().unwrap_or("").into(), m["variant"].as_str().unwrap_or("").into()))
+        .collect();
+    let var = |vid: &str, label: &str, bytes: u64, memory: u64| json!({"id": vid, "label": label, "bytes": bytes, "fit": fit(memory, b), "installed": have.contains(&(id.into(), vid.into())), "recommended": false});
     let (mut list, meta) = match engine {
         "llama_cpp" => {
-            let r = repo(app, id).await?;
+            let r = repo(app, source, id, None).await?;
             let l: Vec<Value> = group(&r.files)
                 .iter()
                 .map(|(vid, label, f)| {
@@ -455,15 +730,40 @@ pub async fn variants(app: &App, engine: &str, id: &str) -> anyhow::Result<Value
                 })
                 .collect();
             let t = (!r.template.is_empty()).then(|| r.template.contains("tools"));
-            (l, json!({"url": format!("https://huggingface.co/{id}"), "license": r.license, "gated": r.gated, "context": r.context, "tools": t}))
+            (l, json!({"url": page(source, id), "license": r.license, "gated": r.gated, "context": r.context, "tools": t, "vision": projector(&r).is_some()}))
         }
         "halogen" => {
             let h = HGN.iter().find(|h| h.repo == id).ok_or_else(|| anyhow::anyhow!("halogen 이 지원하지 않는 모델입니다"))?;
-            let r = repo(app, id).await?;
+            let r = repo(app, source, id, None).await?;
             let f = hgn_files(h, &r)?;
             let n: u64 = f.iter().map(|x| x.size).sum();
             let ram = f.iter().filter(|x| x.path != h.on_disk).map(|x| x.size).sum::<u64>() + 6 * GIB;
-            (vec![var(h.checkpoint, h.label, n, ram)], json!({"url": format!("https://huggingface.co/{id}"), "license": r.license, "gated": r.gated, "context": 262_144, "tools": true}))
+            (
+                vec![var(h.checkpoint, h.label, n, ram)],
+                json!({"url": format!("https://huggingface.co/{id}"), "license": r.license, "gated": r.gated, "context": 262_144, "tools": true}),
+            )
+        }
+        "sdcpp" => {
+            let p = crate::media::find(id).ok_or_else(|| anyhow::anyhow!("지원하지 않는 이미지·영상 모델입니다"))?;
+            let mut l = vec![];
+            for (v, _) in p.variants {
+                let n = media_files(app, p, v, Path::new("")).await?.iter().map(|f| f.size).sum();
+                l.push(var(v, v, n, n));
+            }
+            (l, json!({"url": page("huggingface", id), "license": p.license, "gated": false, "context": null, "tools": null, "kinds": kinds(p)}))
+        }
+        "flm" => {
+            let all = flm_models(app)?;
+            let mut l = vec![];
+            for m in all.iter().filter(|m| m.repo == id) {
+                let r = repo(app, "huggingface", id, m.rev.as_deref()).await?;
+                let n = flm_files(m, &r)?.iter().map(|f| f.size).sum();
+                l.push(var(&m.tag, &m.tag, n, m.memory));
+            }
+            (
+                l,
+                json!({"url": page("huggingface", id), "license": null, "gated": false, "context": all.iter().find(|m| m.repo == id).map(|m| m.context), "tools": true}),
+            )
         }
         "snowllm" => {
             let l: Vec<Value> = recipes(app)
@@ -490,11 +790,39 @@ pub async fn variants(app: &App, engine: &str, id: &str) -> anyhow::Result<Value
     if let Some(i) = best {
         list[i]["recommended"] = json!(true);
     }
-    let mut out = json!({"engine": engine, "id": id, "variants": list});
+    // 실행할 수 없는 크기는 보이지 않는다
+    let hidden = list.iter().filter(|v| v["fit"] == "no").count();
+    list.retain(|v| v["fit"] != "no");
+    anyhow::ensure!(!list.is_empty(), "이 서버의 메모리로 실행할 수 있는 크기가 없습니다");
+    let mut out = json!({"engine": engine, "source": source, "id": id, "variants": list, "hidden": hidden});
     for (k, v) in meta.as_object().into_iter().flatten() {
         out[k.as_str()] = v.clone();
     }
     Ok(out)
+}
+
+fn flm_files<'a>(m: &Flm, r: &'a Repo) -> anyhow::Result<Vec<&'a Remote>> {
+    m.files.iter().map(|n| r.files.iter().find(|f| f.path == *n).ok_or_else(|| anyhow::anyhow!("저장소에 필요한 파일이 없습니다: {n}"))).collect()
+}
+
+async fn media_files(app: &App, p: &crate::media::Preset, variant: &str, to: &Path) -> anyhow::Result<Vec<File>> {
+    let main = p.variants.iter().find(|v| v.0 == variant).ok_or_else(|| anyhow::anyhow!("없는 종류입니다"))?.1;
+    let want: Vec<(&str, &str)> = std::iter::once((p.repo, main)).chain(p.parts.iter().map(|x| (x.0, x.1))).collect();
+    let repos = futures_util::future::join_all(want.iter().map(|(id, _)| repo(app, "huggingface", id, None))).await;
+    want.iter()
+        .zip(repos)
+        .map(|((id, n), r)| {
+            let r = r?;
+            let f = r.files.iter().find(|f| f.path == *n).ok_or_else(|| anyhow::anyhow!("저장소에 필요한 파일이 없습니다: {n}"))?;
+            remote_file(&r, id, f, to)
+        })
+        .collect()
+}
+
+/// 그림을 읽는 모델이면 함께 받을 그림 변환기. 정밀도는 F16 이면 충분하다
+fn projector(r: &Repo) -> Option<&Remote> {
+    let all: Vec<&Remote> = r.files.iter().filter(|f| f.path.to_lowercase().ends_with(".gguf") && f.path.to_lowercase().contains("mmproj")).collect();
+    ["-f16", "_f16", "bf16", "q8_0"].iter().find_map(|k| all.iter().find(|f| f.path.to_lowercase().contains(k))).or(all.first()).copied()
 }
 
 fn hgn_files<'a>(h: &Hgn, r: &'a Repo) -> anyhow::Result<Vec<&'a Remote>> {
@@ -520,7 +848,15 @@ async fn recipes(app: &App) -> anyhow::Result<Vec<Value>> {
 fn best_recipes(all: Vec<Value>) -> Vec<Value> {
     let rank = |r: &Value| {
         let s = r["spec"].as_str().unwrap_or("").to_lowercase();
-        let kind = if s.contains("adaptive") { 4 } else if s.contains("dspark") { 3 } else if s.contains("mtp") { 2 } else { u8::from(s.is_empty() || s == "none") };
+        let kind = if s.contains("adaptive") {
+            4
+        } else if s.contains("dspark") {
+            3
+        } else if s.contains("mtp") {
+            2
+        } else {
+            u8::from(s.is_empty() || s == "none")
+        };
         // 새 이름(콜론)을 쓰는 쪽을 우선한다
         (kind, r["id"].as_str().unwrap_or("").contains(':'))
     };
@@ -550,6 +886,7 @@ pub struct Fetched {
     pub efforts: Vec<&'static str>,
     pub template: bool,
     pub tools: bool,
+    pub vision: bool,
     /// 컨텍스트 한 칸의 크기와 모델이 지원하는 최대
     pub kv: Option<u64>,
     pub context: Option<u64>,
@@ -557,35 +894,65 @@ pub struct Fetched {
     pub bytes: u64,
 }
 
-pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, id: &str, variant: &str, dir: &Path) -> anyhow::Result<Fetched> {
+pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, source: &str, id: &str, variant: &str, dir: &Path) -> anyhow::Result<Fetched> {
     let token = app.secrets.get(TOKEN);
-    let http = client()?;
     if engine == "snowllm" {
         return fetch_snow(app, ctx, id, variant, dir, token).await;
     }
-    let r = repo(app, id).await?;
     let short = id.rsplit('/').next().unwrap_or(id);
+    let d = dir.to_string_lossy();
+    if engine == "sdcpp" {
+        let p = crate::media::find(id).ok_or_else(|| anyhow::anyhow!("지원하지 않는 이미지·영상 모델입니다"))?;
+        let bytes = get_all(app, ctx, short, &media_files(app, p, variant, dir).await?, dir, token.as_deref()).await?;
+        let file = p.variants.iter().find(|v| v.0 == variant).map_or("", |v| v.1);
+        return Ok(Fetched {
+            name: format!("{} {variant}", p.name),
+            model: Some(p.repo.into()),
+            settings: json!({"model_dir": d, "checkpoint": file}),
+            efforts: vec![],
+            template: false,
+            tools: false,
+            vision: false,
+            kv: None,
+            context: None,
+            weights: bytes,
+            bytes,
+        });
+    }
+    if engine == "flm" {
+        let m = flm_models(app)?
+            .into_iter()
+            .find(|m| m.tag == variant && m.repo == id)
+            .ok_or_else(|| anyhow::anyhow!("설치된 FastFlowLM 이 지원하지 않는 모델입니다"))?;
+        let r = repo(app, "huggingface", id, m.rev.as_deref()).await?;
+        let to = dir.join("models").join(&m.dir);
+        let files = flm_files(&m, &r)?.into_iter().map(|f| remote_file(&r, id, f, &to)).collect::<anyhow::Result<Vec<_>>>()?;
+        let bytes = get_all(app, ctx, short, &files, dir, token.as_deref()).await?;
+        return Ok(Fetched {
+            name: format!("{} NPU", m.tag),
+            model: Some(m.tag.clone()),
+            settings: json!({"model_dir": d, "tag": m.tag}),
+            efforts: if m.think { vec!["off", "on"] } else { vec![] },
+            template: true,
+            tools: true,
+            vision: false,
+            kv: None,
+            context: Some(m.context),
+            weights: m.memory.max(bytes),
+            bytes,
+        });
+    }
+    let r = repo(app, source, id, None).await?;
     let h = HGN.iter().find(|h| h.repo == id && engine == "halogen");
-    let files: Vec<&Remote> = match (engine, h) {
+    let mut files: Vec<&Remote> = match (engine, h) {
         ("halogen", Some(h)) => hgn_files(h, &r)?,
         ("llama_cpp", _) => group(&r.files).into_iter().find(|g| g.0 == variant).ok_or_else(|| anyhow::anyhow!("저장소에서 파일을 찾을 수 없습니다"))?.2,
         _ => anyhow::bail!("이 엔진이 지원하지 않는 모델입니다"),
     };
-    let todo: Vec<File> = files
-        .iter()
-        .map(|f| {
-            let mut u = reqwest::Url::parse(&base())?;
-            u.path_segments_mut().map_err(|_| anyhow::anyhow!("주소 오류"))?.pop_if_empty().extend(id.split('/')).extend(["resolve", &r.sha]).extend(f.path.split('/'));
-            Ok(File { url: u.into(), path: dir.join(&f.path), size: f.size, sha256: f.sha256.clone() })
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let bytes: u64 = todo.iter().map(|f| f.size).sum();
-    let have: u64 = todo.iter().map(|f| std::fs::metadata(&f.path).or_else(|_| std::fs::metadata(format!("{}.part", f.path.display()))).map_or(0, |m| m.len().min(f.size))).sum();
-    std::fs::create_dir_all(dir)?;
-    need_space(dir, bytes - have)?;
-    ctx.step(format!("{short} 내려받기"));
-    download(&http, ctx, &todo, token.as_deref()).await?;
-    let d = dir.to_string_lossy();
+    let eye = projector(&r).filter(|_| engine == "llama_cpp");
+    files.extend(eye);
+    let todo = files.iter().map(|f| remote_file(&r, id, f, dir)).collect::<anyhow::Result<Vec<_>>>()?;
+    let bytes = get_all(app, ctx, short, &todo, dir, token.as_deref().filter(|_| source != "modelscope")).await?;
     Ok(match h {
         Some(h) => Fetched {
             name: format!("{} {}", h.name, h.label),
@@ -594,6 +961,7 @@ pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, id: &str, variant: 
             efforts: h.efforts.to_vec(),
             template: false,
             tools: true,
+            vision: false,
             kv: Some(h.kv_kib * 1024),
             context: Some(262_144),
             weights: files.iter().filter(|f| f.path != h.on_disk).map(|f| f.size).sum::<u64>() + 6 * GIB,
@@ -601,13 +969,18 @@ pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, id: &str, variant: 
         },
         None => {
             let first = dir.join(&files[0].path);
-            let info = crate::gguf::info(&first).ok_or_else(|| anyhow::anyhow!("받은 GGUF 파일을 읽을 수 없습니다"))?;
-            let t = &r.template;
+            let info = crate::gguf::with_template(&first).ok_or_else(|| anyhow::anyhow!("받은 GGUF 파일을 읽을 수 없습니다"))?;
+            let t = if r.template.is_empty() { &info.template } else { &r.template };
             let label = group(&r.files).into_iter().find(|g| g.0 == variant).map(|g| g.1).unwrap_or_default();
             Fetched {
                 name: format!("{} {label}", short.trim_end_matches("-GGUF").trim_end_matches("-gguf")),
                 model: None,
-                settings: json!({"model_path": first.to_string_lossy()}),
+                settings: match eye {
+                    Some(e) => {
+                        json!({"model_path": first.to_string_lossy(), "mmproj": dir.join(&e.path).to_string_lossy()})
+                    }
+                    None => json!({"model_path": first.to_string_lossy()}),
+                },
                 efforts: match () {
                     _ if t.contains("enable_thinking") => vec!["off", "on"],
                     _ if t.contains("reasoning_effort") => vec!["low", "medium", "high"],
@@ -615,6 +988,7 @@ pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, id: &str, variant: 
                 },
                 template: true,
                 tools: t.is_empty() || t.contains("tools"),
+                vision: eye.is_some(),
                 kv: info.kv_per_token.map(|n| n * 4), // K 와 V, f16
                 context: info.context.or(r.context),
                 weights: bytes,
@@ -622,6 +996,22 @@ pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, id: &str, variant: 
             }
         }
     })
+}
+
+/// 이미 있는 파일은 재사용하고 나머지만 받는다. 전체 크기를 돌려준다.
+async fn get_all(app: &App, ctx: &Ctx, name: &str, files: &[File], dir: &Path, token: Option<&str>) -> anyhow::Result<u64> {
+    let bytes: u64 = files.iter().map(|f| f.size).sum();
+    std::fs::create_dir_all(dir)?;
+    crate::blobs::reuse(&app.paths, ctx, files).await?;
+    let have: u64 = files
+        .iter()
+        .map(|f| std::fs::metadata(&f.path).or_else(|_| std::fs::metadata(format!("{}.part", f.path.display()))).map_or(0, |m| m.len().min(f.size)))
+        .sum();
+    need_space(dir, bytes - have)?;
+    ctx.step(format!("{name} 내려받기"));
+    download(&client()?, ctx, files, token).await?;
+    crate::blobs::keep(&app.paths, files);
+    Ok(bytes)
 }
 
 async fn fetch_snow(app: &App, ctx: &Ctx, id: &str, variant: &str, dir: &Path, token: Option<String>) -> anyhow::Result<Fetched> {
@@ -671,6 +1061,7 @@ async fn fetch_snow(app: &App, ctx: &Ctx, id: &str, variant: &str, dir: &Path, t
         efforts: if id.starts_with("Qwen") { vec!["off", "on"] } else { vec![] },
         template: true,
         tools: true,
+        vision: false,
         // 레시피에는 기본값만 있고 상한이 없다. 실제 사용량은 모델마다 다르므로 넉넉히 잡는다
         kv: Some(200 << 10),
         context: None,
@@ -703,6 +1094,21 @@ mod tests {
     }
 
     #[test]
+    fn size_in_the_name() {
+        for (n, want) in [
+            ("Qwen4-35B-A3B-GGUF", Some(35_000_000_000)),
+            ("Qwen3.5-0.8B-GGUF", Some(800_000_000)),
+            ("Mixtral-8x7B-Instruct-v0.1-GGUF", Some(56_000_000_000)),
+            ("gemma-3-270m-it", Some(270_000_000)),
+            ("Gemma-4-E4B-it-GGUF", None),
+            ("Qwen3.8-Flash-Next-GGUF", None),
+            ("b-m-x-GGUF", None),
+        ] {
+            assert_eq!(named_size(n), want, "{n}");
+        }
+    }
+
+    #[test]
     fn groups_quants_and_skips_side_files() {
         let v = [
             f("README.md", 1),
@@ -716,7 +1122,10 @@ mod tests {
             f("M-DSpark-Q8_0.gguf", 5),
         ];
         let g = group(&v);
-        assert_eq!(g.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect::<Vec<_>>(), [("M-UD-Q4_K_XL", "UD-Q4_K_XL"), ("M-Q8_0", "Q8_0"), ("BF16/M-BF16", "BF16")]);
+        assert_eq!(
+            g.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect::<Vec<_>>(),
+            [("M-UD-Q4_K_XL", "UD-Q4_K_XL"), ("M-Q8_0", "Q8_0"), ("BF16/M-BF16", "BF16")]
+        );
         assert_eq!(g[2].2[0].path, "BF16/M-BF16-00001-of-00002.gguf");
         // 이름에 MTP 가 든 본체만 있는 저장소
         assert_eq!(group(&[f("X-MTP-Q4_0.gguf", 5), f("mmproj-X.gguf", 1)]).len(), 1);
@@ -738,7 +1147,13 @@ mod tests {
     #[test]
     fn one_recipe_per_precision() {
         let r = |id: &str, p: &str, spec: &str, bytes: u64| json!({"id": id, "model": "M", "precision": p, "spec": spec, "bytes": bytes});
-        let v = best_recipes(vec![r("m-old", "Q4", "MTP k=2", 9), r("m:q4", "Q4", "none", 9), r("m:q4:mtp-adaptive", "Q4", "mtp-adaptive", 9), r("m:q8", "Q8", "none", 9), r("m:0", "Q2", "none", 0)]);
+        let v = best_recipes(vec![
+            r("m-old", "Q4", "MTP k=2", 9),
+            r("m:q4", "Q4", "none", 9),
+            r("m:q4:mtp-adaptive", "Q4", "mtp-adaptive", 9),
+            r("m:q8", "Q8", "none", 9),
+            r("m:0", "Q2", "none", 0),
+        ]);
         assert_eq!(v.iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["m:q4:mtp-adaptive", "m:q8"]);
     }
 
