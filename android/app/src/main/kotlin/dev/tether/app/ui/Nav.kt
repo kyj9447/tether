@@ -1,7 +1,9 @@
 package dev.tether.app.ui
 
+import dev.tether.design.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.Saver
+import dev.tether.keys.KeysRoute
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -10,10 +12,8 @@ import kotlinx.serialization.json.Json
 sealed interface Screen {
     @Serializable data object EditConnection : Screen
     @Serializable data object Connections : Screen
-    @Serializable data class Keys(val pick: Boolean = false) : Screen
-    @Serializable data class NewKey(val pick: Boolean) : Screen
-    @Serializable data class ImportKey(val pick: Boolean) : Screen
-    @Serializable data class RegisterKey(val keyId: String, val pick: Boolean = false) : Screen
+    /** 키 관리. 안의 화면은 :keys 모듈이 정한다. */
+    @Serializable data class Keys(val route: KeysRoute = KeysRoute.List) : Screen
     @Serializable data class Setup(val reinstall: Boolean = false) : Screen
     @Serializable data object Home : Screen
     @Serializable data class NewChat(val projectId: String? = null) : Screen
@@ -46,8 +46,8 @@ class Navigator(initial: List<Screen>) {
     fun back() { if (stack.size > 1) stack = stack.dropLast(1) }
     fun replace(s: Screen) { stack = stack.dropLast(1) + s }
     fun reset(vararg s: Screen) { stack = s.toList() }
-    /** 가장 가까운 [T] 로 돌아간다. 없으면 한 칸만. */
-    inline fun <reified T : Screen> backTo() { popTo { it is T } }
+
+    /** 맞는 화면 가운데 가장 가까운 곳으로 돌아간다. 없으면 한 칸만. */
     fun popTo(match: (Screen) -> Boolean) {
         val i = stack.indexOfLast(match)
         if (i >= 0) stack = stack.take(i + 1) else back()

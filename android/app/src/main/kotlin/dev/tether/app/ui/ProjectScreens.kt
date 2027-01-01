@@ -1,5 +1,6 @@
 package dev.tether.app.ui
 
+import dev.tether.design.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -9,7 +10,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -33,17 +33,18 @@ fun EditProjectScreen(id: String?) {
     var name by remember(id) { mutableStateOf(old?.name.orEmpty()) }
     var path by remember(id) { mutableStateOf(old?.path.orEmpty()) }
     var createDir by remember { mutableStateOf(false) }
-    var policy by remember(id) { mutableStateOf(old?.approvalPolicy ?: "ask") }
+    // 연결을 끊어도 혼자 끝까지 진행하는 것이 기본이다. 위험은 바로 아래 안내로 알린다.
+    var policy by remember(id) { mutableStateOf(old?.approvalPolicy ?: "full") }
     var profile by remember(id) { mutableStateOf(old?.defaultProfileId) }
     var thinking by remember(id) { mutableStateOf(old?.defaultThinking) }
     var instructions by remember(id) { mutableStateOf(old?.instructions.orEmpty()) }
     var browse by remember { mutableStateOf(false) }; var remove by remember { mutableStateOf(false) }
     val doc = config?.document; val all = doc?.let(ConfigDoc::chat).orEmpty()
 
-    Page(if (old == null) "워크스페이스 추가" else old.name, actions = { if (old != null) IconButton({ remove = true }) { Icon(Ico.Delete, "삭제") } }) {
+    Page(if (old == null) "워크스페이스 추가" else old.name, actions = { if (old != null) IconBtn({ remove = true }) { Icon(Ico.Delete, "삭제") } }) {
         ConnBanner(active)
         if (old == null) {
-            Field("서버 폴더", path, { path = it }, placeholder = "/home/…", code = true, trailing = { IconButton({ browse = true }) { Icon(Ico.Folder, "폴더 고르기") } })
+            Field("서버 폴더", path, { path = it }, placeholder = "/home/…", code = true, trailing = { IconBtn({ browse = true }) { Icon(Ico.Folder, "폴더 고르기") } })
             SoftButton("폴더 고르기", { browse = true }, Modifier.fillMaxWidth(), Ico.Folder)
             Toggle("폴더가 없으면 만들기", createDir, { createDir = it })
         } else { Hint(old.path); old.git?.let { Hint("Git: ${it.branch ?: "분리된 HEAD"}" + if (it.dirty) ", 저장 안 된 변경 있음" else "") } }
@@ -83,26 +84,26 @@ fun PathPicker(start: String?, dirs: Boolean, onDismiss: () -> Unit, onPick: (St
         catch (e: Exception) { if (dir.value == null && path != null) path = null else dir.error = describe(e) } finally { dir.loading = false }
     }
     Dialog(onDismiss, DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Surface(Modifier.fillMaxSize(), color = Tok.color.bg) {
             Column(Modifier.systemBarsPadding()) {
-                Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onDismiss) { Icon(Ico.Close, "닫기") }
-                    Text(if (dirs) "폴더 고르기" else "파일 고르기", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    TextButton({ hidden = !hidden }) { Text(if (hidden) "숨김 파일 감추기" else "숨김 파일 보기") }
+                Row(Modifier.fillMaxWidth().padding(Tok.space.xs), verticalAlignment = Alignment.CenterVertically) {
+                    IconBtn(onDismiss) { Icon(Ico.Close, "닫기") }
+                    Text(if (dirs) "폴더 고르기" else "파일 고르기", Modifier.weight(1f), style = Tok.text.heading)
+                    TextBtn({ hidden = !hidden }) { Text(if (hidden) "숨김 파일 감추기" else "숨김 파일 보기") }
                 }
                 val l = dir.value
-                Text(l?.path.orEmpty(), Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = Mono, maxLines = 2, overflow = TextOverflow.StartEllipsis)
-                Box(Modifier.height(3.dp).fillMaxWidth()) { if (dir.loading) LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                dir.error?.let { Notice(it, error = true, Modifier.padding(12.dp)) }
+                Text(l?.path.orEmpty(), Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.xs), style = Tok.text.code, maxLines = 2, overflow = TextOverflow.StartEllipsis)
+                Box(Modifier.height(Tok.stroke.strong).fillMaxWidth()) { if (dir.loading) Progress(null) }
+                dir.error?.let { Notice(it, error = true, Modifier.padding(Tok.space.lg)) }
                 LazyColumn(Modifier.weight(1f)) {
                     if (l?.parent != null) item { EntryRow("상위 폴더", Ico.Up, null) { path = l.parent } }
                     items(l?.entries.orEmpty().filter { hidden || !it.name.startsWith(".") }.sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() })), key = { it.path }) { e ->
                         val file = !e.isDir
                         EntryRow(e.name, if (file) Ico.File else Ico.Folder, if (file) bytes(e.size) else null, enabled = !(dirs && file)) { if (file) { onPick(e.path); onDismiss() } else path = e.path }
                     }
-                    if (l?.truncated == true) item { Hint("항목이 많아 일부만 표시합니다.", Modifier.padding(16.dp)) }
+                    if (l?.truncated == true) item { Hint("항목이 많아 일부만 표시합니다.", Modifier.padding(Tok.space.xl)) }
                 }
-                if (dirs) BigButton("이 폴더 선택", { l?.let { onPick(it.path); onDismiss() } }, Modifier.padding(16.dp), enabled = l != null)
+                if (dirs) BigButton("이 폴더 선택", { l?.let { onPick(it.path); onDismiss() } }, Modifier.padding(Tok.space.xl), enabled = l != null)
             }
         }
     }
@@ -110,8 +111,8 @@ fun PathPicker(start: String?, dirs: Boolean, onDismiss: () -> Unit, onPick: (St
 
 @Composable
 private fun EntryRow(name: String, icon: androidx.compose.ui.graphics.vector.ImageVector, detail: String?, enabled: Boolean = true, onClick: () -> Unit) =
-    Row(Modifier.fillMaxWidth().clickable(enabled, onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        val c = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline
-        Icon(icon, null, Modifier.size(20.dp), tint = if (icon == Ico.Folder) MaterialTheme.colorScheme.primary else c); Spacer(Modifier.width(14.dp))
+    Row(Modifier.fillMaxWidth().clickable(enabled, onClick = onClick).padding(horizontal = Tok.space.xl, vertical = Tok.space.lg), verticalAlignment = Alignment.CenterVertically) {
+        val c = if (enabled) Tok.color.ink else Tok.color.faint
+        Icon(icon, null, Modifier.size(Tok.size.icon), tint = c); Spacer(Modifier.width(Tok.space.lg))
         Text(name, Modifier.weight(1f), color = c, maxLines = 1, overflow = TextOverflow.Ellipsis); if (detail != null) Hint(detail)
     }

@@ -6,7 +6,7 @@ import android.provider.OpenableColumns
 import dev.tether.core.install.Downloader
 import dev.tether.core.install.ReleaseBundle
 import dev.tether.core.install.ReleaseException
-import dev.tether.core.ssh.UploadSource
+import dev.tether.ssh.UploadSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext

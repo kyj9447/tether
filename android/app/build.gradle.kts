@@ -15,8 +15,8 @@ android {
         applicationId = "dev.tether.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.2.2"
+        versionCode = 8
+        versionName = "0.2.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "RELEASE_BASE_URL", "\"${prop("tether.releaseBaseUrl")}\"")
         buildConfigField("String", "SERVER_VERSION", "\"${prop("tether.serverVersion")}\"")
@@ -33,7 +33,7 @@ android {
     } }
     buildTypes {
         // 배포판을 쓰는 휴대폰에서 시험할 때 -Ptether.idSuffix=.test 로 따로 설치한다
-        debug { prop("tether.idSuffix").ifEmpty { null }?.let { applicationIdSuffix = it } }
+        configureEach { prop("tether.idSuffix").ifEmpty { null }?.let { applicationIdSuffix = it } }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -43,7 +43,7 @@ android {
     }
     packaging { resources { excludes += setOf("META-INF/versions/**", "META-INF/OSGI-INF/**", "META-INF/DEPENDENCIES", "org/bouncycastle/**/*.properties", "META-INF/*.kotlin_module") } }
     testOptions { unitTests { isIncludeAndroidResources = true
-        all { it.systemProperty("robolectric.pixelCopyRenderMode", "hardware"); it.maxHeapSize = "3g" } } }
+        all { it.systemProperty("robolectric.pixelCopyRenderMode", "hardware"); it.maxHeapSize = "3g"; it.maxParallelForks = 3 } } }
     lint { abortOnError = true; checkReleaseBuilds = true; disable += setOf("GradleDependency", "NewerVersionAvailable", "AndroidGradlePluginVersion", "OldTargetApi") }
 }
 
@@ -77,6 +77,9 @@ androidComponents.onVariants { v ->
 }
 
 dependencies {
+    implementation(project(":ssh"))
+    implementation(project(":design"))
+    implementation(project(":keys"))
     implementation(project(":core"))
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

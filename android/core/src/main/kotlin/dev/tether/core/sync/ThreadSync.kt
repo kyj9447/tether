@@ -27,6 +27,7 @@ data class ThreadView(
     val sync: SyncState = SyncState.OFFLINE,
     val error: String? = null,
     val loaded: Boolean = false,
+    val queue: List<QueuedMessage> = emptyList(),
 )
 
 /**
@@ -185,8 +186,8 @@ class ThreadSync(
     }
 
     private fun emit(loaded: Boolean) {
-        _view.value = ThreadView(builder.snapshot(), builder.activeTurn, last, sync, error, loaded)
+        _view.value = ThreadView(builder.snapshot(), builder.activeTurn, last, sync, error, loaded, builder.queue)
     }
 }
 
-internal fun ThreadEvent.clientId(): String? = if (type == "turn.started") data.str("client_id") else null
+internal fun ThreadEvent.clientId(): String? = if (type == "turn.started" || type == "queue.added") data.str("client_id") else null

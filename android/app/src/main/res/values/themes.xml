@@ -1,8 +1,8 @@
 <resources>
-    <color name="window_bg">#FAFBFB</color>
-    <color name="icon_bg">#0E5F59</color>
+    <color name="window_bg">#FFFFFF</color>
+    <color name="icon_bg">#1C1C1C</color>
     <style name="Theme.Tether" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/window_bg</item>
-        <item name="android:colorAccent">#0F766E</item>
+        <item name="android:colorAccent">#222222</item>
     </style>
 </resources>

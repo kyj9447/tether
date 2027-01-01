@@ -100,8 +100,10 @@ class TetherApi(private val rpc: RpcClient) {
     suspend fun deleteThread(id: String) { call("thread.delete") { put("id", id) } }
 
     suspend fun startTurn(threadId: String, clientId: String, text: String, profileId: String?, thinking: String?): String = call("turn.start") {
-        put("thread_id", threadId); put("client_id", clientId); put("text", text); put("profile_id", profileId); put("thinking", thinking)
+        put("thread_id", threadId); put("client_id", clientId); put("text", text); put("profile_id", profileId); put("thinking", thinking); put("queue", true)
     }.str("turn_id").orEmpty()
+    suspend fun steer(threadId: String, clientId: String) { call("queue.steer") { put("thread_id", threadId); put("client_id", clientId) } }
+    suspend fun dequeue(threadId: String, clientId: String) { call("queue.remove") { put("thread_id", threadId); put("client_id", clientId) } }
     suspend fun interrupt(threadId: String) { call("turn.interrupt") { put("thread_id", threadId) } }
     suspend fun respond(approvalId: String, decision: String) { call("approval.respond") { put("approval_id", approvalId); put("decision", decision) } }
     suspend fun subscribe(threadId: String, afterSeq: Long): Long =

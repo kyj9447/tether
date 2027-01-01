@@ -3,7 +3,7 @@
     <!-- 휴대폰과 서버를 잇는 두 고리 -->
     <path android:strokeColor="#FFFFFF" android:strokeWidth="6.5" android:strokeLineCap="round"
         android:pathData="M51,40 h-8 a14,14 0 0 0 0,28 h8" />
-    <path android:strokeColor="#7FE3D2" android:strokeWidth="6.5" android:strokeLineCap="round"
+    <path android:strokeColor="#9A9A9A" android:strokeWidth="6.5" android:strokeLineCap="round"
         android:pathData="M57,40 h8 a14,14 0 0 1 0,28 h-8" />
     <path android:strokeColor="#FFFFFF" android:strokeWidth="6.5" android:strokeLineCap="round" android:pathData="M45,54 h18" />
 </vector>

@@ -6,4 +6,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "tether-android"
-include(":core", ":app")
+include(":ssh", ":design", ":keys", ":core", ":app")

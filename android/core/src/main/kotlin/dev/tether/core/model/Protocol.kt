@@ -84,7 +84,7 @@ val TetherJson: Json = Json {
 @Serializable data class EngineVersion(val version: String = "", val variant: String = "")
 @Serializable data class Engine(
     val id: String, val name: String = "", val description: String = "", val homepage: String = "", val source: String = "", val license: String = "", val needGib: Int = 0,
-    val supported: Boolean = false, val reason: String? = null, val hint: String? = null, /** 관리자 작업의 이름. AdminTasks 참고 */ val fixes: List<String> = emptyList(), val warning: String? = null, val media: Boolean = false, val variants: List<String> = emptyList(), val recommended: String = "",
+    val supported: Boolean = false, val reason: String? = null, /** 서버 관리자가 미리 해 둘 일이 남았다 */ val prepare: Boolean = false, val warning: String? = null, val media: Boolean = false, val variants: List<String> = emptyList(), val recommended: String = "",
     val installed: EngineVersion? = null, val latest: String? = null, val models: Int = 0,
 ) {
     val outdated get() = installed != null && latest != null && installed.version != latest

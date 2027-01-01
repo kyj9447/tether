@@ -227,7 +227,8 @@ class T(unittest.TestCase):
         self.assertEqual((self.running(), p.poll()), (version(OLD), None))
         p.kill()
         self.until("업데이트", lambda: self.running() == version(NEW))
-        self.assertEqual(list((self.share / "incoming").iterdir()), [])
+        # 새 버전이 뜬 뒤에 설치 스크립트가 받은 파일을 지운다
+        self.until("받은 파일 정리", lambda: not list((self.share / "incoming").iterdir()))
         p, v = self.bridge()
         p.kill()
         self.assertEqual(v, version(NEW))
@@ -266,7 +267,8 @@ class T(unittest.TestCase):
         self.until("되돌리기", lambda: log.exists() and "rolled_back\":true" in log.read_text() and self.running() == version(OLD) and self.state() == "failed", 90)
         n = log.stat().st_mtime
         time.sleep(4)
-        self.assertEqual((log.stat().st_mtime, self.state(), self.running()), (n, "failed", version(OLD)))
+        self.until("다시 확인한 뒤에도 실패로 남음", lambda: self.state() == "failed", 10)  # 1초마다 잠깐 checking 이 된다
+        self.assertEqual((log.stat().st_mtime, self.running()), (n, version(OLD)))
 
     def test_self_update_rejects_bad_signature_and_old(self):
         self.release(NEW)

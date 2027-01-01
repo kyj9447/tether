@@ -45,6 +45,27 @@ fn container_root(name: &str) -> Option<i32> {
     })
 }
 
+/// NVIDIA 드라이버는 fdinfo 에 사용량을 적지 않아 따로 묻는다: (pid, 바이트)
+fn nvidia() -> Vec<(i32, u64)> {
+    type Cache = Option<(Instant, Vec<(i32, u64)>)>;
+    static C: Mutex<Cache> = Mutex::new(None);
+    if !std::path::Path::new("/proc/driver/nvidia").exists() {
+        return vec![];
+    }
+    let mut c = C.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, v)) = c.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(1)) {
+        return v.clone();
+    }
+    let o = std::process::Command::new("nvidia-smi").args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]).output();
+    let text = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let v = compute_apps(&text);
+    *c = Some((Instant::now(), v.clone()));
+    v
+}
+fn compute_apps(s: &str) -> Vec<(i32, u64)> {
+    s.lines().filter_map(|l| l.split_once(',')).filter_map(|(p, m)| Some((p.trim().parse().ok()?, m.trim().parse::<u64>().ok()? << 20))).collect()
+}
+
 /// 프로세스들이 쓰는 메모리: (시스템, GPU). 읽을 수 없으면 None.
 /// files 면 GPU 를 쓰지 않을 때 파일 사상(CPU 로 도는 모델)도 센다
 fn used(pids: &[i32], files: bool) -> Option<(u64, u64)> {
@@ -79,6 +100,7 @@ fn used(pids: &[i32], files: bool) -> Option<(u64, u64)> {
             }
         }
     }
+    gpu += nvidia().iter().filter(|(p, _)| pids.contains(p)).map(|x| x.1).sum::<u64>();
     (any && !blocked).then_some((ram + if files && gpu == 0 { file } else { 0 }, gpu))
 }
 

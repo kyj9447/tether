@@ -33,6 +33,7 @@ fn key(p: &Paths, engine: &str, source: &str, id: &str, variant: &str) -> String
     }
     let base = match engine {
         "snowllm" | "flm" => variant.to_string(),
+        "strata" => format!("{id}-{variant}"),
         "sdcpp" => format!("{}-{variant}", id.rsplit('/').next().unwrap_or(id).trim_end_matches("-GGUF")),
         "halogen" => id.rsplit('/').next().unwrap_or(id).into(),
         _ => variant.rsplit('/').next().unwrap_or(variant).into(),
@@ -107,7 +108,11 @@ pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, source: &str, id: 
 }
 
 async fn register(app: &Arc<App>, engine: &str, key: &str, f: &Fetched) -> anyhow::Result<()> {
-    let ctx = context(f, hub::budget().await.0);
+    let ctx = match engine {
+        // Strata 는 실행할 때마다 남은 메모리에 맞춰 모델을 나눠 올린다
+        "strata" => f.context.unwrap_or(32768).min(32768),
+        _ => context(f, hub::budget().await.0),
+    };
     // 이미지·영상 모델은 도구로만 쓰므로 thinking 이 없다
     let media = crate::adapters::find(engine).is_some_and(|a| a.media);
     let levels = if media { vec![] } else { thinking(f) };

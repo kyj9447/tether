@@ -9,11 +9,8 @@ SSH 전용 로컬 모델 코딩 에이전트. 앱은 인터페이스이고 대�
 - 앱과 서버의 연결은 SSH뿐이다. 데몬은 TCP 포트를 열지 않는다. 포트 포워딩도 쓰지 않는다.
 - SSH 인증은 publickey 만. password / keyboard-interactive 는 코드·설정·UI 어디에도 없다.
 - 호스트 키: 첫 접속 때 SHA256 지문을 사용자가 확인, 이후 변경되면 차단.
-- 데몬과 설치 스크립트는 sudo 를 쓰지 않는다. 모두 사용자 홈에 설치. 푸시 알림 없음.
-- 관리자 권한이 꼭 필요한 일(장치 권한, 메모리 고정, 시스템 패키지, linger)은 그 일을 할 때 앱이 명령을 보여 주고 sudo 암호를 받아 별도 SSH 채널에서 한 번 실행한다.
-  - 실행할 수 있는 작업은 앱의 `AdminTasks` 에 정해져 있다. 서버는 작업 이름(`fixes`)만 보내며, 서버가 보낸 문자열은 root 로 실행하지 않는다.
-  - 암호는 sudo 의 표준 입력으로만 보낸다. 데몬을 거치지 않고, 저장하거나 기록하지 않는다. SSH 로그인에는 쓰지 않는다.
-  - 지금 계정에 sudo 가 없으면 같은 서버(주소와 호스트 키가 같음)의 다른 연결로 인증할 수 있다.
+- 앱, 데몬, 설치 스크립트는 관리자 권한을 쓰지 않고 암호를 묻지 않는다. 모두 사용자 홈에 설치. 푸시 알림 없음.
+- 관리자가 미리 해 둘 일(공개키, 장치 권한, 메모리 고정, 시스템 패키지, linger)은 README 의 "서버 사전 준비" 에 있다. 앱은 무엇이 빠졌는지와 그 링크만 보여 준다.
 - SSH 가 끊겨도 작업은 계속된다. 재접속하면 누락·중복 없이 이어진다.
 - 모델이 꺼져 있어도 모든 설정과 검사가 된다.
 - 비밀값은 서버에만 저장하고 API 로 다시 내보내지 않는다. 로그에도 남기지 않는다.
@@ -72,12 +69,12 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - `profile.logs {id, limit}` → `{lines:[string]}`
 
 ### 백엔드와 모델
-백엔드는 `llama_cpp`, `halogen`, `snowllm`, `flm`(NPU), `sdcpp`(이미지·영상)로, 배포처는 `huggingface`, `modelscope` 로 정해져 있다. 설치 스크립트는 실행 파일에 들어 있다. 이름·주소·실행 파일을 직접 적는 항목은 없다.
-- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, hint|null, fixes:[string], warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유, `hint` 는 사람이 읽는 명령 안내, `fixes` 는 앱이 sudo 로 처리할 수 있는 작업 이름(`gpu`, `npu`, `memlock`, `pkg:<패키지>`)이다. `supported` 가 true 인데 `fixes` 가 있으면 GPU 를 더 쓸 수 있다는 뜻이다.
+백엔드는 `llama_cpp`, `halogen`, `snowllm`, `strata`, `flm`(NPU), `sdcpp`(이미지·영상)로, 배포처는 `huggingface`, `modelscope` 로 정해져 있다. 설치 스크립트는 실행 파일에 들어 있다. 이름·주소·실행 파일을 직접 적는 항목은 없다.
+- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, prepare:bool, warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유다. `prepare` 가 true 면 서버 사전 준비로 풀리며, `supported` 도 true 면 지금은 CPU 로만 쓸 수 있다는 뜻이다.
 - `engine.install {id, variant?}` → `{job:Job}`. 이미 있으면 최신 버전으로 바꾼다.
 - `engine.remove {id}` → `{}` (쓰는 모델이 있으면 `conflict`)
-- `model.search {engine, query, cursor?}` → `{items:[{id, name, author, source, downloads, likes, updated_at, gated, official, tools|null, params:int|null, fit|null}], next_cursor, warnings:[string]}`. 그 백엔드가 지원하는 배포처를 모두 찾아 섞는다. 호스트 메모리에 들어가지 않는 모델은 뺀다. 한 배포처가 실패하면 나머지만 주고 `warnings` 에 적는다. `snowllm`, `flm`, `sdcpp` 는 정해진 목록이다.
-- `model.files {engine, source, id}` → `{engine, source, id, url, license, gated, context|null, tools, vision, hidden, variants:[{id, label, bytes, fit:"ok"|"busy", recommended, installed}]}`. `hidden` 은 메모리보다 커서 뺀 수.
+- `model.search {engine, query, cursor?}` → `{items:[{id, name, author, source, downloads, likes, updated_at, gated, official, tools|null, params:int|null, fit|null}], next_cursor, warnings:[string]}`. 그 백엔드가 지원하는 배포처를 모두 찾아 섞는다. 호스트 메모리에 들어가지 않는 모델은 뺀다. 한 배포처가 실패하면 나머지만 주고 `warnings` 에 적는다. `snowllm`, `strata`, `flm`, `sdcpp` 는 정해진 목록이며, `snowllm` 과 `strata` 는 설치해야 목록을 볼 수 있다.
+- `model.files {engine, source, id}` → `{engine, source, id, url, license, gated, context|null, tools, vision, hidden, variants:[{id, label, bytes, fit:"ok"|"busy"|"slow", recommended, installed}]}`. `slow` 는 메모리에 다 들어가지 않아 일부를 디스크에서 읽는다는 뜻이며 `strata` 만 쓴다. `hidden` 은 메모리보다 커서 뺀 수.
 - `model.install {engine, source, id, variant}` → `{job:Job}`. 백엔드가 없으면 먼저 설치하고, 다 받으면 모델과 기본 프로파일을 등록한다.
 - 내용(SHA-256)이 같은 파일은 다시 받지 않고 하드 링크로 함께 쓴다. 어느 백엔드, 배포처로 받았는지는 따지지 않으며, 읽을 수 있으면 같은 호스트의 다른 계정이 공유한 파일도 쓴다.
 - `model.list {}` → `{items:[{key, engine, source, id, variant, name, bytes, ready, profiles:[profile_id]}]}`; `model.remove {key, force}` → `{}` (파일, 모델, 프로파일을 함께 지운다. 작업 중이면 `busy`)
@@ -87,7 +84,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 
 ### 워크스페이스 (`project`)
 - `project.list {}` → `{items:[Project]}`; `project.create {name, path, create_dir}` → Project; `project.update {id, name?, approval_policy?, default_profile_id?, default_thinking?, instructions?}` → Project; `project.delete {id}` → `{}` (파일은 지우지 않음)
-- Project = `{id, name, path, approval_policy:"ask"|"auto_edit"|"full", default_profile_id|null, default_thinking|null, instructions, git:{branch, dirty}|null, created_at}`. 기본 정책은 `ask`.
+- Project = `{id, name, path, approval_policy:"ask"|"auto_edit"|"full", default_profile_id|null, default_thinking|null, instructions, git:{branch, dirty}|null, created_at}`. 서버의 기본 정책은 `ask` 이고, 앱은 새 워크스페이스를 `full` 로 만든다(화면에서 바꿀 수 있음).
 - `fs.list {path}` → `{path, parent|null, entries:[{name, path, kind:"dir"|"file"|"link", size, modified_at}], truncated}`. path 생략 시 홈.
 - `file.preview {path, max_edge}` → `{preview_path, width, height, original_width, original_height, original_size}`. 서버가 축소 JPEG 을 캐시에 만들고 앱은 SFTP 로 받는다. 원본 픽셀 수 제한 필수.
 
@@ -95,7 +92,10 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - `thread.list {project_id|null, archived, limit, cursor|null}` → `{items:[Thread], next_cursor|null}`
 - `thread.create {project_id, title|null}` → Thread; `thread.update {id, title?, archived?}` → Thread; `thread.delete {id}` → `{}`
 - Thread = `{id, project_id, title, state:"idle"|"running"|"waiting_approval", last_seq, updated_at, profile_id|null, thinking|null, archived, parent_id|null}`. `parent_id` 가 있으면 서브에이전트의 세션이다. 목록에는 나오지 않고, 구독과 승인만 되며 `turn.start` 는 `invalid_params` 다.
-- `turn.start {thread_id, client_id, text, profile_id, thinking}` → `{turn_id}`. 같은 (thread_id, client_id) 재전송은 기존 turn_id 를 반환. 실행 중이면 `busy`.
+- `turn.start {thread_id, client_id, text, profile_id, thinking, queue?}` → `{turn_id|null, queued}`. 같은 (thread_id, client_id) 재전송은 기존 결과를 반환하고 다시 실행하지 않는다. 실행 중이면 `queue` 가 true 일 때 대기열에 넣고(`turn_id` 는 null), 아니면 `busy`. 앱은 항상 `queue: true` 로 보낸다.
+- 작업이 `completed` 로 끝나면 대기열의 다음 글을 바로 시작한다. 중단, 실패, 데몬 재시작 뒤에는 저절로 시작하지 않고 남겨 둔다. 연결이 끊겨도 서버가 이어서 처리한다.
+- `queue.steer {thread_id, client_id}` → `{}`. 대기 중인 글을 진행 중인 작업의 다음 모델 호출 앞에 끼워 넣는다. 그 전에 작업이 끝나면 대기열의 맨 앞이 된다. 쉬고 있으면 바로 새 작업으로 시작한다. 이미 처리됐으면 `conflict`.
+- `queue.remove {thread_id, client_id}` → `{}`. 이미 처리됐으면 `conflict`.
 - `turn.interrupt {thread_id}` → `{}`
 - `approval.respond {approval_id, decision:"approve"|"approve_for_turn"|"deny"}` → `{}`. 이미 처리됐으면 `conflict`.
 - `events.subscribe {thread_id, after_seq}` → `{last_seq}`. after_seq 다음 저장 이벤트부터 순서대로 보내고 이어서 실시간으로 보낸다. 경계에서 누락·중복이 없어야 한다. `events.unsubscribe {thread_id}` → `{}`.
@@ -104,6 +104,8 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 ## 5. 이벤트
 알림 method `event`, params `{thread_id, seq, at, turn_id|null, type, data}`. seq 는 세션별 1부터 빈틈없이 증가하며 저장 후 전송한다.
 - `turn.started {text, profile_id, thinking, client_id}` (0.1 의 기록은 `catalog_id`, `effort`)
+- `queue.added {client_id, text, profile_id, thinking}`, `queue.steered {client_id}`, `queue.removed {client_id}`: `turn_id` 는 null. 같은 `client_id` 의 `turn.started` 나 `turn.steered` 가 오면 대기열에서 빠진 것이다.
+- `turn.steered {client_id, text}`: 진행 중인 작업에 끼워 넣은 지시
 - `message.delta {item_id, text}` (서버가 50~100ms 로 묶음), `message.completed {item_id, text}` (전체 본문이 최종)
 - `reasoning.delta {item_id, text}`, `reasoning.completed {item_id, text}`
 - `tool.started {item_id, name, arguments, summary}`, `tool.output {item_id, text}`, `tool.completed {item_id, ok, exit_code|null, output, truncated, diff|null, files:[{path, kind:"image"|"video"}]}`

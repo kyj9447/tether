@@ -8,8 +8,8 @@ import dev.tether.core.model.str
 import dev.tether.core.rpc.RpcClient
 import dev.tether.core.rpc.RpcException
 import dev.tether.core.rpc.TetherApi
-import dev.tether.core.ssh.SshConnection
-import dev.tether.core.ssh.SshException
+import dev.tether.ssh.SshConnection
+import dev.tether.ssh.SshException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

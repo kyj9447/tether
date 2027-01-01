@@ -33,6 +33,9 @@ const PROGRESS_MARK: &str = "\n\n[지금까지 한 일]\n";
 const CONTINUE: &str = "\n\n[Continue]\nThe request above is already in progress, not new. Everything listed under the progress section is done: do not repeat it. \
 Use the results recorded there and do only what remains. If nothing remains, give the final answer now.";
 
+/// 작업 중에 사용자가 끼워 넣은 지시
+const STEER_MARK: &str = "[The user added this while you were working. Take it into account and continue.]\n";
+
 enum Stop {
     Interrupted,
     Failed(String),
@@ -132,6 +135,9 @@ impl Agent {
                 return fail("워크스페이스 폴더를 찾을 수 없습니다");
             }
             let instructions = self.instructions(&p.instructions, &root);
+            if let Some(seq) = self.app.store.take_steers(&self.thread, &self.run.turn_id, |t| model::user(&format!("{STEER_MARK}{t}")))? {
+                self.app.announce(&self.thread, seq);
+            }
             // 서브에이전트나 이미지 생성에 자리를 내주고 내려갔을 수 있으므로 매번 확인한다
             self.or_cancel(self.app.ensure_ready(&self.backend)).await??;
             let tools = if self.entry.capabilities.tools { tools::definitions(&self.extras()) } else { vec![] };
@@ -159,6 +165,10 @@ impl Agent {
                     }
                     self.app.store.push_history(&self.thread, &model::assistant(t))?;
                     self.close(&mut Some(Seg { kind: "message", id: new_id("it"), full: t.into(), pending: t.into() }));
+                }
+                // 마지막 답을 쓰는 동안 끼어든 지시가 있으면 이어서 한다
+                if self.app.store.steering(&self.thread)? {
+                    continue;
                 }
                 return Ok(());
             }
@@ -486,7 +496,8 @@ impl Agent {
         let child = th["id"].as_str().unwrap_or("").to_string();
         let parent = Parent { thread: self.thread.clone(), turn: self.run.turn_id.clone(), item: item.into(), approved: self.run.approved.clone() };
         let mut rx = self.app.watch_seq(&child);
-        self.app.start_turn_for(Some(parent), &child, item, task, &entry.id, thinking).map_err(|e| e.message)?;
+        let ask = crate::store::Queued { client_id: item.into(), text: task.into(), profile_id: entry.id.clone(), thinking: thinking.to_string() };
+        self.app.start_turn_for(Some(parent), &child, &ask, false).map_err(|e| e.message)?;
         self.event("subagent.started", json!({"item_id": item, "thread_id": child, "profile_id": entry.id, "profile": entry.name, "thinking": thinking}));
         let run = self.app.running_turn(&child);
         let (mut cur, mut answer, mut stopped) = (0, String::new(), false);
@@ -562,8 +573,7 @@ impl Agent {
         let clean = [REQUEST_MARK, PROGRESS_MARK, CONTINUE].iter().fold(summary, |s, m| s.replace(m, "\n"));
         let summary = clip_middle(&clean, bytes(limit / 8).max(1024));
         // 진행 중인 요청의 원문은 요약에만 맡기지 않는다
-        let asks = |i: &&Value| i["role"] == "user" && !model::is_image(i);
-        let asked = if tail.iter().any(|i| asks(&i)) { None } else { old.iter().rev().find(asks).map(message_text).and_then(|u| request_in(&u)) };
+        let asked = pending_request(old, tail);
         let text = match asked {
             Some(u) => format!("{SUMMARY_MARK}{REQUEST_MARK}{}{PROGRESS_MARK}{summary}{CONTINUE}", clip_middle(&u, bytes(limit / 8).max(1024))),
             None => format!("{SUMMARY_MARK}\n{summary}"),
@@ -608,6 +618,20 @@ impl Agent {
             }
         }
     }
+}
+
+/// 요약할 부분에 있는 진행 중인 요청과, 그 뒤에 끼워 넣은 지시. 원문이 남는 부분에 요청이 있으면 None
+fn pending_request(old: &[Value], tail: &[Value]) -> Option<String> {
+    let asks = |v: &[Value]| v.iter().filter(|i| i["role"] == "user" && !model::is_image(i)).map(message_text).collect::<Vec<_>>();
+    let base = |t: &String| !t.starts_with(STEER_MARK);
+    if asks(tail).iter().any(base) {
+        return None;
+    }
+    let old = asks(old);
+    let at = old.iter().rposition(base)?;
+    let first = request_in(&old[at]);
+    let all: Vec<String> = first.into_iter().chain(old[at + 1..].iter().cloned()).collect();
+    (!all.is_empty()).then(|| all.join("\n\n"))
 }
 
 /// 사용자의 글에서 요청 원문을 꺼낸다. 직전 압축이 만든 글이면 그 안에 보존한 원문을 이어받는다.
@@ -689,5 +713,18 @@ mod tests {
         assert_eq!(request_in(&format!("{SUMMARY_MARK}\n요약{REQUEST_MARK}{ask}")).as_deref(), Some(ask));
         assert_eq!(request_in(&format!("{SUMMARY_MARK}\n요약만")), None);
         assert!(once.trim_end().ends_with("final answer now."));
+    }
+
+    #[test]
+    fn steered_text_does_not_replace_the_request() {
+        let u = |t: &str| model::user(t);
+        let steer = u(&format!("{STEER_MARK}탭으로"));
+        let old = [u("처음"), model::assistant("답"), u("고쳐 줘"), steer.clone()];
+        let got = pending_request(&old, std::slice::from_ref(&steer)).unwrap();
+        assert!(got.starts_with("고쳐 줘\n\n") && got.ends_with("탭으로"), "{got}");
+        assert_eq!(pending_request(&old, &[u("새 요청")]), None);
+        // 다시 압축해도 둘 다 남는다
+        let again = u(&format!("{SUMMARY_MARK}{REQUEST_MARK}{got}{PROGRESS_MARK}함{CONTINUE}"));
+        assert_eq!(pending_request(&[again], &[]).unwrap(), got);
     }
 }

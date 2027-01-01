@@ -4,24 +4,17 @@ case "$1" in
 probe)
 	case "$(uname -m)" in x86_64 | aarch64) ;; *) no "지원하지 않는 CPU 입니다: $(uname -m)" ;; esac
 	getconf GNU_LIBC_VERSION >/dev/null 2>&1 || no "glibc 를 쓰는 리눅스가 필요합니다"
-	ldhas libgomp.so.1 || pkg "libgomp 가 필요합니다" libgomp1
+	ldhas libgomp.so.1 || need "libgomp 가 필요합니다"
 	ready
 	out supported 1
 	best=cpu
 	if ldhas libvulkan.so.1 && rw_any /dev/dri/renderD*; then
 		out variant vulkan
 		best=vulkan
-	elif ls /dev/dri/renderD* >/dev/null 2>&1; then
-		rw_any /dev/dri/renderD* || fix gpu
-		if ! ldhas libvulkan.so.1; then
-			out hint "GPU 를 쓰려면: sudo apt install libvulkan1 mesa-vulkan-drivers"
-			if have apt-get; then fix pkg:libvulkan1; fix pkg:mesa-vulkan-drivers; fi
-		else
-			out hint "GPU 를 쓰려면: sudo usermod -aG render,video $(id -un)"
-		fi
 	fi
 	if have nvidia-smi; then
-		c=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -n 1)
+		# 드라이버 620 부터는 "CUDA UMD Version" 으로 나온다
+		c=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA\( UMD\)\{0,1\} Version: *\([0-9]*\)\.\([0-9]*\).*/\2 \3/p' | head -n 1)
 		if [ -n "$c" ]; then
 			set -- ${c}
 			n=$(($1 * 100 + $2))
@@ -35,6 +28,8 @@ probe)
 		fi
 	fi
 	out variant cpu
+	# GPU 가 있는데 CPU 로만 쓰게 되면 사전 준비가 덜 된 것이다
+	[ "$best" != cpu ] || ! ls /dev/dri/renderD* >/dev/null 2>&1 || prepare
 	out recommended "$best"
 	;;
 install) # 버전 종류 압축파일...

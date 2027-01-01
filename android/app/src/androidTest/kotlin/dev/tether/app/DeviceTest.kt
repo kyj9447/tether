@@ -4,8 +4,8 @@ import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.tether.app.data.*
-import dev.tether.core.keys.*
-import dev.tether.core.ssh.*
+import dev.tether.keys.*
+import dev.tether.ssh.*
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
@@ -24,7 +24,7 @@ class DeviceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val db = AppDb(context, null)
     private val box = KeystoreBox("tether-test")
-    private val repo = KeyRepo(db, box)
+    private val repo = KeyManager(KeyTable(db), box)
     @After fun clean() { db.close(); java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("tether-test") } }
     private fun key(name: String) = args.getString(name)?.let { Base64.decode(it, Base64.DEFAULT) }
 
@@ -73,7 +73,7 @@ class DeviceTest {
             assertEquals(n, args.getString("fp_$n"), k.fingerprint)
             assertNotNull(repo.credentials(k.id))
             if (enc) {
-                val again = KeyRepo(db, box) // 앱을 다시 켠 것과 같다.
+                val again = KeyManager(KeyTable(db), box) // 앱을 다시 켠 것과 같다.
                 if (n == "rsa_enc") {
                     try { again.credentials(k.id); fail() } catch (_: SshException.PassphraseNeeded) {}
                     assertFalse(again.unlock(k.id, "x")); assertTrue(again.unlock(k.id, "pw"))

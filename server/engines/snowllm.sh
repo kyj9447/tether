@@ -15,7 +15,7 @@ probe)
 	[ "$(uname -m)" = x86_64 ] || no "x86_64 전용입니다"
 	gfx | grep -qE '^(110003|11050[0-3])$' || no "AMD Ryzen 내장 GPU(RDNA 3, 3.5)가 필요합니다"
 	kfd_ok
-	[ -n "$(py)" ] || pkg "Python 3.10~3.14 와 venv 가 필요합니다" python3-venv
+	[ -n "$(py)" ] || need "Python 3.10~3.14 와 venv 가 필요합니다"
 	ready
 	out supported 1
 	out variant rocm

@@ -2,10 +2,10 @@ package dev.tether.core
 
 import dev.tether.core.forms.*
 import dev.tether.core.install.*
-import dev.tether.core.keys.*
+import dev.tether.keys.*
 import dev.tether.core.model.*
 import dev.tether.core.rpc.RpcException
-import dev.tether.core.ssh.*
+import dev.tether.ssh.*
 import dev.tether.core.sync.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -54,7 +54,7 @@ class RealSshTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @After fun stop() = scope.cancel()
 
-    private class Src(private val f: File) : dev.tether.core.ssh.UploadSource { override val size = f.length(); override fun open() = f.inputStream() }
+    private class Src(private val f: File) : dev.tether.ssh.UploadSource { override val size = f.length(); override fun open() = f.inputStream() }
     private fun bundle(tamper: Boolean = false) = object : ReleaseBundle {
         override val manifest = File(bundleDir, "manifest.json").readBytes().also { if (tamper) it[20] = (it[20] + 1).toByte() }
         override val signature = File(bundleDir, "manifest.json.sig").readText()
@@ -180,7 +180,7 @@ class RealSshTest {
     @Test fun `06 설정은 서버 설명만으로 만들고 검사 적용 되돌리기가 된다`() = runBlocking {
         val s = session(); val api = s.online().api
         val adapters = api.adapters()
-        assertTrue(adapters.map { it.id }.containsAll(listOf("mock", "openai", "llama_cpp", "halogen", "snowllm", "flm", "sdcpp")))
+        assertTrue(adapters.map { it.id }.containsAll(listOf("mock", "openai", "llama_cpp", "halogen", "snowllm", "strata", "flm", "sdcpp")))
         val known = setOf("string", "int", "float", "bool", "enum", "path", "fixed", "secret", "string_list", "string_map")
         adapters.forEach { a -> a.fields.forEach { assertTrue("${a.id}.${it.key}: ${it.type}", it.type in known); val d = AdapterForm.defaults(a); if (!it.required) assertNull("${a.id}.${it.key}", AdapterForm.check(it, d)) } }
         val base = api.config()
@@ -262,11 +262,16 @@ class RealSshTest {
         val s = session(); val api = s.online().api; scenario(s, "long", 30)
         val t = thread(s); val sync = s.open(t.id); val (m, e) = model(s)
         val a = api.startTurn(t.id, "cid", "x", m, e); assertEquals(a, api.startTurn(t.id, "cid", "x", m, e))
-        assertEquals("busy", (runCatching { api.startTurn(t.id, "other", "x", m, e) }.exceptionOrNull() as RpcException.Remote).kind)
-        eventually("시작") { sync.view.value.activeTurn != null }
+        api.startTurn(t.id, "other", "다음 일", m, e); api.startTurn(t.id, "gone", "뺄 일", m, e)
+        eventually("대기열") { sync.view.value.activeTurn != null && sync.view.value.queue.map { it.text } == listOf("다음 일", "뺄 일") }
+        api.dequeue(t.id, "gone"); eventually("대기열에서 뺌") { sync.view.value.queue.map { it.text } == listOf("다음 일") }
         api.interrupt(t.id)
         eventually("중단") { (sync.view.value.items.lastOrNull() as? TimelineItem.TurnEnd)?.status == "interrupted" }
         assertEquals(1, sync.view.value.items.count { it is TimelineItem.User })
+        // 중단한 뒤에는 저절로 시작하지 않고, 누르면 시작한다
+        assertEquals(1, sync.view.value.queue.size); api.steer(t.id, "other")
+        eventually("대기하던 일 시작") { sync.view.value.queue.isEmpty() && sync.view.value.activeTurn != null && sync.view.value.items.count { it is TimelineItem.User } == 2 }
+        api.interrupt(t.id); eventually("다시 중단") { sync.view.value.activeTurn == null }
         s.connection.stop()
     }
 

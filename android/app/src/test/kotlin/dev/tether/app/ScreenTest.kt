@@ -10,8 +10,10 @@ import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
 import dev.tether.app.data.AppDb
 import dev.tether.app.ui.*
-import dev.tether.core.keys.KeyKind
-import dev.tether.core.ssh.*
+import dev.tether.design.*
+import dev.tether.keys.KeyKind
+import dev.tether.ssh.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -23,41 +25,38 @@ import org.robolectric.annotation.GraphicsMode
 
 /** 화면을 실제로 그려 build/screens 에 남기고, 주요 흐름을 눌러 본다. */
 @OptIn(ExperimentalRoborazziApi::class)
-@RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(qualifiers = "w411dp-h869dp-xxhdpi")
-class ScreenTest {
+abstract class ScreenBase {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
-    private fun show(app: AppState, dark: Boolean, vararg stack: Screen): Navigator {
+    protected fun show(app: AppState, dark: Boolean, vararg stack: Screen): Navigator {
         val nav = Navigator(stack.toList())
         rule.setContent { TetherTheme(dark) { if (stack.isEmpty()) TetherRoot(app) else RootWith(app, nav) } }
         rule.waitForIdle()
         return nav
     }
-    private fun shot(name: String) {
+    protected fun shot(name: String) {
         rule.waitForIdle()
         rule.onAllNodes(isRoot()).onLast().captureRoboImage("build/screens/$name.png", RoborazziOptions(taskType = RoborazziTaskType.Record))
     }
-    private fun fresh(c: SshConnector = HangingConnector()) = AppState(ctx, AppDb(ctx, null), XorBox(), c)
-    private fun wait(text: String) = rule.waitUntil(15_000) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
+    protected fun fresh(c: SshConnector = HangingConnector()) = AppState(ctx, AppDb(ctx, null), XorBox(), c)
+    protected fun wait(text: String) = rule.waitUntil(15_000) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
+}
 
-    @Test fun `첫 화면은 SSH 연결이고 키 두 방식이 나란히 있다`() {
-        show(fresh(), false)
-        val a = rule.onNodeWithText("새 키 만들기").assertIsDisplayed().getUnclippedBoundsInRoot(); val b = rule.onNodeWithText("기존 키 가져오기").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertEquals(a.top, b.top)
-        rule.onAllNodesWithText("비밀번호", substring = true).assertCountEquals(0)
-        shot("01-first-light")
-    }
-    @Test fun `키를 만들고 등록 안내까지 간다`() {
-        val app = fresh(); show(app, true)
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(qualifiers = "w411dp-h869dp-xxhdpi")
+class ScreenTest : ScreenBase() {
+    @Test fun `첫 화면은 SSH 연결이고 키는 키 관리에서만 만든다`() {
+        val app = fresh(); val nav = show(app, true, Screen.Connections, Screen.EditConnection); wait("저장된 키가 없습니다"); shot("01-first-dark")
+        for (t in listOf("비밀번호", "새 키 만들기", "기존 키 가져오기")) rule.onAllNodesWithText(t, substring = true).assertCountEquals(0)
         rule.onNodeWithText("호스트").performTextInput("10.0.0.8"); rule.onNodeWithText("사용자").performTextInput("dev")
-        rule.onNodeWithText("새 키 만들기").performClick(); rule.waitForIdle(); shot("02-newkey-dark")
+        rule.onNodeWithText("키 관리 열기").performScrollTo().performClick(); wait("기존 키 가져오기"); rule.onNodeWithText("새 키 만들기").performClick(); rule.waitForIdle(); shot("02-newkey-dark")
         rule.onAllNodesWithText("키 만들기").onLast().performScrollTo().performClick()
-        wait("서버에서 실행할 명령"); shot("03-register-dark")
-        assertNotNull(app.form.keyId); assertNull(app.form.problem)
-        rule.onAllNodesWithText("PRIVATE", substring = true).assertCountEquals(0)
-        rule.onNodeWithText("등록 완료, 접속 시험").performScrollTo().performClick(); wait("SSH 접속"); shot("04-setup-dark")
+        wait("서버에서 실행할 명령"); shot("03-register-dark"); rule.onAllNodesWithText("PRIVATE", substring = true).assertCountEquals(0)
+        rule.onNodeWithText("완료").performScrollTo().performClick(); wait("사용하는 연결 없음"); rule.onNodeWithContentDescription("뒤로").performClick(); wait("저장하고 접속")
+        // 적던 주소는 그대로고 새 키가 골라져 있다
+        assertEquals(app.keys.keys.value.single().id, app.form.keyId); assertNull(app.form.problem); assertEquals(Screen.EditConnection, nav.top)
+        rule.onNodeWithText("저장하고 접속").performScrollTo().performClick(); wait("SSH 접속"); shot("04-setup-dark")
         assertEquals("dev@10.0.0.8", app.profiles.profiles.value.single().address)
     }
     @Test fun `처음 보는 호스트는 지문을 묻고 바뀐 키와 인증 실패를 구분한다`() {
@@ -70,17 +69,20 @@ class ScreenTest {
         step = SshException.AuthFailed("서버가 이 공개키를 받아들이지 않았습니다. dev 계정에 공개키가 등록되지 않았을 가능성이 큽니다.")
         rule.onNodeWithText("지문이 맞습니다").performClick(); wait("등록되지 않은 것 같습니다"); shot("06-authfail-light")
         assertEquals(PIN, app.profiles.profiles.value.single().pin)
-        rule.onNodeWithText("공개키 등록하기").assertIsDisplayed()
+        rule.onNodeWithText("키 관리에서 공개키 등록").assertIsDisplayed()
         step = SshException.HostKeyChanged(PIN, PIN.copy(keyBase64 = "BBBB", fingerprint = "SHA256:other"))
         rule.onNodeWithText("다시 시도").performClick(); wait("바뀌어 차단했습니다"); shot("07-changed-light")
         rule.onAllNodesWithText("다시 시도").assertCountEquals(0)
     }
-    @Test fun `세션 목록`() { show(seeded(), false, Screen.Home); wait("회전하면"); shot("10-home-light") }
-    @Test fun `세션 목록 어두운 테마`() { show(seeded(), true, Screen.Home); wait("회전하면"); shot("11-home-dark") }
-    @Test fun `대화`() { show(seeded(), false, Screen.Home, Screen.Chat("t1")); wait("승인 필요"); rule.onNodeWithText("이번 작업에서 같은 도구는 계속 승인").assertIsDisplayed(); shot("12-chat-light") }
-    @Test fun `대화 어두운 테마와 카드 펼치기`() {
-        show(seeded(), true, Screen.Home, Screen.Chat("t1")); wait("승인 필요"); shot("13-chat-dark")
-        rule.onNode(hasScrollAction() and hasAnyDescendant(hasText("명령 실행"))).performScrollToNode(hasText("파일 고치기")); rule.onNodeWithText("파일 고치기").performClick(); shot("14-chat-diff-dark")
+    @Test fun `Cloudflare 를 고르면 포트가 사라지고 터널로 접속한다`() {
+        val seen = ArrayList<SshTarget>(); val app = fresh { t, _, _ -> seen += t; throw SshException.Network("Cloudflare Tunnel 이 꺼져 있습니다", null) }
+        val k = runBlocking { app.keys.generate(KeyKind.ED25519, "k", "tether") }
+        app.form = ProfileForm(null, "", "ssh.example.com", "22", "dev", k.id); show(app, true, Screen.EditConnection)
+        rule.onNodeWithText("포트").assertExists(); shot("27-cloudflare-off-dark")
+        rule.onNodeWithText("Cloudflare Tunnel 로 접속").performScrollTo().performClick(); wait("cloudflared 가 이 호스트")
+        rule.onAllNodesWithText("포트").assertCountEquals(0); shot("28-cloudflare-on-dark")
+        rule.onNodeWithText("저장하고 접속").performScrollTo().performClick(); wait("꺼져 있습니다")
+        assertEquals(SshTarget("ssh.example.com", 443, "dev", true), seen.first())
     }
     @Test fun `앱이 서버보다 낮으면 업데이트 링크를 보인다`() {
         val app = seeded(object : SshConnector { override suspend fun connect(target: SshTarget, credentials: SshCredentials, pinned: HostKey?): SshConnection = throw dev.tether.core.sync.AppOutdatedException("0.1.3", "0.2.0", "https://example.com/app") })
@@ -105,12 +107,42 @@ class ScreenTest {
         rule.onNodeWithText("메모 앱").performClick(); rule.waitForIdle(); rule.onAllNodesWithText("의존성 정리").assertCountEquals(0); rule.onNodeWithText("글 목록을 연도별로 묶기").assertIsDisplayed()
         rule.onNodeWithContentDescription("블로그에 새 세션").performClick(); wait("무엇을 할까요"); rule.onNodeWithContentDescription("선택됨").assertExists(); shot("15-newchat-light")
     }
-    @Test fun `프로파일과 thinking 고르기`() {
-        val app = seeded(); show(app, false, Screen.Home, Screen.NewChat("pr")); wait("Qwen 코딩"); rule.onNodeWithText("Qwen 코딩").performClick(); wait("프로파일 관리"); shot("16-profiles-light")
-        rule.onAllNodesWithText("FLUX", substring = true).assertCountEquals(0)
-        rule.onNodeWithText("생각 안 함").performClick(); assertEquals("qwen" to "off", app.active.value!!.choice["new"])
-        rule.onNodeWithText("빠른 답변").performClick(); assertEquals("quick" to "off", app.active.value!!.choice["new"])
+    @Test fun `연결은 저장된 키 가운데 고르기만 한다`() {
+        val app = seeded(); val other = runBlocking { app.keys.generate(KeyKind.ED25519, "회사 키", "tether") }; show(app, false, Screen.Connections)
+        rule.onNodeWithText("SSH 연결 추가").performScrollTo().performClick(); wait("회사 키"); shot("08-new-connection-light")
+        assertEquals(app.profiles.profiles.value.single().keyId, app.form.keyId); assertNull(app.form.id)
+        for (t in listOf("새 키 만들기", "가져오기", "공유", "복사", "공개키 등록")) rule.onAllNodesWithText(t).assertCountEquals(0)
+        rule.onNodeWithText("회사 키").performScrollTo().performClick(); assertEquals(other.id, app.form.keyId)
     }
+    @Test fun `키 관리는 연결과 나란한 첫 화면이고 쓰는 키는 지우지 못한다`() {
+        val app = seeded(); val nav = show(app, false, Screen.Connections)
+        rule.onNodeWithText("키 관리").performClick(); wait("연결 1개에서 사용"); assertEquals(listOf(Screen.Connections, Screen.Keys()), nav.stack); shot("24-keys-light")
+        rule.onNodeWithText("내 키").performClick(); wait("사용하는 연결"); rule.onNodeWithText("작업용 서버").assertExists(); shot("24-key-light")
+        rule.onAllNodesWithText("PRIVATE", substring = true).assertCountEquals(0)
+        rule.onNodeWithText("키 삭제").performScrollTo().performClick(); wait("작업용 서버 (dev@10.0.0.8)"); shot("25-key-inuse-light"); rule.onNodeWithText("확인").performClick()
+        assertEquals(1, app.keys.keys.value.size)
+    }
+    @Test fun `연결 없이도 키를 만들고 이름을 바꾸고 지운다`() {
+        val app = fresh(); val nav = show(app, true, Screen.Connections); wait("아직 연결이 없습니다"); shot("09-connections-empty-dark")
+        rule.onNodeWithText("키 관리").performClick(); wait("저장된 키가 없습니다"); rule.onNodeWithText("새 키 만들기").performClick()
+        rule.onNodeWithText("키 이름").performTextInput("회사 노트북"); rule.onAllNodesWithText("키 만들기").onLast().performScrollTo().performClick(); wait("서버에서 실행할 명령")
+        rule.runOnUiThread { nav.back() }; wait("회사 노트북"); shot("24-keys-dark")
+        rule.onNodeWithText("회사 노트북").performClick(); wait("공개키"); shot("24-key-dark")
+        // 입력칸이 있는 대화상자는 Robolectric 에서만 배치가 끝나지 않는다. 여는 것은 실제 휴대폰에서 확인한다.
+        runBlocking { app.keys.rename(app.keys.keys.value.single().id, "집", "") }; wait("집")
+        rule.onNodeWithText("키 삭제").performScrollTo().performClick(); rule.onNodeWithText("삭제").performClick(); rule.waitUntil(5_000) { app.keys.keys.value.isEmpty() }; wait("저장된 키가 없습니다")
+    }
+    @Test fun `연결은 편집 화면에서 지우고 키는 남는다`() {
+        val app = seeded(); show(app, false, Screen.Connections); rule.onNodeWithContentDescription("작업용 서버 편집").performClick(); wait("연결 편집"); shot("08-edit-connection-light")
+        rule.onNodeWithContentDescription("연결 삭제").performClick(); wait("연결을 지울까요"); rule.onNodeWithText("삭제").performClick(); wait("아직 연결이 없습니다"); assertEquals(1, app.keys.keys.value.size)
+    }
+    @Test @Config(fontScale = 1.8f) fun `큰 글자`() { show(seeded(), false, Screen.Home); wait("회전하면"); shot("31-home-bigfont-light") }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(qualifiers = "w411dp-h869dp-xxhdpi")
+class SettingsScreenTest : ScreenBase() {
     @Test fun `설정은 연결 아래에 백엔드, 프로파일 순서다`() {
         val app = seeded(FakeServer()); show(app, false, Screen.Home, Screen.Settings); app.onForeground(); wait("업데이트 있음"); shot("20-settings-light")
         rule.onNodeWithText("llama.cpp").performScrollTo().performClick(); wait("프로파일 2개"); wait("등록되지 않은 파일"); shot("21-backend-light")
@@ -136,25 +168,10 @@ class ScreenTest {
         rule.onNodeWithText("설치 (약 20 GB)").performScrollTo().performClick()
         rule.waitUntil(5_000) { server.calls.any { it.first == "engine.install" && it.second["id"].toString() == "\"snowllm\"" } }
     }
-    @Test fun `권한이 필요한 백엔드는 sudo 암호를 받아 처리하고 이어서 설치한다`() {
-        val server = FakeServer(); val app = seeded(server); val p = app.profiles.profiles.value.single()
-        app.profiles.save(p.copy(id = "p2", name = "관리자", user = "boss")); app.profiles.save(p.copy(id = "p3", name = "다른 서버", user = "x", host = "10.0.0.9"))
-        show(app, false, Screen.Home, Screen.AddBackend); app.onForeground(); wait("FastFlowLM")
-        rule.onNodeWithText("권한 설정하고 설치 (약 1 GB)").performScrollTo().performClick(); wait("관리자 권한이 필요합니다")
-        rule.onNodeWithText("실행할 명령 보기").performScrollTo().performClick(); wait("90-tether-dev.conf")
-        assertEquals(listOf("dev", "boss"), app.active.value!!.admin.accounts().map { it.user })
-        fun enter(t: String) { rule.onNodeWithText("dev 의 sudo 암호").performScrollTo().performTextInput(t); rule.onNodeWithText("관리자 권한으로 실행").performScrollTo().performClick() }
-        enter("wrong"); wait("암호가 맞지 않습니다"); rule.onAllNodesWithText("wrong", substring = true).assertCountEquals(0); shot("47-sudo-light")
-        assertTrue(server.calls.none { it.first == "engine.install" })
-        enter("right"); rule.waitUntil(10_000) { server.calls.any { it.first == "engine.install" && it.second["id"].toString() == "\"flm\"" } }
-        assertEquals(listOf("wrong", "right"), server.passwords.toList()); assertTrue(server.commands.none { "right" in it || "wrong" in it })
-    }
-    @Test fun `저장된 키가 있으면 새 연결에서 골라 둔다`() {
-        val app = seeded(); show(app, false, Screen.Connections)
-        rule.onNodeWithText("SSH 연결 추가").performScrollTo().performClick(); wait("다른 키 사용"); shot("08-new-connection-light")
-        assertEquals(app.profiles.profiles.value.single().keyId, app.form.keyId); assertNull(app.form.id)
-        rule.onAllNodesWithText("새 키 만들기").assertCountEquals(0)
-        rule.onNodeWithText("다른 키 사용").performClick(); wait("키 가져오기"); rule.onNodeWithText("새 키 만들기").assertIsDisplayed()
+    @Test fun `사전 준비가 필요한 백엔드는 안내만 한다`() {
+        val server = FakeServer(); val app = seeded(server); show(app, false, Screen.Home, Screen.AddBackend); app.onForeground(); wait("FastFlowLM")
+        rule.onNodeWithText("고정할 권한이 없습니다. 서버 사전 준비", substring = true).performScrollTo().assertIsDisplayed(); rule.onNodeWithText("서버 사전 준비 보기").assertExists()
+        rule.onAllNodesWithText("sudo", substring = true).assertCountEquals(0); shot("47-prepare-light")
     }
     @Test fun `모든 배포처에서 찾아 크기를 고르고 설치한다`() {
         val server = FakeServer(); val app = seeded(server); show(app, false, Screen.Home, Screen.Settings, Screen.Backend("llama_cpp"), Screen.FindModel("llama_cpp")); app.onForeground()
@@ -175,6 +192,51 @@ class ScreenTest {
     }
     @Test fun `상태 모니터 어두운 테마`() { val app = seeded(FakeServer()); show(app, true, Screen.Home, Screen.Monitor); app.onForeground(); wait("Tether 합계"); shot("52-monitor-dark") }
     @Test fun `서버 정보`() { val app = seeded(FakeServer()); show(app, false, Screen.Home, Screen.ServerStatus); app.onForeground(); wait("전용 할당(UMA)"); shot("53-host-light") }
+    @Test fun `설정 어두운 테마`() { val app = seeded(FakeServer()); show(app, true, Screen.Home, Screen.Settings); app.onForeground(); wait("업데이트 있음"); shot("20-settings-dark") }
+    @Test fun `프로젝트 편집`() { show(seeded(), false, Screen.Home, Screen.EditProject("pr")); wait("승인 방식"); rule.onNodeWithText("매번 물어보기").assertExists(); shot("26-project-light") }
+    @Test fun `새 워크스페이스는 모두 자동 승인이 기본이고 위험을 알린다`() {
+        show(seeded(), false, Screen.Home, Screen.EditProject(null)); wait("승인 방식")
+        rule.onNodeWithText("모두 자동 승인").assertExists(); rule.onNodeWithText("모델이 실행하는 모든 명령이 확인 없이 실행됩니다.").assertExists(); shot("26-project-new-light")
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(qualifiers = "w411dp-h869dp-xxhdpi")
+class ChatScreenTest : ScreenBase() {
+    @Test fun `세션 목록`() { show(seeded(), false, Screen.Home); wait("회전하면"); shot("10-home-light") }
+    @Test fun `세션 목록 어두운 테마`() { show(seeded(), true, Screen.Home); wait("회전하면"); shot("11-home-dark") }
+    @Test fun `대화`() { show(seeded(), false, Screen.Home, Screen.Chat("t1")); wait("승인 필요"); rule.onNodeWithText("이번 작업에서 같은 도구는 계속 승인").assertIsDisplayed(); shot("12-chat-light") }
+    @Test fun `대화 어두운 테마와 카드 펼치기`() {
+        show(seeded(), true, Screen.Home, Screen.Chat("t1")); wait("승인 필요"); shot("13-chat-dark")
+        rule.onNode(hasScrollAction() and hasAnyDescendant(hasText("명령 실행"))).performTouchInput { swipeDown() }; rule.waitForIdle(); rule.onNodeWithText("파일 고치기").performClick(); shot("14-chat-diff-dark")
+    }
+    @Test fun `프로파일과 thinking 고르기`() {
+        val app = seeded(); show(app, false, Screen.Home, Screen.NewChat("pr")); wait("Qwen 코딩"); rule.onNodeWithText("Qwen 코딩").performClick(); wait("프로파일 관리"); shot("16-profiles-light")
+        rule.onAllNodesWithText("FLUX", substring = true).assertCountEquals(0)
+        rule.onNodeWithText("생각 안 함").performClick(); assertEquals("qwen" to "off", app.active.value!!.choice["new"])
+        rule.onNodeWithText("빠른 답변").performClick(); assertEquals("quick" to "off", app.active.value!!.choice["new"])
+    }
+    @Test fun `작업 중에 보낸 글은 대기열에 보이고 Steer 로 끼워 넣는다`() {
+        val server = FakeServer().apply { lastSeq = 12 }; val app = seeded(server)
+        runBlocking { app.active.value!!.session.open("t1").let { s -> s.view.first { it.loaded }
+            s.onEvent(ev(10, "queue.added", """{"client_id":"q1","text":"끝나면 README 도 고쳐 줘"}""")); s.onEvent(ev(11, "queue.added", """{"client_id":"q2","text":"테스트 이름은 영어로"}""")); s.onEvent(ev(12, "queue.steered", """{"client_id":"q2"}""")) } }
+        show(app, false, Screen.Home, Screen.Chat("t1")); app.onForeground(); wait("대기열 2개"); wait("지금 단계가 끝나면 전달합니다"); rule.waitUntil(10_000) { app.active.value!!.session.api != null }
+        rule.onNodeWithContentDescription("중단").assertIsEnabled(); rule.onAllNodesWithContentDescription("대기열에 넣기").assertCountEquals(0); shot("48-queue-light")
+        rule.onNodeWithText("Steer").performClick(); rule.waitUntil(5_000) { server.calls.any { it.first == "queue.steer" && it.second["client_id"].toString() == "\"q1\"" } }
+        rule.waitForIdle(); rule.onAllNodesWithContentDescription("대기열에서 꺼내 고치기").onFirst().performClick(); wait("끝나면 README 도 고쳐 줘"); rule.waitUntil(5_000) { server.calls.any { it.first == "queue.remove" } }
+    }
+    @Test fun `단추는 하나고 글이 있으면 언제나 보낼 수 있다`() {
+        val app = seeded(); show(app, false, Screen.Home, Screen.Chat("t1")); wait("승인 필요")
+        fun icon(n: String) = rule.onAllNodesWithContentDescription(n, useUnmergedTree = true)
+        icon("중단").assertCountEquals(1); icon("대기열에 넣기").assertCountEquals(0)
+        rule.onNode(hasSetTextAction()).performTextInput("다음 일"); icon("중단").assertCountEquals(0); rule.onNodeWithContentDescription("대기열에 넣기").assertIsEnabled(); shot("49-typed-light")
+        rule.onNode(hasSetTextAction()).performTextClearance(); icon("중단").assertCountEquals(1)
+    }
+    @Test fun `쉬고 있을 때 빈 입력칸의 보내기는 꺼져 있다`() {
+        val app = seeded(); show(app, false, Screen.Home, Screen.NewChat("pr")); wait("Qwen 코딩")
+        rule.onNodeWithContentDescription("보내기").assertIsNotEnabled(); rule.onNode(hasSetTextAction()).performTextInput("안녕"); rule.onNodeWithContentDescription("보내기").assertIsEnabled()
+    }
     @Test fun `서브에이전트의 승인과 만든 영상`() {
         val app = seeded(); runBlocking { app.active.value!!.session.store.append("t2", listOf(
             ev(1, "turn.started", """{"text":"표지 영상을 만들고 글을 정리해 줘","client_id":"z"}""", "t2"),
@@ -187,8 +249,5 @@ class ScreenTest {
         rule.onNodeWithText("작업 과정 보기").performScrollTo().performClick(); wait("지시는 원래 세션에서"); assertEquals(Screen.Subagent("c1", "빠른 답변", "pr2"), nav.top)
         rule.onAllNodesWithContentDescription("보내기").assertCountEquals(0)
     }
-    @Test fun `키 관리와 사용 중 경고`() { show(seeded(), false, Screen.Keys()); wait("사용 중: 작업용 서버"); shot("24-keys-light"); rule.onNodeWithContentDescription("삭제").performClick(); wait("작업용 서버 (dev@10.0.0.8)"); shot("25-key-inuse-light") }
-    @Test fun `프로젝트 편집`() { show(seeded(), false, Screen.Home, Screen.EditProject("pr")); wait("승인 방식"); shot("26-project-light") }
     @Test @Config(qualifiers = "w869dp-h411dp-land-xxhdpi") fun `가로 화면`() { show(seeded(), false, Screen.Home, Screen.Chat("t1")); wait("승인 필요"); shot("30-chat-land-light") }
-    @Test @Config(fontScale = 1.8f) fun `큰 글자`() { show(seeded(), false, Screen.Home); wait("회전하면"); shot("31-home-bigfont-light") }
 }

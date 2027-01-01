@@ -35,6 +35,18 @@ class TimelineTest {
         assertNull(b.activeTurn)
     }
 
+    @Test fun `대기열은 시작하거나 끼워 넣거나 지우면 빠진다`() {
+        val b = TimelineBuilder(); b.apply(turn[0])
+        for (c in listOf("x", "y", "z")) b.apply(ev("queue.added", """{"client_id":"$c","text":"$c!","profile_id":"m","thinking":"low"}"""))
+        b.apply(ev("queue.steered", """{"client_id":"y"}""")); b.apply(ev("queue.removed", """{"client_id":"x"}"""))
+        assertEquals(listOf(QueuedMessage("y", "y!", true), QueuedMessage("z", "z!")), b.queue)
+        b.apply(ev("turn.steered", """{"client_id":"y","text":"y!"}"""))
+        assertTrue((b.snapshot().last() as TimelineItem.User).steered)
+        b.apply(ev("queue.steered", """{"client_id":"z"}""")); b.apply(ev("turn.completed", """{"status":"interrupted"}"""))
+        assertEquals(listOf(QueuedMessage("z", "z!")), b.queue)
+        b.apply(ev("turn.started", """{"text":"z!","client_id":"z"}""")); assertEquals(emptyList<QueuedMessage>(), b.queue)
+    }
+
     @Test fun `delta 를 지우고 재생해도 결과가 같다`() {
         val full = TimelineBuilder(); turn.forEach(full::apply)
         val pruned = TimelineBuilder(); turn.filterNot { it.type.endsWith(".delta") || it.type == "tool.output" }.forEach(pruned::apply)

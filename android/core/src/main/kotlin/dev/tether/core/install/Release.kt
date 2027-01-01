@@ -2,7 +2,7 @@ package dev.tether.core.install
 
 import dev.tether.core.model.PROTOCOL_VERSION
 import dev.tether.core.model.TetherJson
-import dev.tether.core.ssh.UploadSource
+import dev.tether.ssh.UploadSource
 import kotlinx.serialization.Serializable
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer

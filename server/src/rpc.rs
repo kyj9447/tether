@@ -2,7 +2,7 @@
 use crate::app::*;
 use crate::backend;
 use crate::config;
-use crate::store::Project;
+use crate::store::{Project, Queued};
 use crate::util::*;
 use crate::{adapters, agent, engine, files, http_model, hub, jobs, model, models, sys};
 use serde_json::{json, Map, Value};
@@ -431,7 +431,7 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
         "model.install" => {
             let e = engine::find(s(p, "engine")?)?;
             let (id, v, src) = (s(p, "id")?, s(p, "variant")?, source(p, e.id)?);
-            // SnowLLM 의 모델은 저장소가 아니라 레시피 이름이다
+            // SnowLLM 과 Strata 의 모델은 저장소가 아니라 엔진이 정한 이름이다
             let ok = |x: &str| {
                 !x.is_empty()
                     && x.len() <= 300
@@ -439,7 +439,7 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
                     && !x.contains("..")
                     && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:+@".contains(&b))
             };
-            if !(ok(v) && if e.id == "snowllm" { ok(id) } else { hub::valid_repo(id) }) {
+            if !(ok(v) && if matches!(e.id, "snowllm" | "strata") { ok(id) } else { hub::valid_repo(id) }) {
                 return Err(RpcError::invalid("모델 이름이 올바르지 않습니다"));
             }
             let title = format!("{} 받기", id.rsplit('/').next().unwrap_or(id));
@@ -510,7 +510,16 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
             if Value::from(text).to_string().len() > 3 << 20 {
                 return Err(RpcError::invalid("메시지가 너무 깁니다"));
             }
-            app.start_turn(s(p, "thread_id")?, client, text, s(p, "profile_id")?, s(p, "thinking")?)
+            let q = Queued { client_id: client.into(), text: text.into(), profile_id: s(p, "profile_id")?.into(), thinking: s(p, "thinking")?.into() };
+            app.start_turn(s(p, "thread_id")?, q, p.get("queue").is_some_and(|v| v == true))
+        }
+        "queue.steer" => {
+            app.steer(s(p, "thread_id")?, s(p, "client_id")?)?;
+            Ok(json!({}))
+        }
+        "queue.remove" => {
+            app.dequeue(s(p, "thread_id")?, s(p, "client_id")?)?;
+            Ok(json!({}))
         }
         "turn.interrupt" => {
             let id = s(p, "thread_id")?;

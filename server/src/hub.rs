@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::engine;
 use crate::jobs::Ctx;
+use crate::util::clip;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -339,6 +340,16 @@ pub async fn search(app: &App, engine: &str, q: &str, cursor: Option<&str>) -> a
                     items.push(
                         json!({"id": m, "name": m, "author": r["repo"].as_str().and_then(|x| x.split('/').next()), "official": true, "tools": true, "source": "huggingface"}),
                     );
+                }
+            }
+            fixed(items)
+        }
+        "strata" => {
+            let mut items: Vec<Value> = vec![];
+            for r in strata_rows(app).await? {
+                let (id, name) = (r["family"].as_str().unwrap_or(""), r["family_title"].as_str().unwrap_or(""));
+                if strata_fit(&r, b) != "no" && matches(q, &format!("{id} {name}")) && !items.iter().any(|i| i["id"] == id) {
+                    items.push(json!({"id": id, "name": name, "author": null, "official": true, "tools": true, "source": "huggingface"}));
                 }
             }
             fixed(items)
@@ -780,6 +791,21 @@ pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow
             let src = recipes(app).await?.into_iter().find(|r| r["model"] == id).and_then(|r| r["repo"].as_str().map(String::from));
             (l, json!({"url": src.map(|s| format!("https://huggingface.co/{s}")), "license": null, "gated": false, "context": null, "tools": true}))
         }
+        "strata" => {
+            let rows: Vec<Value> = strata_rows(app).await?.into_iter().filter(|r| r["family"] == id).collect();
+            let l = rows
+                .iter()
+                .map(|r| {
+                    let m = r["model"].as_str().unwrap_or("");
+                    let mut v = var(m, m, gb(&r["download_gb"]), 0);
+                    v["fit"] = json!(strata_fit(r, b));
+                    v["recommended"] = r["recommended"].clone();
+                    v
+                })
+                .collect();
+            let max = rows.iter().filter_map(|r| r["context"].as_u64()).max();
+            (l, json!({"url": "https://github.com/Niko1221/Strata", "license": null, "gated": false, "context": max, "tools": true}))
+        }
         _ => anyhow::bail!("없는 엔진입니다"),
     };
     anyhow::ensure!(!list.is_empty(), "이 엔진으로 실행할 수 있는 파일이 없습니다");
@@ -788,7 +814,7 @@ pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow
         .iter()
         .find_map(|p| list.iter().position(|v| ok(v) && v["label"].as_str().is_some_and(|l| l.split(" · ").next().unwrap_or("").eq_ignore_ascii_case(p))))
         .or_else(|| list.iter().rposition(ok));
-    if let Some(i) = best {
+    if let Some(i) = best.filter(|_| !list.iter().any(|v| v["recommended"] == true)) {
         list[i]["recommended"] = json!(true);
     }
     // 실행할 수 없는 크기는 보이지 않는다
@@ -833,6 +859,34 @@ fn hgn_files<'a>(h: &Hgn, r: &'a Repo) -> anyhow::Result<Vec<&'a Remote>> {
     }
     v.extend(r.files.iter().filter(|f| f.path.starts_with("tokenizer/")));
     Ok(v)
+}
+
+fn gb(v: &Value) -> u64 {
+    (v.as_f64().unwrap_or(0.0) * 1e9) as u64
+}
+/// 설치된 Strata 가 지원하는 모델. 이 서버에서 쓸 만한지도 Strata 가 판단한다.
+async fn strata_rows(app: &App) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(engine::installed(&app.paths, "strata").is_some(), "Strata 는 엔진을 먼저 설치해야 지원 모델을 볼 수 있습니다");
+    let mut c = tokio::process::Command::new(engine::dir(&app.paths, "strata").join("current/list"));
+    c.envs(engine::strata_env(&app.paths, None)).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let o = tokio::time::timeout(Duration::from_secs(30), c.output()).await??;
+    let rows: Vec<Value> = o.stdout.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
+    anyhow::ensure!(o.status.success() && !rows.is_empty(), "Strata 의 모델 목록을 읽을 수 없습니다");
+    Ok(rows)
+}
+/// 디스크 공간은 내려받기 전에 따로 확인하므로 메모리 판정만 본다
+fn strata_fit(r: &Value, b: (u64, u64)) -> &'static str {
+    let v = r["mem_verdict"].as_str().filter(|v| !v.is_empty()).or(r["verdict"].as_str()).unwrap_or("");
+    // 메모리의 몇 배를 디스크에서 읽어야 하면 실행은 돼도 쓸 수 없다
+    if gb(&r["fit_gb"]) > b.1.saturating_mul(3) {
+        return "no";
+    }
+    match v {
+        "fits" if fit(gb(&r["fit_gb"]), b) == "busy" => "busy",
+        "fits" => "ok",
+        "no" => "no",
+        _ => "slow",
+    }
 }
 
 /// 설치된 SnowLLM 이 지원하는 모델. 모델·정밀도마다 추측 디코딩이 가장 좋은 것 하나만 고른다.
@@ -899,6 +953,9 @@ pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, source: &str, id: &
     let token = app.secrets.get(TOKEN);
     if engine == "snowllm" {
         return fetch_snow(app, ctx, id, variant, dir, token).await;
+    }
+    if engine == "strata" {
+        return fetch_strata(app, ctx, id, variant, dir, token).await;
     }
     let short = id.rsplit('/').next().unwrap_or(id);
     let d = dir.to_string_lossy();
@@ -1069,6 +1126,79 @@ async fn fetch_snow(app: &App, ctx: &Ctx, id: &str, variant: &str, dir: &Path, t
         weights: bytes,
         bytes,
     })
+}
+
+/// 계열에 맞는 실행 파일과 모델을 공식 명령으로 받는다. 해시 확인과 이어받기도 그 명령이 한다.
+async fn fetch_strata(app: &App, ctx: &Ctx, id: &str, variant: &str, dir: &Path, token: Option<String>) -> anyhow::Result<Fetched> {
+    let r = strata_rows(app).await?.into_iter().find(|r| r["family"] == id && r["model"] == variant);
+    let r = r.ok_or_else(|| anyhow::anyhow!("설치된 Strata 가 지원하지 않는 모델입니다"))?;
+    let bytes = gb(&r["download_gb"]);
+    std::fs::create_dir_all(dir)?;
+    need_space(dir, bytes.saturating_sub(used(dir)))?;
+    need_space(&engine::dir(&app.paths, "strata"), 2 * GIB)?;
+    ctx.step("실행 파일 받는 중 (약 0.5GB)".into());
+    let log = dir.join("fetch.jsonl");
+    let mut c = tokio::process::Command::new("/bin/sh");
+    c.args(["-c", "exec \"$@\" >\"$0\""]).arg(&log).arg(engine::dir(&app.paths, "strata").join("current/bin/strata"));
+    c.args(["install", "--family", id, "--model", variant, "--context", "32768", "--vision", "no", "--yes", "--no-start", "--output", "jsonl"]);
+    c.arg("--data-dir").arg(dir.join("setup")).arg("--models-dir").arg(dir.join("files"));
+    c.envs(engine::strata_env(&app.paths, Some(dir))).current_dir(dir).stdin(std::process::Stdio::null());
+    if let Some(t) = token {
+        c.env("HF_TOKEN", t);
+    }
+    std::fs::write(&log, "")?;
+    let watch = async {
+        let (mut at, mut label, mut rest) = (0u64, String::new(), String::new());
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Ok(new) = read_from(&log, at) else { continue };
+            at += new.len() as u64;
+            rest.push_str(&String::from_utf8_lossy(&new));
+            let whole = rest.rfind('\n').map_or(0, |i| i + 1);
+            let lines: String = rest.drain(..whole).collect();
+            let last = lines.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).rfind(|v| v["event"] == "progress");
+            let Some(v) = last else { continue };
+            let name = v["label"].as_str().unwrap_or("");
+            if name != label {
+                label = name.into();
+                ctx.step(format!("{} 내려받기", clip(name, 80)));
+            }
+            if let (Some(d), Some(t)) = (v["done_bytes"].as_u64(), v["total_bytes"].as_u64()) {
+                ctx.progress(d.min(t), t);
+            }
+        }
+    };
+    let done = tokio::select! {
+        r = engine::run_script(app, ctx, c) => r,
+        _ = watch => Ok(()),
+    };
+    let _ = std::fs::remove_file(&log);
+    done?;
+    let bytes = used(&dir.join("files"));
+    ctx.progress(bytes, bytes);
+    Ok(Fetched {
+        name: format!("{} {variant}", r["family_title"].as_str().unwrap_or(id)),
+        model: None,
+        settings: json!({"model_dir": dir.to_string_lossy(), "family": id, "variant": variant}),
+        // 이 계열은 생각을 끌 수 없다
+        efforts: if id == "glimmer" { vec!["low", "medium", "high"] } else { vec!["off", "low", "medium", "high"] },
+        template: false,
+        tools: true,
+        vision: false,
+        // KV 캐시는 Strata 가 모델과 함께 배분하고 따로 알려 주지 않는다
+        kv: None,
+        context: r["context"].as_u64(),
+        weights: gb(&r["fit_gb"]),
+        bytes,
+    })
+}
+fn read_from(p: &Path, at: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let mut f = std::fs::File::open(p)?;
+    f.seek(std::io::SeekFrom::Start(at))?;
+    let mut v = vec![];
+    f.read_to_end(&mut v)?;
+    Ok(v)
 }
 
 /// 실제로 쓴 디스크 양

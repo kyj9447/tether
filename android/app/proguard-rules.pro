@@ -8,5 +8,5 @@
 -dontwarn org.newsclub.net.unix.**
 -dontwarn org.bouncycastle.**
 # JSch 설정이 이름으로 만드는 클래스 (SshCrypto)
--keep class dev.tether.core.ssh.ProbeOnlyNone { *; }
--keep class dev.tether.core.ssh.RefusedAuth { *; }
+-keep class dev.tether.ssh.ProbeOnlyNone { *; }
+-keep class dev.tether.ssh.RefusedAuth { *; }

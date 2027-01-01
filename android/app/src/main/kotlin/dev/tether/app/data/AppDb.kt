@@ -7,8 +7,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import dev.tether.core.model.TetherJson
 import dev.tether.core.model.ThreadEvent
-import dev.tether.core.ssh.HostKey
-import dev.tether.core.ssh.SshTarget
+import dev.tether.keys.KeyTable
+import dev.tether.ssh.HostKey
+import dev.tether.ssh.SshTarget
 import dev.tether.core.sync.EventStore
 import dev.tether.core.sync.PendingTurn
 import dev.tether.core.sync.supersededDeltaType
@@ -19,28 +20,21 @@ import kotlinx.serialization.json.JsonObject
 
 data class Profile(
     val id: String, val name: String, val host: String, val port: Int, val user: String, val keyId: String,
-    val pin: HostKey?, val setupDone: Boolean,
+    val pin: HostKey?, val setupDone: Boolean, val cloudflare: Boolean = false,
 ) {
-    val target get() = SshTarget(host, port, user)
-    val address get() = "$user@$host" + if (port == 22) "" else ":$port"
+    val target get() = SshTarget(host, port, user, cloudflare)
+    val address get() = "$user@$host" + if (cloudflare) " (Cloudflare)" else if (port == 22) "" else ":$port"
 }
 
-/** 화면이 볼 수 있는 키 정보. 개인키는 여기에 없다. */
-data class KeyInfo(
-    val id: String, val name: String, val algorithm: String, val publicKeyLine: String, val fingerprint: String,
-    val generated: Boolean, val encrypted: Boolean, val passphraseSaved: Boolean, val createdAt: Long,
-)
-
-class AppDb(context: Context, name: String? = "tether.db") : SQLiteOpenHelper(context, name, null, 1) {
+class AppDb(context: Context, name: String? = "tether.db") : SQLiteOpenHelper(context, name, null, 2) {
     init { setWriteAheadLoggingEnabled(true) }
 
     override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("""CREATE TABLE ssh_keys(id TEXT PRIMARY KEY, name TEXT NOT NULL, algorithm TEXT NOT NULL, public_line TEXT NOT NULL,
-            fingerprint TEXT NOT NULL, generated INTEGER NOT NULL, encrypted INTEGER NOT NULL, sealed_key BLOB NOT NULL, sealed_pass BLOB, created_at INTEGER NOT NULL)""")
+        db.execSQL(KeyTable.CREATE)
         db.execSQL("""CREATE TABLE profiles(id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL,
-            key_id TEXT NOT NULL REFERENCES ssh_keys(id) ON DELETE RESTRICT, pin_type TEXT, pin_key TEXT, pin_fp TEXT, setup_done INTEGER NOT NULL, created_at INTEGER NOT NULL)""")
+            key_id TEXT NOT NULL REFERENCES ssh_keys(id) ON DELETE RESTRICT, pin_type TEXT, pin_key TEXT, pin_fp TEXT, setup_done INTEGER NOT NULL, created_at INTEGER NOT NULL, cloudflare INTEGER NOT NULL DEFAULT 0)""")
         db.execSQL("""CREATE TABLE events(profile TEXT NOT NULL, thread TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, turn TEXT, type TEXT NOT NULL,
             item TEXT, data TEXT NOT NULL, PRIMARY KEY(profile, thread, seq)) WITHOUT ROWID""")
         db.execSQL("CREATE TABLE cursors(profile TEXT NOT NULL, thread TEXT NOT NULL, last_seq INTEGER NOT NULL, PRIMARY KEY(profile, thread)) WITHOUT ROWID")
@@ -48,19 +42,21 @@ class AppDb(context: Context, name: String? = "tether.db") : SQLiteOpenHelper(co
         db.execSQL("CREATE TABLE cache(profile TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(profile, key)) WITHOUT ROWID")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE profiles ADD COLUMN cloudflare INTEGER NOT NULL DEFAULT 0")
+    }
 
     // ---- 프로필 ----
 
-    fun profiles(): List<Profile> = readableDatabase.rawQuery("SELECT id,name,host,port,user,key_id,pin_type,pin_key,pin_fp,setup_done FROM profiles ORDER BY created_at", null).map {
+    fun profiles(): List<Profile> = readableDatabase.rawQuery("SELECT id,name,host,port,user,key_id,pin_type,pin_key,pin_fp,setup_done,cloudflare FROM profiles ORDER BY created_at", null).map {
         Profile(it.getString(0), it.getString(1), it.getString(2), it.getInt(3), it.getString(4), it.getString(5),
-            if (it.isNull(7)) null else HostKey(it.getString(6), it.getString(7), it.getString(8)), it.getInt(9) != 0)
+            if (it.isNull(7)) null else HostKey(it.getString(6), it.getString(7), it.getString(8)), it.getInt(9) != 0, it.getInt(10) != 0)
     }
 
     fun saveProfile(p: Profile) {
         val v = ContentValues().apply {
             put("name", p.name); put("host", p.host); put("port", p.port); put("user", p.user); put("key_id", p.keyId)
-            put("pin_type", p.pin?.type); put("pin_key", p.pin?.keyBase64); put("pin_fp", p.pin?.fingerprint); put("setup_done", if (p.setupDone) 1 else 0)
+            put("pin_type", p.pin?.type); put("pin_key", p.pin?.keyBase64); put("pin_fp", p.pin?.fingerprint); put("setup_done", if (p.setupDone) 1 else 0); put("cloudflare", if (p.cloudflare) 1 else 0)
         }
         if (writableDatabase.update("profiles", v, "id=?", arrayOf(p.id)) == 0) {
             v.put("id", p.id); v.put("created_at", System.currentTimeMillis())
@@ -72,26 +68,6 @@ class AppDb(context: Context, name: String? = "tether.db") : SQLiteOpenHelper(co
         for (t in listOf("events", "cursors", "pending", "cache")) db.delete(t, "profile=?", arrayOf(id))
         db.delete("profiles", "id=?", arrayOf(id)); Unit
     }
-
-    // ---- 키 ----
-
-    fun keys(): List<KeyInfo> = readableDatabase.rawQuery("SELECT id,name,algorithm,public_line,fingerprint,generated,encrypted,sealed_pass IS NOT NULL,created_at FROM ssh_keys ORDER BY created_at", null).map {
-        KeyInfo(it.getString(0), it.getString(1), it.getString(2), it.getString(3), it.getString(4), it.getInt(5) != 0, it.getInt(6) != 0, it.getInt(7) != 0, it.getLong(8))
-    }
-
-    fun insertKey(k: KeyInfo, sealedKey: ByteArray, sealedPass: ByteArray?) {
-        writableDatabase.insertOrThrow("ssh_keys", null, ContentValues().apply {
-            put("id", k.id); put("name", k.name); put("algorithm", k.algorithm); put("public_line", k.publicKeyLine); put("fingerprint", k.fingerprint)
-            put("generated", if (k.generated) 1 else 0); put("encrypted", if (k.encrypted) 1 else 0); put("sealed_key", sealedKey); put("sealed_pass", sealedPass); put("created_at", k.createdAt)
-        })
-    }
-
-    fun updateKey(id: String, name: String, publicLine: String) {
-        writableDatabase.update("ssh_keys", ContentValues().apply { put("name", name); put("public_line", publicLine) }, "id=?", arrayOf(id))
-    }
-    fun deleteKey(id: String) { writableDatabase.delete("ssh_keys", "id=?", arrayOf(id)) }
-    fun sealedKey(id: String): Pair<ByteArray, ByteArray?>? =
-        readableDatabase.rawQuery("SELECT sealed_key, sealed_pass FROM ssh_keys WHERE id=?", arrayOf(id)).map { it.getBlob(0) to (if (it.isNull(1)) null else it.getBlob(1)) }.firstOrNull()
 
     fun <T> tx(block: (SQLiteDatabase) -> T): T {
         val db = writableDatabase

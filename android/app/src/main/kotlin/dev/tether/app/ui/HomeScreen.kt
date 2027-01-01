@@ -1,19 +1,18 @@
 package dev.tether.app.ui
 
+import dev.tether.design.*
+import dev.tether.keys.KeysRoute
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tether.app.ActiveProfile
 import dev.tether.app.BuildConfig
@@ -23,14 +22,16 @@ import dev.tether.app.canUpdate
 import dev.tether.app.serverOutdated
 import dev.tether.core.model.Project
 import dev.tether.core.model.ThreadInfo
-import dev.tether.core.ssh.SshException
+import dev.tether.ssh.SshException
 import dev.tether.core.sync.*
 import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun ConnDot(state: ConnState) {
-    val c = when (state) { is ConnState.Online -> LocalExtra.current.ok; is ConnState.Blocked -> MaterialTheme.colorScheme.error; ConnState.Offline -> MaterialTheme.colorScheme.outline; else -> Color(0xFFE0A030) }
-    Box(Modifier.size(8.dp).clip(CircleShape).background(c))
+    val c = Tok.color
+    // 채움 = 연결됨, 빈 원 = 끊김. 옆에 글이 함께 있다.
+    val m = Modifier.size(Tok.size.dot).clip(Tok.shape.button)
+    Box(when (state) { is ConnState.Online -> m.background(c.ink); is ConnState.Blocked -> m.background(c.error); ConnState.Offline -> m.border(Tok.stroke.strong, c.faint, Tok.shape.button); else -> m.background(c.faint) })
 }
 fun connLabel(s: ConnState) = when (s) { is ConnState.Online -> "연결됨"; is ConnState.Connecting -> "연결 중"; is ConnState.Waiting -> "다시 연결하는 중"; is ConnState.Blocked -> "연결 중단"; ConnState.Offline -> "연결 안 됨" }
 
@@ -44,12 +45,12 @@ fun ConnBanner(active: ActiveProfile) {
             val e = c.cause
             if (e is SshException.PassphraseNeeded) { PassphrasePanel(e.keyId) { active.session.connection.start() }; return }
             Notice(e.message.orEmpty(), error = true) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Tok.space.md)) {
                     when (e) {
                         is NotInstalledException -> SoftButton("서버 설치", { nav.go(Screen.Setup()) })
                         is ServerOutdatedException -> SoftButton("서버 업데이트", { nav.go(Screen.Setup()) })
                         is AppOutdatedException -> AppUpdateButton(e)
-                        is SshException.AuthFailed -> SoftButton("공개키 등록", { active.profile?.let { p -> app.form = ProfileForm(p.id, p.name, p.host, p.port.toString(), p.user, p.keyId); nav.go(Screen.RegisterKey(p.keyId, true)) } })
+                        is SshException.AuthFailed -> SoftButton("키 관리에서 공개키 등록", { active.profile?.let { p -> nav.go(Screen.Keys(KeysRoute.Register(p.keyId))) } })
                         is SshException.HostKeyChanged, is SshException.KeyUnusable -> SoftButton("연결 확인", { nav.go(Screen.Connections) })
                         is SshException.HostKeyUnknown -> SoftButton("지문 확인", { nav.go(Screen.Setup()) })
                         else -> Unit
@@ -84,12 +85,10 @@ fun VersionNotice(active: ActiveProfile) {
 
 @Composable
 private fun StatusStrip(text: String, detail: String?, onRetry: (() -> Unit)?) {
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Row(Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Spinner(14.dp); Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) { Text(text, style = MaterialTheme.typography.bodySmall); if (detail != null) Hint(detail) }
-            if (onRetry != null) TextButton(onRetry) { Text("지금 연결") }
-        }
+    Row(Modifier.fillMaxWidth().heightIn(min = Tok.size.control), verticalAlignment = Alignment.CenterVertically) {
+        Spinner(); Spacer(Modifier.width(Tok.space.md))
+        Column(Modifier.weight(1f)) { Text(text, style = Tok.text.hint); if (detail != null) Hint(detail) }
+        if (onRetry != null) TextBtn(onRetry) { Text("지금 연결") }
     }
 }
 
@@ -118,32 +117,24 @@ fun HomeScreen() {
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = Tok.color.bg,
         topBar = {
-            TopAppBar(
-                navigationIcon = { if (nav.stack.size > 1) IconButton({ nav.back() }) { Icon(Ico.Back, "SSH 연결 목록") } },
-                title = {
-                    Column {
-                        Text(active.profile?.name ?: "Tether", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Row(verticalAlignment = Alignment.CenterVertically) { ConnDot(conn); Spacer(Modifier.width(6.dp)); Hint(connLabel(conn)) }
-                    }
-                },
-                actions = {
-                    IconButton({ nav.go(Screen.Monitor) }) { Icon(Ico.Chart, "서버 상태") }
-                    IconButton({ nav.go(Screen.Settings) }) { Icon(Ico.Settings, "설정") }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background))
+            Header(active.profile?.name ?: "Tether", if (nav.stack.size > 1) ({ nav.back() }) else null, "SSH 연결 목록",
+                sub = { Row(verticalAlignment = Alignment.CenterVertically) { ConnDot(conn); Spacer(Modifier.width(Tok.space.sm)); Hint(connLabel(conn)) } }) {
+                IconBtn({ nav.go(Screen.Monitor) }) { Icon(Ico.Chart, "서버 상태") }
+                IconBtn({ nav.go(Screen.Settings) }) { Icon(Ico.Settings, "설정") }
+            }
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            Column(Modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.xs), Arrangement.spacedBy(Tok.space.md)) {
                 ConnBanner(active)
                 VersionNotice(active)
                 if (conn is ConnState.Online) syncError?.let { Notice(it, error = true) { SoftButton("다시 읽기", { act.run { session.refreshAll() } }, busy = act.busy) } }
                 ErrorNotice(act)
             }
             if (projects.isEmpty()) Empty("첫 워크스페이스를 만드세요", "워크스페이스는 서버의 폴더 하나입니다. 모델은 그 폴더에서 파일을 읽고 고칩니다.", "워크스페이스 만들기", conn is ConnState.Online) { nav.go(Screen.EditProject(null)) }
-            else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) {
+            else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Tok.space.xxxl)) {
                 groups.forEach { (p, list) ->
                     val open = p.id !in closed
                     item(key = "w${p.id}") { WorkspaceRow(p, open, { closed = if (open) closed + p.id else closed - p.id }, { nav.go(Screen.EditProject(p.id)) }) { nav.go(Screen.NewChat(p.id)) } }
@@ -151,14 +142,14 @@ fun HomeScreen() {
                         // 진행 중인 것은 접지 않는다
                         val shown = if (p.id in all) list else list.take(maxOf(FEW, list.count { it.active }))
                         items(shown, key = { it.id }) { t -> ThreadRow(t, pending.any { it.threadId == t.id && it.state != PendingState.ACCEPTED }, act) { nav.go(Screen.Chat(t.id)) } }
-                        if (list.isEmpty()) item(key = "e${p.id}") { Hint(if (archived) "보관한 세션이 없습니다" else "아직 세션이 없습니다", Modifier.padding(start = 54.dp, bottom = 10.dp)) }
-                        if (shown.size < list.size) item(key = "m${p.id}") { TextButton({ all = all + p.id }, Modifier.padding(start = 42.dp)) { Text("이전 세션 ${list.size - shown.size}개 더 보기") } }
+                        if (list.isEmpty()) item(key = "e${p.id}") { Hint(if (archived) "보관한 세션이 없습니다" else "아직 세션이 없습니다", Modifier.padding(start = Tok.size.indent, bottom = Tok.space.md)) }
+                        if (shown.size < list.size) item(key = "m${p.id}") { TextBtn({ all = all + p.id }, Modifier.padding(start = Tok.size.indent - Tok.space.lg)) { Text("이전 세션 ${list.size - shown.size}개 더 보기") } }
                     }
                 }
                 item(key = "add") {
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), Arrangement.spacedBy(4.dp)) {
+                    Column(Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.lg), Arrangement.spacedBy(Tok.space.xs)) {
                         SoftButton("워크스페이스 추가", { nav.go(Screen.EditProject(null)) }, Modifier.fillMaxWidth(), Ico.Add, enabled = conn is ConnState.Online)
-                        if (archived || threads.any { it.archived }) TextButton({ archived = !archived }, Modifier.fillMaxWidth()) { Text(if (archived) "보관함 닫기" else "보관한 세션 보기") }
+                        if (archived || threads.any { it.archived }) TextBtn({ archived = !archived }, Modifier.fillMaxWidth()) { Text(if (archived) "보관함 닫기" else "보관한 세션 보기") }
                     }
                 }
             }
@@ -168,24 +159,24 @@ fun HomeScreen() {
 
 @Composable
 private fun WorkspaceRow(p: Project, open: Boolean, onToggle: () -> Unit, onEdit: () -> Unit, onNew: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Ico.Folder, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(16.dp))
+    Row(Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = Tok.space.xl, end = Tok.space.sm, top = Tok.space.lg, bottom = Tok.space.xs), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Ico.Folder, null, Modifier.size(Tok.size.icon), tint = Tok.color.sub); Spacer(Modifier.width(Tok.space.lg))
         Column(Modifier.weight(1f)) {
-            Text(p.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(p.name, style = Tok.text.heading, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Hint(listOfNotNull(p.path, p.git?.branch?.let { it + if (p.git?.dirty == true) " (변경 있음)" else "" }).joinToString(", "))
         }
-        Icon(if (open) Ico.Up else Ico.Down, if (open) "세션 접기" else "세션 펼치기", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.outline)
-        IconButton(onEdit) { Icon(Ico.More, "${p.name} 설정", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
-        IconButton(onNew) { Icon(Ico.Add, "${p.name}에 새 세션", tint = MaterialTheme.colorScheme.primary) }
+        Icon(if (open) Ico.Up else Ico.Down, if (open) "세션 접기" else "세션 펼치기", Modifier.size(Tok.size.iconS), tint = Tok.color.faint)
+        IconBtn(onEdit) { Icon(Ico.More, "${p.name} 설정", tint = Tok.color.sub) }
+        IconBtn(onNew) { Icon(Ico.Add, "${p.name}에 새 세션", tint = Tok.color.ink) }
     }
 }
 
 @Composable
 private fun Empty(title: String, text: String, button: String?, enabled: Boolean, onClick: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(32.dp), Arrangement.spacedBy(12.dp, Alignment.CenterVertically), Alignment.CenterHorizontally) {
-        Text(title, style = MaterialTheme.typography.titleMedium)
-        if (text.isNotEmpty()) Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        if (button != null) Button(onClick, enabled = enabled, shape = MaterialTheme.shapes.medium) { Text(button) }
+    Column(Modifier.fillMaxSize().padding(Tok.space.xxxl), Arrangement.spacedBy(Tok.space.lg, Alignment.CenterVertically), Alignment.CenterHorizontally) {
+        Text(title, style = Tok.text.heading)
+        if (text.isNotEmpty()) Text(text, style = Tok.text.note, color = Tok.color.sub, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        if (button != null) FillBtn(onClick, enabled = enabled) { Text(button) }
     }
 }
 
@@ -193,31 +184,30 @@ private fun Empty(title: String, text: String, button: String?, enabled: Boolean
 private fun ThreadRow(t: ThreadInfo, unsent: Boolean, act: Action, onClick: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Box {
-        Row(Modifier.fillMaxWidth().combinedClickable(onLongClick = { menu = true }, onClick = onClick).padding(start = 54.dp, end = 20.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().combinedClickable(onLongClick = { menu = true }, onClick = onClick).padding(start = Tok.size.indent, end = Tok.space.xl, top = Tok.space.md, bottom = Tok.space.md), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(t.title?.ifBlank { null } ?: "새 세션", style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(t.title?.ifBlank { null } ?: "새 세션", style = Tok.text.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Hint(ago(t.updatedAt))
             }
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(Tok.space.md))
             when {
-                unsent -> Badge("보내는 중", MaterialTheme.colorScheme.surfaceContainerHigh)
-                t.state == "waiting_approval" -> Badge("승인 필요", MaterialTheme.colorScheme.tertiaryContainer)
-                t.state == "running" -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                unsent -> Badge("보내는 중")
+                t.state == "waiting_approval" -> Badge("승인 필요", strong = true)
+                t.state == "running" -> Spinner()
             }
         }
         ThreadMenu(t, menu, { menu = false }, act, onGone = {})
     }
 }
-@Composable fun Badge(text: String, color: Color) = Surface(shape = CircleShape, color = color) { Text(text, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium) }
 
 @Composable
 fun ThreadMenu(t: ThreadInfo, open: Boolean, onDismiss: () -> Unit, act: Action, onGone: () -> Unit) {
     val session = LocalProfile.current.session
     var rename by remember { mutableStateOf(false) }; var remove by remember { mutableStateOf(false) }
-    DropdownMenu(open, onDismiss) {
-        DropdownMenuItem({ Text("이름 바꾸기") }, { onDismiss(); rename = true }, leadingIcon = { Icon(Ico.Edit, null) })
-        DropdownMenuItem({ Text(if (t.archived) "보관 해제" else "보관") }, { onDismiss(); act.run { session.archiveThread(t.id, !t.archived) } }, leadingIcon = { Icon(Ico.Folder, null) })
-        DropdownMenuItem({ Text("삭제") }, { onDismiss(); remove = true }, leadingIcon = { Icon(Ico.Delete, null) })
+    Menu(open, onDismiss) {
+        DropdownMenuItem({ Text("이름 바꾸기") }, { onDismiss(); rename = true })
+        DropdownMenuItem({ Text(if (t.archived) "보관 해제" else "보관") }, { onDismiss(); act.run { session.archiveThread(t.id, !t.archived) } })
+        DropdownMenuItem({ Text("삭제") }, { onDismiss(); remove = true })
     }
     if (rename) {
         var title by remember { mutableStateOf(t.title.orEmpty()) }

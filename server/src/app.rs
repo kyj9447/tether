@@ -3,7 +3,7 @@ use crate::backend::{self, Manager};
 use crate::config::{self, Backend, Config};
 use crate::model::{Endpoint, HttpEndpoint};
 use crate::secrets::Secrets;
-use crate::store::{BeginTurn, Store};
+use crate::store::{BeginTurn, Queued, Store};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -205,7 +205,7 @@ impl App {
     pub fn watch_seq(&self, thread: &str) -> watch::Receiver<i64> {
         lock(&self.seqs).entry(thread.into()).or_insert_with(|| watch::channel(0).0).subscribe()
     }
-    fn announce(&self, thread: &str, seq: i64) {
+    pub fn announce(&self, thread: &str, seq: i64) {
         if let Some(s) = lock(&self.seqs).get(thread) {
             s.send_replace(seq);
         }
@@ -382,7 +382,13 @@ impl App {
             let (short, free) = match weights {
                 Some(w) => {
                     let free = crate::sys::free_for_models().await;
-                    (w + kv.unwrap_or(0) + w / 20 > free, free)
+                    let need = w + kv.unwrap_or(0) + w / 20;
+                    // RAM 이 남아도 VRAM 을 쉬는 모델이 잡고 있으면 느려지므로 먼저 비운다
+                    let slow = match crate::sys::vram().await.filter(|_| config::text(&b.resolved(), "device") != "cpu") {
+                        Some((total, left)) => need.min(total / 10 * 8) > left,
+                        None => false,
+                    };
+                    (need > free || slow, free)
                 }
                 None => (false, 0),
             };
@@ -391,7 +397,8 @@ impl App {
             }
             let Some((_, id)) = idle.into_iter().next() else {
                 let w = weights.unwrap_or(0);
-                if w > free {
+                // Strata 는 모자란 만큼 디스크에서 읽는다
+                if w > free && b.adapter != "strata" {
                     let g = |n: u64| n as f64 / (1u64 << 30) as f64;
                     return Err(RpcError::unavailable(format!(
                         "메모리가 부족해 {} 을(를) 올릴 수 없습니다 (필요 {:.1} GiB, 사용 가능 {:.1} GiB)",
@@ -502,40 +509,83 @@ impl App {
 
     // ------------------------------------------------------------ 턴
 
-    pub fn start_turn(self: &Arc<Self>, thread_id: &str, client_id: &str, text: &str, profile_id: &str, thinking: &str) -> RpcResult {
+    /// queue 면 진행 중인 작업이 있을 때 거절하지 않고 대기열에 넣는다
+    pub fn start_turn(self: &Arc<Self>, thread_id: &str, q: Queued, queue: bool) -> RpcResult {
         if self.store.thread(thread_id)?.is_some_and(|t| !t["parent_id"].is_null()) {
             return Err(RpcError::invalid("서브에이전트의 세션에는 직접 보낼 수 없습니다"));
         }
-        self.start_turn_for(None, thread_id, client_id, text, profile_id, thinking)
+        self.start_turn_for(None, thread_id, &q, queue)
     }
-    pub fn start_turn_for(
-        self: &Arc<Self>,
-        parent: Option<Parent>,
-        thread_id: &str,
-        client_id: &str,
-        text: &str,
-        profile_id: &str,
-        thinking: &str,
-    ) -> RpcResult {
-        let thread = self.store.thread(thread_id)?.ok_or_else(|| RpcError::not_found("세션을 찾을 수 없습니다"))?;
+    pub fn start_turn_for(self: &Arc<Self>, parent: Option<Parent>, thread_id: &str, q: &Queued, queue: bool) -> RpcResult {
+        self.store.thread(thread_id)?.ok_or_else(|| RpcError::not_found("세션을 찾을 수 없습니다"))?;
         let mut t = lock(&self.turns);
         // 재전송은 다른 어떤 검사보다 먼저 기존 결과를 돌려준다
-        if let Some(id) = self.store.find_turn(thread_id, client_id)? {
-            return Ok(json!({"turn_id": id}));
+        if let Some(id) = self.store.find_turn(thread_id, &q.client_id)? {
+            return Ok(json!({"turn_id": id, "queued": false}));
+        }
+        if self.store.is_queued(thread_id, &q.client_id)? {
+            return Ok(json!({"turn_id": null, "queued": true}));
         }
         if t.closing {
             return Err(RpcError::busy("서버가 종료되는 중입니다"));
         }
-        if t.map.contains_key(thread_id) {
+        if !t.map.contains_key(thread_id) {
+            return self.launch(&mut t, parent, thread_id, q);
+        }
+        if !queue {
             return Err(RpcError::busy("이 세션의 작업이 이미 진행 중입니다"));
         }
+        self.pick(q)?;
+        if self.store.queue_len(thread_id)? >= 50 {
+            return Err(RpcError::busy("대기열이 가득 찼습니다"));
+        }
+        let seq = self.store.enqueue(thread_id, q)?;
+        drop(t);
+        self.announce(thread_id, seq);
+        self.changed(thread_id);
+        Ok(json!({"turn_id": null, "queued": true}))
+    }
+    /// 대기 중인 글을 진행 중인 작업에 끼워 넣는다. 쉬고 있으면 바로 시작한다.
+    pub fn steer(self: &Arc<Self>, thread_id: &str, client_id: &str) -> RpcResult<()> {
+        let mut t = lock(&self.turns);
+        let q = self.store.queued(thread_id, Some(client_id))?.ok_or_else(|| RpcError::conflict("이미 처리된 메시지입니다"))?;
+        if !t.map.contains_key(thread_id) {
+            if t.closing {
+                return Err(RpcError::busy("서버가 종료되는 중입니다"));
+            }
+            return self.launch(&mut t, None, thread_id, &q).map(|_| ());
+        }
+        let seq = self.store.steer(thread_id, client_id)?;
+        drop(t);
+        if let Some(s) = seq {
+            self.announce(thread_id, s);
+            self.changed(thread_id);
+        }
+        Ok(())
+    }
+    pub fn dequeue(&self, thread_id: &str, client_id: &str) -> RpcResult<()> {
+        let t = lock(&self.turns);
+        let seq = self.store.dequeue(thread_id, client_id)?.ok_or_else(|| RpcError::conflict("이미 처리된 메시지입니다"))?;
+        drop(t);
+        self.announce(thread_id, seq);
+        self.changed(thread_id);
+        Ok(())
+    }
+    /// 대화에 쓸 수 있는 프로파일, thinking, 백엔드인지 확인한다
+    fn pick(&self, q: &Queued) -> RpcResult<(config::CatalogEntry, config::Effort, Backend)> {
         let c = self.config();
-        let entry = c.cfg.entry(profile_id).ok_or_else(|| RpcError::invalid("이 프로파일은 삭제됐습니다. 다른 프로파일을 고르세요"))?.clone();
-        let eff = entry.efforts.iter().find(|e| e.id == thinking).ok_or_else(|| RpcError::invalid("이 프로파일이 허용하지 않는 thinking 입니다"))?.clone();
+        let entry = c.cfg.entry(&q.profile_id).ok_or_else(|| RpcError::invalid("이 프로파일은 삭제됐습니다. 다른 프로파일을 고르세요"))?.clone();
+        let eff = entry.efforts.iter().find(|e| e.id == q.thinking).ok_or_else(|| RpcError::invalid("이 프로파일이 허용하지 않는 thinking 입니다"))?.clone();
         let b = c.cfg.backend(&entry.backend_id).ok_or_else(|| RpcError::invalid("모델의 백엔드가 없습니다"))?.clone();
         if b.media() {
             return Err(RpcError::invalid("이미지·영상 프로파일로는 대화할 수 없습니다"));
         }
+        Ok((entry, eff, b))
+    }
+    /// 쉬고 있는 세션에서 작업을 시작한다
+    fn launch(self: &Arc<Self>, t: &mut Turns, parent: Option<Parent>, thread_id: &str, q: &Queued) -> RpcResult {
+        let thread = self.store.thread(thread_id)?.ok_or_else(|| RpcError::not_found("세션을 찾을 수 없습니다"))?;
+        let (entry, eff, b) = self.pick(q)?;
         if t.held == Some(b.adapter.as_str()) {
             return Err(RpcError::busy("엔진을 설치하거나 업데이트하는 중입니다. 끝난 뒤 다시 시도하세요"));
         }
@@ -544,8 +594,8 @@ impl App {
         }
         let project = thread["project_id"].as_str().unwrap_or("").to_string();
         let turn_id = new_id("tn");
-        let seq = match self.store.begin_turn(thread_id, &turn_id, client_id, text, profile_id, thinking, &crate::model::user(text))? {
-            BeginTurn::Existing(id) => return Ok(json!({"turn_id": id})),
+        let seq = match self.store.begin_turn(thread_id, &turn_id, &q.client_id, &q.text, &q.profile_id, &q.thinking, &crate::model::user(&q.text))? {
+            BeginTurn::Existing(id) => return Ok(json!({"turn_id": id, "queued": false})),
             BeginTurn::Started(s) => s,
         };
         let (done_tx, done) = watch::channel(false);
@@ -560,7 +610,6 @@ impl App {
             parent,
         };
         t.map.insert(thread_id.into(), run.clone());
-        drop(t);
         self.announce(thread_id, seq);
         self.changed(thread_id);
         let agent = crate::agent::Agent::new(self.clone(), thread_id.into(), project, run, entry, eff, b);
@@ -568,17 +617,17 @@ impl App {
             agent.run().await;
             let _ = done_tx.send(true);
         });
-        Ok(json!({"turn_id": turn_id}))
+        Ok(json!({"turn_id": turn_id, "queued": false}))
     }
 
-    /// 완료 이벤트가 보이는 순간 다음 턴을 시작할 수 있도록 같은 잠금 안에서 처리한다
-    pub fn finish_turn(&self, thread: &str, turn: &str, status: &str, error: Option<String>, usage: Value) {
+    /// 완료 이벤트가 보이는 순간 다음 턴을 시작할 수 있도록 같은 잠금 안에서 처리한다.
+    /// 잘 끝났으면 대기열의 다음 글을 바로 시작한다. 중단하거나 실패했으면 사용자가 정할 때까지 그대로 둔다.
+    pub fn finish_turn(self: &Arc<Self>, thread: &str, turn: &str, status: &str, error: Option<String>, usage: Value) {
         let error = error.map(|e| self.secrets.redact(clip(&e, 4000)));
         let mut t = lock(&self.turns);
         let backend = t.map.get(thread).map(|r| r.backend_id.clone());
         let r = self.store.end_turn(thread, turn, status, &json!({"status": status, "error": error, "usage": usage}));
         t.map.remove(thread);
-        drop(t);
         if let Some(b) = backend {
             self.backends.touch(&b);
         }
@@ -586,6 +635,15 @@ impl App {
             Ok(seq) => self.announce(thread, seq),
             Err(e) => log(format!("턴 마감을 저장하지 못했습니다: {e}")),
         }
+        if status == "completed" && !t.closing {
+            if let Ok(Some(q)) = self.store.queued(thread, None) {
+                if let Err(e) = self.launch(&mut t, None, thread, &q) {
+                    log(format!("대기열의 다음 작업을 시작하지 못했습니다: {}", e.message));
+                }
+            }
+        }
+        let _ = self.store.unsteer(thread);
+        drop(t);
         self.changed(thread);
     }
 

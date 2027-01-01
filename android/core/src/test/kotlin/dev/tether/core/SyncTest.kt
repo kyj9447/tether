@@ -2,7 +2,7 @@ package dev.tether.core
 
 import dev.tether.core.model.*
 import dev.tether.core.rpc.*
-import dev.tether.core.ssh.SshException
+import dev.tether.ssh.SshException
 import dev.tether.core.sync.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.put

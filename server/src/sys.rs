@@ -98,6 +98,13 @@ pub fn gpu_npu_conflict() -> bool {
         .any(|e| read(e.path().join("properties")).is_some_and(|s| s.lines().any(|l| l == "gfx_target_version 110501")))
 }
 
+/// 외장 GPU 메모리: (전체, 남은 것). 외장 GPU 가 없으면 None
+pub async fn vram() -> Option<(u64, u64)> {
+    let g = gpus().await;
+    let v: Vec<(u64, u64)> = g.iter().filter(|g| g["integrated"] == false).filter_map(|g| Some((g["total"].as_u64()?, g["used"].as_u64()?))).collect();
+    (!v.is_empty()).then(|| (v.iter().map(|x| x.0).sum(), v.iter().map(|x| x.0.saturating_sub(x.1)).sum()))
+}
+
 /// 새 모델을 올릴 수 있는 메모리. 내장 GPU 는 시스템 메모리를 함께 쓴다.
 pub async fn free_for_models() -> u64 {
     let ram = memory().1.unwrap_or(0).saturating_sub(2 << 30);
@@ -145,7 +152,7 @@ pub fn persistence() -> (&'static str, Vec<String>) {
     if !user.is_empty() && std::path::Path::new("/var/lib/systemd/linger").join(&user).exists() {
         ("systemd-linger", vec![])
     } else {
-        ("systemd", vec!["linger 가 꺼져 있어 모든 로그인이 끝나면 작업이 멈출 수 있습니다. 서버에서 loginctl enable-linger 를 실행하세요".into()])
+        ("systemd", vec!["linger 가 꺼져 있어 모든 로그인이 끝나면 작업이 멈출 수 있습니다. README 의 서버 사전 준비를 확인하세요".into()])
     }
 }
 

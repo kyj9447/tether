@@ -486,7 +486,7 @@ fn check_backend(c: &Config, b: &Backend, env: &Env, is: &mut Issues, ports: &mu
     let r = b.resolved();
     match a.id {
         "openai" => check_url(text(&r, "base_url"), at("base_url"), is),
-        "llama_cpp" | "halogen" | "snowllm" | "flm" | "sdcpp" => {
+        "llama_cpp" | "halogen" | "snowllm" | "strata" | "flm" | "sdcpp" => {
             // 파일이나 엔진이 없어졌다고 다른 설정까지 못 바꾸게 하지는 않는다. 실행할 때 분명히 실패한다
             let p = match a.id {
                 "llama_cpp" => text(&r, "model_path").into(),

@@ -23,7 +23,7 @@ data class SubagentInfo(val threadId: String, val profileId: String?, val profil
 sealed interface TimelineItem {
     val key: String
 
-    data class User(override val key: String, val text: String, val clientId: String?, val profileId: String?, val thinking: String?, val at: Long) : TimelineItem
+    data class User(override val key: String, val text: String, val clientId: String?, val profileId: String?, val thinking: String?, val at: Long, /** 작업 중에 끼워 넣은 지시 */ val steered: Boolean = false) : TimelineItem
     data class Assistant(override val key: String, val text: String, val done: Boolean) : TimelineItem
     data class Reasoning(override val key: String, val text: String, val done: Boolean, val startedAt: Long, val endedAt: Long?) : TimelineItem
     data class Tool(
@@ -35,6 +35,9 @@ sealed interface TimelineItem {
     data class TurnEnd(override val key: String, val status: String, val error: String?, val inputTokens: Long?, val outputTokens: Long?, val durationMs: Long?) : TimelineItem
 }
 
+/** 진행 중인 작업이 끝나기를 기다리는 글. [steered] 면 다음 단계에서 끼워 넣는다. */
+data class QueuedMessage(val clientId: String, val text: String, val steered: Boolean = false)
+
 /** 이벤트를 화면 항목으로 접는다. 저장된 이벤트를 다시 먹이면 항상 같은 결과가 나온다. */
 class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
     private val items = ArrayList<TimelineItem>()
@@ -42,6 +45,8 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
     private val text = HashMap<String, StringBuilder>()
     private val dirty = HashSet<String>()
     private var turnStartedAt = 0L
+    private val waiting = LinkedHashMap<String, QueuedMessage>()
+    val queue: List<QueuedMessage> get() = waiting.values.toList()
     var activeTurn: String? = null; private set
 
     fun apply(e: ThreadEvent) {
@@ -51,8 +56,13 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
             "turn.started" -> {
                 activeTurn = e.turnId ?: "?"
                 turnStartedAt = e.at
+                waiting.remove(d.str("client_id"))
                 add(TimelineItem.User("u${e.seq}", d.str("text").orEmpty(), d.str("client_id"), d.str("profile_id") ?: d.str("catalog_id"), d.str("thinking") ?: d.str("effort"), e.at))
             }
+            "turn.steered" -> { waiting.remove(d.str("client_id")); add(TimelineItem.User("u${e.seq}", d.str("text").orEmpty(), d.str("client_id"), null, null, e.at, steered = true)) }
+            "queue.added" -> d.str("client_id")?.let { waiting[it] = QueuedMessage(it, d.str("text").orEmpty()) }
+            "queue.steered" -> d.str("client_id")?.let { c -> waiting.computeIfPresent(c) { _, q -> q.copy(steered = true) } }
+            "queue.removed" -> waiting.remove(d.str("client_id"))
             "message.delta" -> { touch("m$id") { TimelineItem.Assistant("m$id", "", false) }; stream("m$id", d.str("text")) }
             "message.completed" -> { touch("m$id") { TimelineItem.Assistant("m$id", "", false) }; finish("m$id"); update("m$id") { (it as TimelineItem.Assistant).copy(text = d.str("text").orEmpty(), done = true) } }
             "reasoning.delta" -> { touch("r$id") { TimelineItem.Reasoning("r$id", "", false, e.at, null) }; stream("r$id", d.str("text")) }
@@ -96,6 +106,7 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
                 add(TimelineItem.TurnEnd("e${e.seq}", d.str("status") ?: "completed", d.str("error"), usage.long("input_tokens"), usage.long("output_tokens"),
                     if (turnStartedAt > 0 && e.at >= turnStartedAt) e.at - turnStartedAt else null))
                 activeTurn = null
+                waiting.replaceAll { _, q -> q.copy(steered = false) }
             }
         }
     }

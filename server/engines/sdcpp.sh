@@ -14,27 +14,21 @@ probe)
 	[ "$(uname -m)" = x86_64 ] || no "x86_64 전용입니다"
 	g=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ split($2, a, "."); print a[1] * 100 + a[2] }')
 	[ "${g:-0}" -ge 239 ] || no "glibc 2.39 이상이 필요합니다 (Ubuntu 24.04 이후)"
-	have unzip || have python3 || pkg "unzip 이 필요합니다" unzip
+	have unzip || have python3 || need "unzip 이 필요합니다"
 	ready
 	out supported 1
 	best=cpu
 	if ldhas libvulkan.so.1 && rw_any /dev/dri/renderD*; then
 		out variant vulkan
 		best=vulkan
-	elif ls /dev/dri/renderD* >/dev/null 2>&1; then
-		rw_any /dev/dri/renderD* || fix gpu
-		if ! ldhas libvulkan.so.1; then
-			out hint "GPU 를 쓰려면: sudo apt install libvulkan1 mesa-vulkan-drivers"
-			if have apt-get; then fix pkg:libvulkan1; fix pkg:mesa-vulkan-drivers; fi
-		else
-			out hint "GPU 를 쓰려면: sudo usermod -aG render,video $(id -un)"
-		fi
 	fi
 	if have nvidia-smi && nvidia-smi >/dev/null 2>&1; then
 		out variant cuda12
 		best=cuda12
 	fi
 	out variant cpu
+	# GPU 가 있는데 CPU 로만 쓰게 되면 사전 준비가 덜 된 것이다
+	[ "$best" != cpu ] || ! ls /dev/dri/renderD* >/dev/null 2>&1 || prepare
 	out recommended "$best"
 	;;
 install) # 버전 종류 압축파일

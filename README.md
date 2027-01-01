@@ -4,19 +4,75 @@
 
 - 앱과 서버는 **SSH로만** 연결합니다. 공개키 인증만 지원하며 데몬은 네트워크 포트를 열지 않습니다.
 - 대화와 도구 실행은 서버가 맡습니다. 앱을 끄거나 연결이 끊겨도 작업은 계속되고, 다시 접속하면 이어집니다.
-- 접속에 성공하면 앱이 이 저장소의 [릴리스](https://github.com/kyj9447/tether/releases)에서 서버를 받아 서명과 해시를 확인하고 설치합니다. 로그아웃해도 작업이 이어지게 하는 설정에 관리자 권한이 필요하면 앱이 sudo 암호를 한 번 묻고, 건너뛸 수도 있습니다.
+- 접속에 성공하면 앱이 이 저장소의 [릴리스](https://github.com/kyj9447/tether/releases)에서 서버를 받아 서명과 해시를 확인하고 설치합니다. 모두 계정의 홈 폴더에 설치하며, 앱과 서버는 관리자 권한을 쓰거나 암호를 묻지 않습니다.
 - 서버의 사양을 조사해 쓸 수 있는 백엔드와 모델만 보여 줍니다. 고르면 서버가 설치와 내려받기를 합니다.
 - 세션은 프로파일(모델, 연산 장치, 컨텍스트, 압축 시점, thinking)을 골라 대화하고, 이미지·영상 도구와 서브에이전트를 부를 수 있습니다.
+- 작업 중에 보낸 글은 서버의 대기열에 들어가 차례로 실행됩니다. **Steer**를 누르면 진행 중인 작업에 바로 끼워 넣습니다.
 - 서버의 메모리(모델, KV 캐시), CPU, GPU, NPU 사용량을 앱에서 봅니다.
 
 지원: 서버는 Linux x86_64(ARM64 빌드는 실행 시험 전), 앱은 Android 9 이상(Android 12에서 시험).
 
 ## 앱 설치
 1. 휴대폰에서 [최신 릴리스](https://github.com/kyj9447/tether/releases/latest)의 `tether-버전.apk`를 받아 엽니다. 브라우저의 "출처를 알 수 없는 앱 설치"를 허용해야 합니다.
-2. 앱에서 서버 주소와 계정을 넣고 SSH 키를 만들거나 가져옵니다.
-3. 공개키를 서버에 등록하고 접속합니다. 서버 프로그램은 자동으로 설치됩니다.
+2. 앱의 **키 관리**에서 SSH 키를 만들거나 가져와 공개키를 서버에 등록합니다([서버 사전 준비](#서버-사전-준비)).
+3. **SSH 연결 추가**에서 서버 주소와 계정을 넣고 키를 골라 접속합니다. 서버 프로그램은 자동으로 설치됩니다.
 
 APK 서명 인증서 SHA-256: `68c7604d38b32f4565024b65ce40dafe53e3972129e730b8ffe8a06d37c174a4`
+
+## 서버 사전 준비
+앱이 대신 하지 않는 일입니다. 서버 관리자가 터미널에서 한 번만 해 두면 됩니다. 아래의 `계정`은 앱이 접속할 리눅스 계정으로 바꾸세요.
+
+### 1. 공개키 등록 (필수)
+비밀번호 접속은 지원하지 않습니다. 앱의 **키 관리 → 키 → 서버에 등록**에서 명령을 복사해 **접속할 계정으로** 실행하세요. 직접 하려면:
+```sh
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+echo 'ssh-ed25519 AAAA... 앱에서 복사한 공개키' >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+```
+처음 접속할 때 앱에 나오는 지문은 서버에서 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`로 확인합니다.
+
+### Cloudflare Tunnel로 접속할 때만
+서버의 SSH 포트를 열지 않고 [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/use-cases/ssh/)로 접속할 수 있습니다.
+1. 서버에서 `cloudflared`를 실행하고, 터널에 공개 호스트 이름(예: `ssh.example.com`)을 추가해 서비스를 `ssh://localhost:22`로 지정합니다.
+2. 앱의 SSH 연결에서 **Cloudflare Tunnel 로 접속**을 켜고 그 호스트 이름을 적습니다. 휴대폰에는 다른 앱이 필요 없습니다.
+
+공개키 인증과 호스트 지문 확인은 직접 접속할 때와 같습니다. Cloudflare Access 로그인이 걸린 호스트 이름은 지원하지 않습니다. Access 없이 쓰면 호스트 이름을 아는 누구나 SSH 로그인 화면까지 닿으므로, 서버의 sshd에서 비밀번호 로그인을 끄세요(`PasswordAuthentication no`).
+
+### 2. 로그아웃해도 작업 유지 (권장)
+```sh
+sudo loginctl enable-linger 계정
+```
+없어도 백그라운드 프로세스로 실행됩니다. 다만 재부팅한 뒤에는 앱이 접속할 때 다시 시작하고, 로그아웃할 때 프로세스를 모두 끝내도록 설정된 서버에서는 작업이 멈춥니다. 이미 Tether를 설치했다면 앱의 **설정 → 서버 정보**에서 서버 프로그램을 다시 설치해야 적용됩니다.
+
+### 3. GPU 권한
+AMD·Intel GPU를 쓰려면 계정이 장치를 열 수 있어야 합니다.
+```sh
+sudo usermod -aG render,video 계정
+```
+NVIDIA는 이 권한 대신 드라이버가 필요합니다. `nvidia-smi`가 접속할 계정에서 실행되면 됩니다.
+
+### 4. NPU 권한 (FastFlowLM을 쓸 때만)
+```sh
+sudo usermod -aG render 계정
+echo '계정 - memlock unlimited' | sudo tee /etc/security/limits.d/90-tether.conf
+```
+**Strix Halo에서는 GPU와 NPU를 동시에 쓰면 컴퓨터가 멈출 수 있습니다.**
+
+### 5. 시스템 패키지 (쓰는 백엔드만, Ubuntu·Debian 기준)
+| 백엔드 | 패키지 |
+|---|---|
+| llama.cpp | `libgomp1`, GPU를 Vulkan으로 쓰면 `libvulkan1 mesa-vulkan-drivers` |
+| halogen | `podman` |
+| SnowLLM | `python3-venv` |
+| Strata | `curl` |
+| stable-diffusion.cpp | `unzip`, GPU를 Vulkan으로 쓰면 `libvulkan1 mesa-vulkan-drivers` |
+
+```sh
+sudo apt install 패키지
+```
+
+### 적용
+그룹과 memlock은 **그 계정의 프로세스를 모두 끝내고 다시 로그인해야** 적용됩니다. 가장 확실한 방법은 재부팅입니다. 확인은 그 계정으로 접속해 `id`와 `ulimit -Hl`을 실행합니다.
 
 ## 설정 구조
 ```
@@ -26,15 +82,16 @@ SSH 연결 ─┬─ 백엔드 ── 모델 ── 프로파일 (별명)
 모든 설정은 SSH 연결 아래에 있고, 단계마다 여러 개를 둘 수 있습니다.
 
 ## 백엔드
-앱의 **설정 → 백엔드 추가**에서 고릅니다. 사용자 폴더(halogen은 podman 이미지)에 설치합니다. GPU·NPU 권한이나 시스템 패키지가 필요하면 앱이 실행할 명령을 보여 주고 sudo 암호를 받습니다. 암호는 서버의 sudo에만 전달하고 저장하지 않습니다.
+앱의 **설정 → 백엔드 추가**에서 고릅니다. 사용자 폴더(halogen은 podman 이미지)에 설치합니다. GPU·NPU 권한이나 시스템 패키지가 빠져 있으면 앱이 이유를 알려 줍니다. [서버 사전 준비](#서버-사전-준비)를 마친 뒤 새로 고치세요.
 
 | 백엔드 | 쓸 수 있는 서버 | 받는 곳 | 라이선스 |
 |---|---|---|---|
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | 대부분의 PC (Vulkan, CUDA, CPU) | GitHub 릴리스 | MIT |
 | [halogen](https://github.com/peonist-ai/halogen-flash-server) | AMD Strix Halo | 공식 컨테이너 이미지 | 전용 EULA (비공개 소스) |
 | [SnowLLM](https://github.com/SnowLLM/SnowLLM) | AMD Ryzen 내장 GPU (RDNA 3, 3.5) | PyPI, AMD ROCm | Apache-2.0 |
+| [Strata](https://github.com/Niko1221/Strata) | NVIDIA RTX 20 이상(드라이버 575 이상) 또는 AMD RX 6000 이상·Strix Halo. 메모리보다 큰 모델도 디스크에서 읽어 실행 | GitHub 릴리스 | MIT |
 | [FastFlowLM](https://fastflowlm.com) | AMD XDNA2 NPU (실제 NPU 실행은 시험 전) | GitHub 릴리스 | MIT (NPU 커널은 비공개) |
-| [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) | 이미지·영상 생성 (Vulkan, CPU) | GitHub 릴리스 | MIT |
+| [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) | 이미지·영상 생성 (Vulkan, CUDA, CPU) | GitHub 릴리스 | MIT |
 
 모델은 Hugging Face와 ModelScope에서 찾습니다. 서버에 똑같은 파일이 있으면 다시 받지 않습니다.
 
@@ -48,7 +105,7 @@ SSH 연결 ─┬─ 백엔드 ── 모델 ── 프로파일 (별명)
 - 0.1.2 이하 서버에는 정기 업데이트가 없습니다. 앱에서 **서버 업데이트**를 한 번 눌러야 합니다.
 
 ## 주의
-에이전트의 `shell` 도구는 격리되지 않으며 **접속한 계정의 모든 권한**으로 실행됩니다. 기본값은 파일 수정과 명령을 매번 승인받는 방식입니다.
+에이전트의 `shell` 도구는 격리되지 않으며 **접속한 계정의 모든 권한**으로 실행됩니다. 앱에서 새로 만드는 워크스페이스는 연결이 끊겨도 끝까지 진행하도록 **모두 자동 승인**이 기본입니다. 중요한 파일이 있는 계정이면 만들 때 승인 방식을 바꾸세요.
 
 ## 구성
 | 폴더 | 내용 |

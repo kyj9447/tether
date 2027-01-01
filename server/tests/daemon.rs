@@ -143,6 +143,58 @@ fn duplicate_client_id_returns_same_turn() {
 }
 
 #[test]
+fn queued_messages_run_in_order_or_steer() {
+    let h = Home::new();
+    let mut c = h.client();
+    let (_, t) = c.setup(&h);
+    c.mock(json!({"token_delay_ms": 40}));
+    let go = |c: &mut Client, id: &str, text: &str| {
+        c.ok("turn.start", json!({"thread_id": t, "client_id": id, "text": text, "profile_id": "mock-chat", "thinking": "low", "queue": true}))
+    };
+    let op = |id: &str| json!({"thread_id": t, "client_id": id});
+    c.subscribe(&t, 0);
+    assert_eq!(go(&mut c, "a", "하나")["queued"], false);
+    for (id, x) in [("b", "둘"), ("c", "셋"), ("d", "넷"), ("b", "둘")] {
+        assert_eq!(go(&mut c, id, x), json!({"turn_id": null, "queued": true}));
+    }
+    c.ok("queue.remove", op("c"));
+    assert_eq!(c.err("queue.remove", op("c")), "conflict");
+    assert_eq!(c.err("queue.steer", op("없음")), "conflict");
+    // d 는 지금 답을 마치는 대로 같은 작업에 들어가고, b 는 그다음 작업이 된다
+    c.ok("queue.steer", op("d"));
+    let ev = c.until("turn.completed");
+    assert_eq!(find(&ev, "turn.steered")["data"], json!({"client_id": "d", "text": "넷"}));
+    let said = |ev: &[Value]| ev.iter().filter(|e| e["type"] == "message.completed").map(|e| e["data"]["text"].to_string()).collect::<Vec<_>>();
+    assert!(said(&ev).len() == 2 && said(&ev)[1].contains("넷"), "{:?}", said(&ev));
+    let ev = c.until("turn.completed");
+    assert_eq!(find(&ev, "turn.started")["data"]["client_id"], "b");
+    // 처리했거나 지운 글을 다시 보내도 실행하지 않는다
+    for id in ["c", "d"] {
+        assert_eq!(go(&mut c, id, "x")["queued"], true);
+    }
+    assert_eq!(c.ok("thread.list", json!({"archived": false, "limit": 9, "project_id": null, "cursor": null}))["items"][0]["state"], "idle");
+
+    // 중단하거나 데몬이 죽으면 대기열은 남아서 기다리고, 고르면 바로 시작한다
+    c.mock(json!({"scenario": "long", "long_tokens": 3000, "token_delay_ms": 5}));
+    go(&mut c, "e", "다섯");
+    go(&mut c, "f", "여섯");
+    go(&mut c, "g", "일곱");
+    c.ok("queue.steer", op("g"));
+    c.ok("turn.interrupt", json!({"thread_id": t}));
+    let last = c.until("turn.completed").last().unwrap()["seq"].as_i64().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(c.ok("events.subscribe", json!({"thread_id": t, "after_seq": last}))["last_seq"], last, "중단한 뒤 저절로 시작함");
+    h.kill9();
+    let mut c = h.client();
+    c.mock(json!({"scenario": "echo", "token_delay_ms": 0}));
+    c.subscribe(&t, last);
+    c.ok("queue.steer", op("g"));
+    let ev = c.until("turn.completed");
+    assert_eq!(find(&ev, "turn.started")["data"]["client_id"], "g");
+    assert_eq!(find(&c.until("turn.completed"), "turn.started")["data"]["client_id"], "f");
+}
+
+#[test]
 fn concurrent_duplicate_starts_make_one_turn() {
     let h = Home::new();
     let mut c = h.client();
@@ -479,7 +531,7 @@ fn config_conflict_rollback_validation() {
     let a = h.client().ok("adapter.list", json!({}));
     assert_eq!(
         a["adapters"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["llama_cpp", "halogen", "snowllm", "flm", "sdcpp", "mock", "openai", "command"]
+        ["llama_cpp", "halogen", "snowllm", "strata", "flm", "sdcpp", "mock", "openai", "command"]
     );
 }
 

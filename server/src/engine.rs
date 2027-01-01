@@ -23,7 +23,7 @@ pub struct Engine {
     script: &'static str,
 }
 
-pub const ENGINES: [Engine; 5] = [
+pub const ENGINES: [Engine; 6] = [
     Engine {
         id: "llama_cpp",
         homepage: "https://github.com/ggml-org/llama.cpp",
@@ -47,6 +47,14 @@ pub const ENGINES: [Engine; 5] = [
         license: "Apache-2.0 (커널은 소스 비공개)",
         need_gib: 20,
         script: include_str!("../engines/snowllm.sh"),
+    },
+    Engine {
+        id: "strata",
+        homepage: "https://github.com/Niko1221/Strata",
+        source: "GitHub 공식 릴리스",
+        license: "MIT",
+        need_gib: 3,
+        script: include_str!("../engines/strata.sh"),
     },
     Engine {
         id: "flm",
@@ -101,9 +109,8 @@ pub async fn reap(paths: &Paths, id: &str, name: &str) {
 struct Probe {
     supported: bool,
     reason: Option<String>,
-    hint: Option<String>,
-    /// 관리자가 해 주면 풀리는 작업의 이름. 명령은 앱이 갖고 있다
-    fixes: Vec<String>,
+    /// 서버 관리자가 미리 해 둘 일이 남아 있다 (README 의 서버 사전 준비)
+    prepare: bool,
     warning: Option<String>,
     variants: Vec<String>,
     recommended: String,
@@ -119,8 +126,7 @@ async fn probe(paths: &Paths, e: &Engine) -> Probe {
     Probe {
         reason: one("reason").or_else(|| (!supported).then(|| "서버 환경을 확인하지 못했습니다".into())),
         supported,
-        hint: Some(get("hint").join("\n")).filter(|h| !h.is_empty()),
-        fixes: get("fix"),
+        prepare: one("prepare").is_some(),
         warning: one("warning"),
         variants: get("variant"),
         recommended: one("recommended").unwrap_or_default(),
@@ -150,7 +156,7 @@ async fn latest(id: &str) -> anyhow::Result<String> {
             let best = tags["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| Some((num(s)?, s))).max();
             best.map(|b| b.1.to_string()).unwrap_or_default()
         }
-        "flm" | "sdcpp" => hub::json(&http, &format!("{}/releases/latest", api(id)), None).await?["tag_name"].as_str().unwrap_or("").to_string(),
+        "flm" | "sdcpp" | "strata" => hub::json(&http, &format!("{}/releases/latest", api(id)), None).await?["tag_name"].as_str().unwrap_or("").to_string(),
         // PyPI 의 대표 버전은 개발판을 제외한 최신 정식판이다
         _ => hub::json(&http, "https://pypi.org/pypi/snowllm/json", None).await?["info"]["version"].as_str().unwrap_or("").to_string(),
     };
@@ -171,7 +177,7 @@ pub async fn list(app: &App) -> Value {
             let inst = installed(&app.paths, e.id);
             json!({"id": e.id, "name": name(e.id), "description": crate::adapters::find(e.id).map_or("", |a| a.description),
                    "homepage": e.homepage, "source": e.source, "license": e.license, "need_gib": e.need_gib,
-                   "supported": p.supported, "reason": p.reason, "hint": p.hint, "fixes": p.fixes, "warning": p.warning, "media": crate::adapters::find(e.id).is_some_and(|a| a.media), "variants": p.variants, "recommended": p.recommended,
+                   "supported": p.supported, "reason": p.reason, "prepare": p.prepare, "warning": p.warning, "media": crate::adapters::find(e.id).is_some_and(|a| a.media), "variants": p.variants, "recommended": p.recommended,
                    "installed": inst.map(|(v, k)| json!({"version": v, "variant": k})),
                    "latest": l.ok().and_then(Result::ok), "models": models})
         }
@@ -184,7 +190,7 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     let e = find(id).map_err(|e| anyhow::anyhow!(e.message))?;
     ctx.step(format!("{} 설치 준비", name(id)));
     let p = probe(&app.paths, e).await;
-    anyhow::ensure!(p.supported, "{}{}", p.reason.unwrap_or_default(), p.hint.map(|h| format!(" ({})", h.replace('\n', ", "))).unwrap_or_default());
+    anyhow::ensure!(p.supported, "{}{}", p.reason.unwrap_or_default(), if p.prepare { " (README 의 서버 사전 준비 참고)" } else { "" });
     let had = installed(&app.paths, id);
     let kind = variant.map(String::from).or(had.as_ref().map(|h| h.1.clone())).filter(|k| p.variants.contains(k)).unwrap_or(p.recommended);
     let version = latest(id).await.map_err(|e| anyhow::anyhow!("최신 버전을 확인하지 못했습니다: {}", hub::why(&e)))?;
@@ -195,7 +201,7 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     std::fs::create_dir_all(&d)?;
     hub::need_space(&d, e.need_gib << 30)?;
     let mut files = vec![];
-    if matches!(id, "llama_cpp" | "flm" | "sdcpp") {
+    if matches!(id, "llama_cpp" | "flm" | "sdcpp" | "strata") {
         files = release_files(app, ctx, id, &version, &kind).await?;
     }
     // 바꾸는 동안 이 엔진을 쓰지 않게 한다. 진행 중인 작업이 있으면 끝날 때까지 기다린다
@@ -213,6 +219,7 @@ fn api(id: &str) -> String {
     let (k, repo) = match id {
         "llama_cpp" => ("TETHER_LLAMA_API", "ggml-org/llama.cpp"),
         "flm" => ("TETHER_FLM_API", "ROCm/FastFlowLM"),
+        "strata" => ("TETHER_STRATA_API", "Niko1221/Strata"),
         _ => ("TETHER_SD_API", "leejet/stable-diffusion.cpp"),
     };
     hub::env(k).unwrap_or_else(|| format!("https://api.github.com/repos/{repo}"))
@@ -232,6 +239,7 @@ async fn release_files(app: &App, ctx: &Ctx, id: &str, tag: &str, kind: &str) ->
     let is = |want: &str, n: &str| match id {
         // 이름에 든 판 표시가 태그와 조금 다르다
         "sdcpp" => n.contains("-bin-Linux-") && n.ends_with(&if kind == "cpu" { "-x86_64.zip".into() } else { format!("-x86_64-{kind}.zip") }),
+        "strata" => n == "install.sh",
         "flm" => n == format!("fastflowlm_{}_linux.tar.gz", tag.trim_start_matches('v')),
         _ => n == want,
     };
@@ -434,6 +442,11 @@ pub fn launch(paths: &Paths, b: &crate::config::Backend, r: &serde_json::Map<Str
             v.extend(strings(r, "extra_args"));
             (v, snow_env(paths))
         }
+        "strata" => {
+            let d = text(r, "model_dir");
+            let v = own(&[&cur.join("run").to_string_lossy(), d, text(r, "family"), text(r, "variant"), &ctx, &slots, &port]);
+            (v, strata_env(paths, Some(std::path::Path::new(d))))
+        }
         _ => return Err(format!("알 수 없는 엔진입니다 ({version})")),
     })
 }
@@ -456,6 +469,26 @@ fn link_targets(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
 pub fn snow_env(paths: &Paths) -> Vec<(String, String)> {
     let cfg = dir(paths, "snowllm").join("config");
     vec![("SNOWLLM_NO_USAGE_STATS".into(), "1".into()), ("DO_NOT_TRACK".into(), "1".into()), ("XDG_CONFIG_HOME".into(), cfg.to_string_lossy().into_owned())]
+}
+
+/// Strata 가 쓰는 폴더를 모두 Tether 안으로 모은다. 대화 캐시는 모델 폴더에 두어 모델과 함께 지운다
+pub fn strata_env(paths: &Paths, model: Option<&std::path::Path>) -> Vec<(String, String)> {
+    let d = dir(paths, "strata");
+    let cur = d.join("current").canonicalize().unwrap_or_else(|_| d.join("current"));
+    let home = d.join("home");
+    let state = model.map_or(home.clone(), |m| m.join("state"));
+    [
+        ("STRATA_DATA_DIR", cur.join("data")),
+        ("STRATA_BIN_DIR", cur.join("bin")),
+        ("STRATA_COMPONENTS_DIR", d.join("components")),
+        ("STRATA_HOME", home.clone()),
+        ("XDG_DATA_HOME", home.clone()),
+        ("XDG_CONFIG_HOME", home.clone()),
+        ("XDG_CACHE_HOME", home),
+        ("XDG_STATE_HOME", state),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned()))
+    .to_vec()
 }
 
 /// 같은 컴퓨터의 다른 계정·다른 설치와 겹치지 않는 컨테이너 이름

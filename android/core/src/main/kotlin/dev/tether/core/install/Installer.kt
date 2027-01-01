@@ -4,10 +4,10 @@ import dev.tether.core.model.TetherJson
 import dev.tether.core.model.Version
 import dev.tether.core.model.bool
 import dev.tether.core.model.str
-import dev.tether.core.ssh.SshConnection
-import dev.tether.core.ssh.UploadSource
-import dev.tether.core.ssh.exec
-import dev.tether.core.ssh.shellQuote
+import dev.tether.ssh.SshConnection
+import dev.tether.ssh.UploadSource
+import dev.tether.ssh.exec
+import dev.tether.ssh.shellQuote
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject

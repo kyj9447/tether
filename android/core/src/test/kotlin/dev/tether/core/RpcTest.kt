@@ -99,7 +99,7 @@ class RpcTest {
         }
         ask("host.info") { host() }.let { assertTrue(it.memory!! > 1L shl 36); assertEquals(32, it.threads); assertEquals(1L shl 30, it.gpus.single().total); assertNotNull(it.npu); assertTrue(it.disk!!.free > 0) }
         ask("system.monitor") { monitor() }.let { assertTrue(it.memory.total > 0 && it.memory.daemon > 0); assertNotNull(it.cpu) }
-        ask("engine.list") { engines() }.let { l -> assertEquals(5, l.size); assertEquals("b13865", l.first().installed!!.version); assertTrue(l.any { it.hint != null }) }
+        ask("engine.list") { engines() }.let { l -> assertEquals(5, l.size); assertEquals("b13865", l.first().installed!!.version); assertTrue(l.any { it.prepare }) }
         assertEquals("ready", ask("profile.status") { profileStatus() }.single().state)
         assertEquals("done", ask("job.list") { jobs() }.single().state)
         assertTrue(ask("adapter.list") { adapters() }.any { it.media }); assertEquals(1, ConfigDoc.profiles(ask("config.get") { config() }.document).size)

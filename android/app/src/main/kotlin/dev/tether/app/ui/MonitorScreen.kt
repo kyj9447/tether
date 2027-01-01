@@ -1,10 +1,10 @@
 package dev.tether.app.ui
 
+import dev.tether.design.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,7 +20,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,8 +50,6 @@ fun memorySplit(m: Monitor): MemorySplit {
     return MemorySplit(total, model, kv, other, (used - model - kv - other).coerceAtLeast(0), guess)
 }
 
-private class Series(val model: Color, val kv: Color, val other: Color)
-@Composable private fun series() = if (MaterialTheme.colorScheme.background.red < .5f) Series(Color(0xFF338CED), Color(0xFFE76624), Color(0xFF00A888)) else Series(Color(0xFF257DE0), Color(0xFFF47230), Color(0xFF00B894))
 
 /** 서버의 CPU·GPU·NPU 와 메모리를 2초마다 그린다. 화면이 보일 때만 묻는다. */
 @Composable
@@ -73,8 +70,8 @@ fun MonitorScreen() {
         ConnBanner(active)
         error?.takeIf { online }?.let { Notice(it, error = true) }
         val m = samples.lastOrNull()
-        if (m == null) { if (online && error == null) Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(10.dp)); Hint("재는 중") }; return@Page }
-        MemoryCard(m)
+        if (m == null) { if (online && error == null) Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(Tok.space.md)); Hint("재는 중") }; return@Page }
+        MemoryPanel(m)
         Usage("CPU", null, samples.map { it.cpu })
         m.gpus.forEachIndexed { i, g ->
             val own = g.total?.takeIf { it > 0 }?.let { "${if (g.integrated) "전용" else "VRAM"} ${bytes(g.used)} / ${bytes(it)}" }; val shared = g.sharedTotal?.takeIf { it > 0 }?.let { "RAM 공유 ${bytes(g.sharedUsed)} / ${bytes(it)}" }
@@ -85,7 +82,7 @@ fun MonitorScreen() {
         val live = m.instances.filter { it.state != "stopped" && it.state != "failed" }
         if (live.isEmpty() && m.media == null) Hint("켜져 있는 모델이 없습니다.")
         live.forEach { InstancePanel(it) }
-        m.media?.let { Panel { Text("이미지·영상 생성 중", style = MaterialTheme.typography.titleSmall); Pair2("메모리", bytes(it.memory)) } }
+        m.media?.let { Panel { Text("이미지·영상 생성 중", style = Tok.text.subhead); Pair2("메모리", bytes(it.memory)) } }
         m.disk?.let { Hint("저장 공간 ${bytes(it.free)} 남음 / ${bytes(it.total)}") }
     }
 }
@@ -93,7 +90,7 @@ fun MonitorScreen() {
 @Composable
 private fun InstancePanel(i: MonitorInstance) = Panel {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) { Text(i.model.ifBlank { i.name }, style = MaterialTheme.typography.titleSmall); Hint(listOfNotNull(i.engine, deviceLabel(i.device), i.profiles.joinToString(", ").takeIf { it.isNotEmpty() && it != i.model }).joinToString(", ")) }
+        Column(Modifier.weight(1f)) { Text(i.model.ifBlank { i.name }, style = Tok.text.subhead); Hint(listOfNotNull(i.engine, deviceLabel(i.device), i.profiles.joinToString(", ").takeIf { it.isNotEmpty() && it != i.model }).joinToString(", ")) }
         Hint(if (i.activeTurns > 0) "작업 ${i.activeTurns}개" else stateLabel(i.state))
     }
     val mem = i.memory; val about = if (mem.measured && mem.splitMeasured) "" else "약 "
@@ -106,26 +103,26 @@ private fun InstancePanel(i: MonitorInstance) = Panel {
 }
 
 @Composable
-private fun MemoryCard(m: Monitor) {
-    val s = memorySplit(m); val x = series(); val c = MaterialTheme.colorScheme
+private fun MemoryPanel(m: Monitor) {
+    val s = memorySplit(m); val x = Tok.color.shades; val c = Tok.color
     Panel {
         Row(verticalAlignment = Alignment.Bottom) {
-            Column(Modifier.weight(1f)) { Text("메모리", style = MaterialTheme.typography.titleMedium); Hint(if (m.gpus.any { (it.total ?: 0) > 0 }) "RAM 과 GPU 전용 메모리의 합" else "RAM") }
-            Text("${bytes(s.total - s.free)} / ${bytes(s.total)}", style = MaterialTheme.typography.titleMedium)
+            Column(Modifier.weight(1f)) { Text("메모리", style = Tok.text.heading); Hint(if (m.gpus.any { (it.total ?: 0) > 0 }) "RAM 과 GPU 전용 메모리의 합" else "RAM") }
+            Text("${bytes(s.total - s.free)} / ${bytes(s.total)}", style = Tok.text.heading)
         }
-        val parts = listOf(Triple("모델", s.model, x.model), Triple("KV 캐시", s.kv, x.kv), Triple("Tether 그 밖", s.other, x.other), Triple("다른 프로그램", s.rest, c.outline))
-        Row(Modifier.fillMaxWidth().height(22.dp).clip(RoundedCornerShape(4.dp)).semantics { contentDescription = "메모리 사용" }, Arrangement.spacedBy(2.dp)) {
+        val parts = listOf(Triple("모델", s.model, x[0]), Triple("KV 캐시", s.kv, x[1]), Triple("Tether 그 밖", s.other, x[2]), Triple("다른 프로그램", s.rest, x[3]))
+        Row(Modifier.fillMaxWidth().height(Tok.size.memoryBar).clip(Tok.shape.box).semantics { contentDescription = "메모리 사용" }, Arrangement.spacedBy(Tok.space.xxs)) {
             parts.filter { it.second * 300 > s.total }.forEach { (_, n, color) -> Box(Modifier.weight(n.toFloat()).fillMaxHeight().background(color)) }
-            if (s.free > 0) Box(Modifier.weight(s.free.toFloat()).fillMaxHeight().background(c.surfaceContainerHighest))
+            if (s.free > 0) Box(Modifier.weight(s.free.toFloat()).fillMaxHeight().background(x[4]))
         }
-        (parts + Triple("남음", s.free, c.surfaceContainerHighest)).forEach { (name, n, color) ->
+        (parts + Triple("남음", s.free, x[4])).forEach { (name, n, color) ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(color)); Spacer(Modifier.width(10.dp))
-                Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium); Text((if (s.estimated && (name == "모델" || name == "KV 캐시") && n > 0) "약 " else "") + bytes(n), style = MaterialTheme.typography.bodyMedium)
+                Box(Modifier.size(Tok.size.dot).clip(Tok.shape.box).background(color)); Spacer(Modifier.width(Tok.space.md))
+                Text(name, Modifier.weight(1f), style = Tok.text.note); Text((if (s.estimated && (name == "모델" || name == "KV 캐시") && n > 0) "약 " else "") + bytes(n), style = Tok.text.note)
             }
         }
-        HorizontalDivider(color = c.outlineVariant)
-        Row { Text("Tether 합계", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall); Text(bytes(s.tether), style = MaterialTheme.typography.titleSmall) }
+        Hairline()
+        Row { Text("Tether 합계", Modifier.weight(1f), style = Tok.text.subhead); Text(bytes(s.tether), style = Tok.text.subhead) }
         if (s.estimated) Hint("백엔드가 나눠 알려 주지 않아 모델과 KV 캐시는 계산한 값입니다.")
     }
 }
@@ -133,27 +130,27 @@ private fun MemoryCard(m: Monitor) {
 /** 최근 2분의 사용률. 그래프를 누르면 그때의 값을 보인다. 세로축은 언제나 0~100% 다. */
 @Composable
 private fun Usage(title: String, detail: String?, values: List<Double?>) {
-    val c = MaterialTheme.colorScheme; val line = series().model
+    val c = Tok.color; val line = c.ink
     var picked by remember { mutableStateOf<Int?>(null) }
     // 오른쪽 끝이 지금이다. 아직 재지 않은 왼쪽은 비운다
     val slots = List(KEEP - values.size) { null } + values
     val now = values.lastOrNull(); val at = picked?.takeIf { slots[it] != null }
     Panel {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleMedium); detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, overflow = TextOverflow.Ellipsis) } }
-            Column(horizontalAlignment = Alignment.End) { Text((if (at != null) slots[at] else now)?.let { "%.0f%%".format(it) } ?: "알 수 없음", style = if (now == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.headlineSmall); if (at != null) Hint("${(KEEP - 1 - at) * EVERY_MS / 1000}초 전") }
+            Column(Modifier.weight(1f)) { Text(title, style = Tok.text.heading); detail?.let { Text(it, style = Tok.text.hint, color = c.sub, overflow = TextOverflow.Ellipsis) } }
+            Column(horizontalAlignment = Alignment.End) { Text((if (at != null) slots[at] else now)?.let { "%.0f%%".format(it) } ?: "알 수 없음", style = if (now == null) Tok.text.note else Tok.text.figure); if (at != null) Hint("${(KEEP - 1 - at) * EVERY_MS / 1000}초 전") }
         }
         if (now != null) {
-            Canvas(Modifier.fillMaxWidth().height(64.dp).pointerInput(Unit) { detectTapGestures { o -> val i = (o.x / size.width.toFloat() * (KEEP - 1) + .5f).toInt().coerceIn(0, KEEP - 1); picked = if (picked == i) null else i } }) {
+            Canvas(Modifier.fillMaxWidth().height(Tok.size.chart).pointerInput(Unit) { detectTapGestures { o -> val i = (o.x / size.width.toFloat() * (KEEP - 1) + .5f).toInt().coerceIn(0, KEEP - 1); picked = if (picked == i) null else i } }) {
                 fun x(i: Int) = size.width * i / (KEEP - 1)
                 fun y(v: Double) = (size.height * (1 - v.coerceIn(0.0, 100.0) / 100)).toFloat()
-                for (g in listOf(0.0, 50.0, 100.0)) drawLine(c.outlineVariant, Offset(0f, y(g)), Offset(size.width, y(g)), 1f)
+                for (g in listOf(0.0, 50.0, 100.0)) drawLine(c.line, Offset(0f, y(g)), Offset(size.width, y(g)), 1f)
                 val p = Path(); val fill = Path(); var first = -1; var last = -1
                 slots.forEachIndexed { i, v -> if (v != null) { if (first < 0) { first = i; p.moveTo(x(i), y(v)); fill.moveTo(x(i), size.height); fill.lineTo(x(i), y(v)) } else { p.lineTo(x(i), y(v)); fill.lineTo(x(i), y(v)) }; last = i } }
-                if (last > first) { fill.lineTo(x(last), size.height); fill.close(); drawPath(fill, line.copy(alpha = .1f)); drawPath(p, line, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)) }
+                if (last > first) { fill.lineTo(x(last), size.height); fill.close(); drawPath(fill, c.chartFill); drawPath(p, line, style = Stroke(Tok.stroke.strong.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)) }
                 (at ?: last).takeIf { it >= 0 }?.let { i ->
-                    if (at != null) drawLine(c.outline, Offset(x(i), 0f), Offset(x(i), size.height), 1f)
-                    val o = Offset(x(i).coerceIn(4.dp.toPx(), size.width - 4.dp.toPx()), y(slots[i]!!)); drawCircle(c.surfaceContainerLow, 6.dp.toPx(), o); drawCircle(line, 4.dp.toPx(), o)
+                    if (at != null) drawLine(c.faint, Offset(x(i), 0f), Offset(x(i), size.height), 1f)
+                    val o = Offset(x(i).coerceIn(Tok.size.chartDot.toPx(), size.width - Tok.size.chartDot.toPx()), y(slots[i]!!)); drawCircle(c.bg, Tok.size.chartDotRing.toPx(), o); drawCircle(line, Tok.size.chartDot.toPx(), o)
                 }
             }
             Row { Hint("2분 전", Modifier.weight(1f)); Hint("지금") }

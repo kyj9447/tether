@@ -167,6 +167,19 @@ fn engines() -> Vec<Adapter> {
             ],
         ),
         engine(
+            "strata",
+            "Strata",
+            "메모리보다 큰 모델을 GPU, RAM, 디스크에 나눠 실행하는 엔진",
+            vec![
+                fixed("model_dir", "모델 폴더"),
+                fixed("family", "모델 계열"),
+                fixed("variant", "모델 종류"),
+                device(&[("auto", "자동 (GPU 우선, 남는 것은 RAM 과 디스크)")]),
+                slots().range(1.0, 16.0),
+                ctx(32768),
+            ],
+        ),
+        engine(
             "flm",
             "FastFlowLM",
             "AMD NPU(XDNA2) 전용 저전력 엔진",

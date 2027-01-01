@@ -41,9 +41,21 @@ CREATE INDEX IF NOT EXISTS history_thread ON history(thread_id, active, id);
 CREATE TABLE IF NOT EXISTS approvals(
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   turn_id TEXT NOT NULL, decision TEXT);
+CREATE TABLE IF NOT EXISTS queue(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL, text TEXT NOT NULL, profile_id TEXT NOT NULL, thinking TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued', UNIQUE(thread_id, client_id));
 CREATE TABLE IF NOT EXISTS processes(
   pid INTEGER PRIMARY KEY, start_time INTEGER NOT NULL, boot_id TEXT NOT NULL, label TEXT NOT NULL);
 "#;
+
+/// 진행 중인 작업이 끝나기를 기다리는 글
+pub struct Queued {
+    pub client_id: String,
+    pub text: String,
+    pub profile_id: String,
+    pub thinking: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct Project {
@@ -281,6 +293,7 @@ impl Store {
         let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("새 세션").trim();
         let title: String = first.chars().take(40).collect();
         tx.execute("UPDATE threads SET title=?2, auto_title=0 WHERE id=?1 AND auto_title=1", [thread, &title])?;
+        tx.execute("UPDATE queue SET state='done', text='' WHERE thread_id=?1 AND client_id=?2", [thread, client_id])?;
         tx.execute("UPDATE threads SET state='running', catalog_id=?2, effort=?3, archived=0 WHERE id=?1", [thread, profile, thinking])?;
         let seq =
             insert_event(&tx, thread, Some(turn), "turn.started", &json!({"text": text, "profile_id": profile, "thinking": thinking, "client_id": client_id}))?;
@@ -296,12 +309,87 @@ impl Store {
         tx.commit()?;
         Ok(seq)
     }
+
+    // ---- 대기열. 처리한 줄도 남겨 두어 같은 client_id 가 다시 와도 두 번 실행하지 않는다.
+    pub fn is_queued(&self, thread: &str, client_id: &str) -> R<bool> {
+        Ok(self.lock().query_row("SELECT 1 FROM queue WHERE thread_id=?1 AND client_id=?2", [thread, client_id], |_| Ok(())).optional()?.is_some())
+    }
+    pub fn queue_len(&self, thread: &str) -> R<i64> {
+        self.lock().query_row("SELECT COUNT(*) FROM queue WHERE thread_id=?1 AND state<>'done'", [thread], |r| r.get(0))
+    }
+    pub fn enqueue(&self, thread: &str, q: &Queued) -> R<i64> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO queue(thread_id,client_id,text,profile_id,thinking) VALUES(?1,?2,?3,?4,?5)",
+            params![thread, q.client_id, q.text, q.profile_id, q.thinking],
+        )?;
+        let d = json!({"client_id": q.client_id, "text": q.text, "profile_id": q.profile_id, "thinking": q.thinking});
+        let seq = insert_event(&tx, thread, None, "queue.added", &d)?;
+        tx.commit()?;
+        Ok(seq)
+    }
+    /// 아직 대기 중인 글. client_id 가 없으면 다음 차례. 끼워 넣으려다 못 넣은 것이 먼저다.
+    pub fn queued(&self, thread: &str, client_id: Option<&str>) -> R<Option<Queued>> {
+        self.lock()
+            .query_row(
+                "SELECT client_id,text,profile_id,thinking FROM queue WHERE thread_id=?1 AND (?2 IS NULL OR client_id=?2) AND state<>'done' ORDER BY state='steer' DESC, id LIMIT 1",
+                params![thread, client_id],
+                |r| Ok(Queued { client_id: r.get(0)?, text: r.get(1)?, profile_id: r.get(2)?, thinking: r.get(3)? }),
+            )
+            .optional()
+    }
+    /// 대기 중이던 글을 진행 중인 작업에 끼워 넣도록 표시한다. 이미 처리했으면 None
+    pub fn steer(&self, thread: &str, client_id: &str) -> R<Option<i64>> {
+        self.queue_to(thread, client_id, "state='steer'", "state='queued'", "queue.steered")
+    }
+    pub fn dequeue(&self, thread: &str, client_id: &str) -> R<Option<i64>> {
+        self.queue_to(thread, client_id, "state='done', text=''", "state<>'done'", "queue.removed")
+    }
+    fn queue_to(&self, thread: &str, client_id: &str, set: &str, when: &str, kind: &str) -> R<Option<i64>> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        if tx.execute(&format!("UPDATE queue SET {set} WHERE thread_id=?1 AND client_id=?2 AND {when}"), [thread, client_id])? == 0 {
+            return Ok(None);
+        }
+        let seq = insert_event(&tx, thread, None, kind, &json!({"client_id": client_id}))?;
+        tx.commit()?;
+        Ok(Some(seq))
+    }
+    pub fn steering(&self, thread: &str) -> R<bool> {
+        Ok(self.lock().query_row("SELECT 1 FROM queue WHERE thread_id=?1 AND state='steer' LIMIT 1", [thread], |_| Ok(())).optional()?.is_some())
+    }
+    /// 끼워 넣을 글을 모델의 기록에 더한다. 마지막 이벤트의 seq 를 돌려준다.
+    pub fn take_steers(&self, thread: &str, turn: &str, item: impl Fn(&str) -> Value) -> R<Option<i64>> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let all: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare("SELECT id,client_id,text FROM queue WHERE thread_id=?1 AND state='steer' ORDER BY id")?;
+            let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<R<_>>()?
+        };
+        let mut seq = None;
+        for (id, client, text) in all {
+            tx.execute("INSERT INTO history(thread_id,item) VALUES(?1,?2)", params![thread, item(&text).to_string()])?;
+            tx.execute("UPDATE queue SET state='done', text='' WHERE id=?1", [id])?;
+            seq = Some(insert_event(&tx, thread, Some(turn), "turn.steered", &json!({"client_id": client, "text": text}))?);
+        }
+        tx.commit()?;
+        Ok(seq)
+    }
+
     /// 이전 데몬이 끝내지 못한 턴 (thread, turn)
     pub fn unfinished_turns(&self) -> R<Vec<(String, String)>> {
         let db = self.lock();
         let mut st = db.prepare("SELECT thread_id,id FROM turns WHERE status='running'")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
+    }
+
+    /// 작업이 끝날 때까지 끼워 넣지 못한 글은 대기열로 되돌린다
+    pub fn unsteer(&self, thread: &str) -> R<()> {
+        self.lock().execute("UPDATE queue SET state='queued' WHERE thread_id=?1 AND state='steer'", [thread])?;
+        Ok(())
     }
 
     // ---- 이벤트

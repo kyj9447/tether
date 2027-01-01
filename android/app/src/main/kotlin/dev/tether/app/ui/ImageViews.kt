@@ -1,5 +1,6 @@
 package dev.tether.app.ui
 
+import dev.tether.design.*
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
@@ -23,7 +24,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tether.core.image.OfflineException
 import dev.tether.core.image.PreviewFile
@@ -88,15 +88,15 @@ fun RemoteImage(path: String, label: String, modifier: Modifier = Modifier) {
     val s = shown
     val info = s?.preview?.info
     Column(modifier) {
-        Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainer) {
-            if (s != null) Image(s.bitmap, label.ifEmpty { path.substringAfterLast('/') }, Modifier.heightIn(max = 340.dp).widthIn(max = 480.dp).clickable { nav.go(Screen.ImageView(path)) }, contentScale = ContentScale.Fit)
-            else Column(Modifier.fillMaxWidth().height(120.dp).padding(12.dp), Arrangement.spacedBy(8.dp, Alignment.CenterVertically), Alignment.CenterHorizontally) {
+        Surface(shape = Tok.shape.box, color = Tok.color.panel) {
+            if (s != null) Image(s.bitmap, label.ifEmpty { path.substringAfterLast('/') }, Modifier.heightIn(max = Tok.size.imageMaxHeight).widthIn(max = Tok.size.imageMaxWidth).clickable { nav.go(Screen.ImageView(path)) }, contentScale = ContentScale.Fit)
+            else Column(Modifier.fillMaxWidth().height(Tok.size.imagePlaceholder).padding(Tok.space.lg), Arrangement.spacedBy(Tok.space.md, Alignment.CenterVertically), Alignment.CenterHorizontally) {
                 val e = error
-                if (e == null) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                else { Hint(describe(e)); if (e !is OfflineException) TextButton({ active.images.retry(path); error = null; attempt++ }) { Text("다시 받기") } }
+                if (e == null) Spinner(Tok.size.spinnerBig)
+                else { Hint(describe(e)); if (e !is OfflineException) TextBtn({ active.images.retry(path); error = null; attempt++ }) { Text("다시 받기") } }
             }
         }
-        Hint(path.substringAfterLast('/') + (info?.let { ", ${it.originalWidth}×${it.originalHeight}, ${bytes(it.originalSize)}" } ?: ""), Modifier.padding(top = 4.dp, start = 2.dp))
+        Hint(path.substringAfterLast('/') + (info?.let { ", ${it.originalWidth}×${it.originalHeight}, ${bytes(it.originalSize)}" } ?: ""), Modifier.padding(top = Tok.space.xs, start = Tok.space.xxs))
     }
 }
 
@@ -132,14 +132,14 @@ fun ImageScreen(path: String) {
     }
 
     Page(path.substringAfterLast('/'), scroll = false, bottom = {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), Arrangement.spacedBy(8.dp)) {
-            error?.let { Notice(it, error = true) { TextButton({ error = null; if (bitmap == null) { active.images.retry(path); attempt++ } else { active.images.retry(path); fetchOriginal() } }) { Text("다시 받기") } } }
+        Column(Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.md), Arrangement.spacedBy(Tok.space.md)) {
+            error?.let { Notice(it, error = true) { TextBtn({ error = null; if (bitmap == null) { active.images.retry(path); attempt++ } else { active.images.retry(path); fetchOriginal() } }) { Text("다시 받기") } } }
             preview?.info?.let { i ->
                 Hint("원본 ${i.originalWidth}×${i.originalHeight}, ${bytes(i.originalSize)}" + if (original != null) ", 원본을 받아 표시 중" else ", 축소본 표시 중")
                 val p = progress
                 if (p != null) {
-                    LinearProgressIndicator({ if (i.originalSize > 0) (p.toFloat() / i.originalSize).coerceIn(0f, 1f) else 0f }, Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically) { Hint("${bytes(p)} / ${bytes(i.originalSize)}", Modifier.weight(1f)); TextButton({ active.images.cancelOriginal(path); progress = null }) { Text("취소") } }
+                    Progress(if (i.originalSize > 0) p.toFloat() / i.originalSize else 0f)
+                    Row(verticalAlignment = Alignment.CenterVertically) { Hint("${bytes(p)} / ${bytes(i.originalSize)}", Modifier.weight(1f)); TextBtn({ active.images.cancelOriginal(path); progress = null }) { Text("취소") } }
                 } else if (original == null) SoftButton("원본 받기 (${bytes(i.originalSize)})", ::fetchOriginal, Modifier.fillMaxWidth(), Ico.Download)
                 else SoftButton("휴대폰에 저장", { save.launch(path.substringAfterLast('/')) }, Modifier.fillMaxWidth(), Ico.Download)
             }
@@ -150,7 +150,7 @@ fun ImageScreen(path: String) {
         Box(Modifier.fillMaxSize().clipToBounds().transformable(t).pointerInput(Unit) { detectTapGestures(onDoubleTap = { if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f }) }, Alignment.Center) {
             val b = bitmap
             if (b != null) Image(b, path, Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y }, contentScale = ContentScale.Fit)
-            else if (error == null) CircularProgressIndicator()
+            else if (error == null) Spinner(Tok.size.spinnerBig)
         }
     }
 }

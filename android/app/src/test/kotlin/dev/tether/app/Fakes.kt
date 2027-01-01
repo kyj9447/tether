@@ -3,9 +3,9 @@ package dev.tether.app
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import dev.tether.app.data.*
-import dev.tether.core.keys.*
+import dev.tether.keys.*
 import dev.tether.core.model.*
-import dev.tether.core.ssh.*
+import dev.tether.ssh.*
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import java.security.GeneralSecurityException
@@ -67,43 +67,29 @@ class FakeServer : SshConnector {
       {"id":"llama_cpp","name":"llama.cpp","description":"GGUF 모델을 폭넓게 지원하는 범용 엔진","homepage":"https://github.com/ggml-org/llama.cpp","source":"GitHub 공식 릴리스","license":"MIT","need_gib":2,"supported":true,"variants":["vulkan","cpu"],"recommended":"vulkan","installed":{"version":"b1","variant":"vulkan"},"latest":"b2","models":1},
       {"id":"halogen","name":"halogen","description":"AMD Strix Halo 전용 고속 엔진","homepage":"https://github.com/peonist-ai/halogen-flash-server","source":"공식 컨테이너 이미지 (ghcr.io)","license":"halogen EULA","need_gib":15,"supported":false,"reason":"AMD Strix Halo(gfx1151) 가 필요합니다","variants":[],"recommended":"","latest":"0.25.0","models":0},
       {"id":"snowllm","name":"SnowLLM","description":"AMD Ryzen 내장 GPU 용 고속 엔진","homepage":"https://github.com/SnowLLM/SnowLLM","source":"PyPI, AMD ROCm 패키지","license":"Apache-2.0","need_gib":20,"supported":true,"variants":["rocm"],"recommended":"rocm","latest":"0.5.2","models":0},
-      {"id":"flm","name":"FastFlowLM","description":"AMD NPU 전용 엔진","homepage":"https://fastflowlm.com","source":"GitHub 공식 릴리스","license":"MIT","need_gib":1,"supported":false,"reason":"NPU 가 쓸 메모리를 고정할 권한이 없습니다","fixes":["memlock"],"hint":"echo 1 | sudo tee /x","variants":["npu"],"recommended":"npu","latest":"v1","models":0}]}"""
-    private var tick = 0
+      {"id":"flm","name":"FastFlowLM","description":"AMD NPU 전용 엔진","homepage":"https://fastflowlm.com","source":"GitHub 공식 릴리스","license":"MIT","need_gib":1,"supported":false,"reason":"NPU 가 쓸 메모리를 고정할 권한이 없습니다","prepare":true,"variants":["npu"],"recommended":"npu","latest":"v1","models":0}]}"""
+    private var tick = 0; @Volatile var lastSeq = 0
     private fun monitor(n: Int): String { val g = 50 + 40 * kotlin.math.sin(n / 5.0); return """{"at":$n,"cpu":${12 + n % 7},"memory":{"total":131209408512,"available":85210038272,"tether":30212560384,"daemon":13008896},"gpus":[{"name":"AMD Radeon 8060S","integrated":true,"total":1073741824,"used":183500800,"shared_total":103079215104,"shared_used":29500000000,"percent":$g}],"npu":{"name":"AMD RyzenAI-npu5","percent":0.0},"disk":{"path":"/","total":1900000000000,"free":1400000000000},"instances":[{"id":"qwen","name":"Qwen 코딩","profiles":["Qwen 코딩"],"model":"Qwen3.5 35B Q4_K_M","engine":"llama.cpp","device":"auto","state":"ready","active_turns":1,"memory":{"total":30199551488,"model":21500000000,"kv":7800000000,"other":899551488,"measured":true,"split_measured":true}}],"media":null}""" }
     private val job = """{"id":"jb1","kind":"model","title":"Tiny-GGUF 받기","params":{"engine":"llama_cpp","id":"acme/Tiny-GGUF","variant":"q4"},"state":"running","step":"Tiny-GGUF 내려받기","done":1200000000,"total":2740937888,"error":null,"log":[],"created_at":5}"""
-    /** sudo 가 받은 암호들. "right" 만 통과한다. */
-    val passwords = java.util.Collections.synchronizedList(ArrayList<String>()); val commands = java.util.Collections.synchronizedList(ArrayList<String>())
-    @Volatile var rooted = false
-    private fun sudo(command: String) = object : ExecChannel {
-        val got = java.io.ByteArrayOutputStream(); val closed = java.util.concurrent.CountDownLatch(1); @Volatile var code = -1
-        override val stdin = object : java.io.OutputStream() { override fun write(b: Int) = got.write(b); override fun close() = closed.countDown() }
-        private fun text(f: (Boolean) -> String) = object : java.io.InputStream() {
-            val src by lazy { closed.await(); val ok = got.toString() == "right\n"; code = if (ok) 0 else 1; rooted = rooted || ok; f(ok).byteInputStream() }
-            override fun read() = src.read(); override fun read(b: ByteArray, o: Int, n: Int) = src.read(b, o, n)
-        }
-        override val stdout = text { ok -> passwords += got.toString().trim(); commands += command; if (ok) "tether-root-ok\n설정함\n" else "" }
-        override val stderr = text { ok -> if (ok) "" else "sudo: 1 incorrect password attempt" }
-        override val exitStatus get() = code
-        override fun close() = closed.countDown()
-    }
     fun answer(m: String): String = when (m) {
         "system.hello" -> """{"protocol":1,"server_version":"${dev.tether.app.BuildConfig.VERSION_NAME}","server_id":"s1","active_turns":0,"capabilities":[]}"""
         "config.get" -> CONFIG; "adapter.list" -> """{"adapters":$ADAPTERS}"""
         "project.list", "thread.list", "job.list" -> """{"items":[]}"""
-        "engine.list" -> if (rooted) engines.replace("\"supported\":false,\"reason\":\"NPU", "\"supported\":true,\"reason\":\"NPU").replace("\"fixes\":[\"memlock\"]", "\"fixes\":[]") else engines
+        "engine.list" -> engines
         "profile.status" -> """{"items":[{"id":"qwen","state":"ready","active_turns":0,"instance":"a"},{"id":"quick","state":"stopped","instance":"b"},{"id":"lfm","state":"stopped"}]}"""
         "host.info" -> HOST; "system.monitor" -> monitor(tick++); "config.validate" -> """{"ok":true,"issues":[],"plan":{"immediate":[],"restart_required":[],"affected_turns":0,"memory":[{"profile_id":"qwen","estimated_bytes":25000000000,"basis":""}]}}"""
         "model.list" -> """{"items":[{"key":"half","engine":"llama_cpp","id":"acme/Half","variant":"q8","name":"Half","ready":false},{"key":"llama","engine":"llama_cpp","source":"huggingface","id":"acme/Qwen3.5-35B-GGUF","variant":"q4","name":"Qwen3.5 35B Q4_K_M","bytes":21500000000,"ready":true,"profiles":["qwen","quick"]}]}"""
         "model.search" -> """{"items":[{"id":"acme/Tiny-GGUF","name":"Tiny-GGUF","author":"acme","downloads":1234567,"likes":3,"gated":false,"tools":true,"source":"huggingface","params":4021784576,"fit":"ok"},{"id":"acme/Tiny-GGUF","name":"Tiny-GGUF","author":"mirror","downloads":5,"source":"modelscope","fit":"busy"},{"id":"acme/Old-GGUF","name":"Old-GGUF","author":"acme","downloads":90,"gated":true,"tools":false}],"next_cursor":"n"}"""
         "model.files" -> """{"id":"acme/Tiny-GGUF","url":"https://huggingface.co/acme/Tiny-GGUF","license":"apache-2.0","gated":false,"context":262144,"tools":true,"variants":[{"id":"q2","label":"Q2_K","bytes":1500000000,"fit":"ok"},{"id":"q4","label":"Q4_K_M","bytes":2740937888,"fit":"ok","recommended":true},{"id":"f16","label":"BF16","bytes":84243936320,"fit":"busy"}],"hidden":3}"""
         "model.install", "engine.install" -> """{"job":$job}"""
+        "events.subscribe" -> """{"last_seq":$lastSeq}"""
         "secret.list" -> """{"names":[]}"""
         else -> "{}"
     }
     override suspend fun connect(target: SshTarget, credentials: SshCredentials, pinned: HostKey?): SshConnection = object : SshConnection {
         @Volatile override var isConnected = true
         private val open = java.util.concurrent.CopyOnWriteArrayList<ExecChannel>()
-        override fun openExec(command: String): ExecChannel = (if ("sudo" in command) sudo(command) else bridge()).also { open += it }
+        override fun openExec(command: String): ExecChannel = bridge().also { open += it }
         override suspend fun download(remotePath: String, dest: java.io.File, maxBytes: Long, onProgress: (Long) -> Unit) = throw NotImplementedError()
         override suspend fun upload(source: UploadSource, remotePath: String, onProgress: (Long) -> Unit) = throw NotImplementedError()
         override suspend fun removeRemote(remotePath: String) {}
@@ -137,7 +123,7 @@ class FakeServer : SshConnector {
 /** 서버에 한 번 연결했던 것과 같은 캐시를 넣은 앱 상태. */
 fun seeded(connector: SshConnector = HangingConnector()): AppState {
     val db = AppDb(ctx, null); val box = XorBox()
-    val key = runBlocking { KeyRepo(db, box).generate(KeyKind.ED25519, "내 키", "tether") }
+    val key = runBlocking { KeyManager(KeyTable(db), box).generate(KeyKind.ED25519, "내 키", "tether") }
     db.saveProfile(Profile("p1", "작업용 서버", "10.0.0.8", 22, "dev", key.id, PIN, true))
     val s = db.eventStore("p1")
     runBlocking {

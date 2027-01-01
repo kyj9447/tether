@@ -14,18 +14,17 @@ kotlin {
     }
 }
 
+// 시험은 키 관리의 안드로이드 없는 부분을 소스째 쓴다.
+sourceSets.test { kotlin.srcDir(rootProject.file("keys/src/logic/kotlin")) }
+
 dependencies {
+    api(project(":ssh"))
     api(libs.coroutines.core)
     api(libs.serialization.json)
-    implementation(libs.jsch)
     implementation(libs.bcprov)
+    testImplementation(libs.jsch)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
-    testImplementation(libs.sshd.core)
-    testImplementation(libs.sshd.sftp)
-    testImplementation(libs.slf4j.nop)
-    testImplementation(libs.jsch)
-    testImplementation(libs.bcprov)
 }
 
 // 통합 시험은 실제 sshd 컨테이너가 필요하므로 별도 작업으로 분리한다.

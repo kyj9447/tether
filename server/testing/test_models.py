@@ -73,6 +73,12 @@ class Web(http.server.BaseHTTPRequestHandler):
             n = f"llama-{t}-bin-ubuntu-{'arm64' if os.uname().machine == 'aarch64' else 'x64'}.tar.gz"
             b = W.files.setdefault("/dl/" + n, archive(t))
             return self.out(json.dumps({"assets": [{"name": n, "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/" + n}]}).encode())
+        if u.path == "/strata/releases/latest":
+            return self.out(b'{"tag_name": "v9.9.9"}')
+        if u.path == "/strata/releases/tags/v9.9.9":
+            b = (Path(__file__).parent / "fake_strata.sh").read_text().replace("#ENGINE", ENGINE.split("\n", 3)[3].replace("VER", "strata")).encode()
+            W.files["/dl/install.sh"] = b
+            return self.out(json.dumps({"assets": [{"name": "install.sh", "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/install.sh"}]}).encode())
         if u.path == "/api/models":
             m = {"id": REPO, "downloads": 5, "likes": 1, "pipeline_tag": "text-generation", "gated": False, "gguf": {"architecture": "llama", "chat_template": "{{tools}} enable_thinking"}}
             return self.out(json.dumps([m, {**m, "id": "acme/Embed", "pipeline_tag": "feature-extraction"}]).encode(), link=f'<{base}/api/models?cursor=zz%3D>; rel="next"')
@@ -172,7 +178,7 @@ class T(unittest.TestCase):
 
     def test_all(self):
         # 처음에는 아무 모델도 없고 시험용 어댑터도 보이지 않는다
-        self.assertEqual([a["id"] for a in self.rpc("adapter.list")["adapters"]], ["llama_cpp", "halogen", "snowllm", "flm", "sdcpp"])
+        self.assertEqual([a["id"] for a in self.rpc("adapter.list")["adapters"]], ["llama_cpp", "halogen", "snowllm", "strata", "flm", "sdcpp"])
         d = self.rpc("config.get")["document"]
         self.assertEqual((d["models"], d["profiles"], d["default_profile_id"]), ([], [], None))
         e = self.engine()
@@ -232,6 +238,39 @@ class T(unittest.TestCase):
         self.assertIn("삭제", self.rpc("turn.start", ok=False, thread_id=t, client_id="z", text="x", profile_id=cat, thinking="on"))
         self.rpc("engine.remove", id="llama_cpp")
         self.assertIsNone(self.engine()["installed"])
+
+    def test_strata(self):
+        # 가짜 GPU 와 가짜 배포판으로 설치, 목록, 내려받기, 실행 설정을 확인한다
+        b = self.home / "fake"
+        b.mkdir()
+        (b / "nvidia-smi").write_text('#!/bin/sh\ncase "$*" in *compute_cap*) echo "$FAKE_GPU" ;; *--query-gpu=*) echo "Fake, 8192, 0, 0" ;; esac\n')
+        (b / "nvidia-smi").chmod(0o755)
+        self.env.update(PATH=f"{b}:{self.env['PATH']}", FAKE_GPU="470.10, 7.5", TETHER_STRATA_API=f"http://127.0.0.1:{self.web.server_port}/strata")
+        if not Path("/dev/kfd").exists():
+            self.assertIn("드라이버 575", self.engine("strata")["reason"])
+            self.stop()
+        self.env["FAKE_GPU"] = "620.70.06, 7.5"
+        e = self.engine("strata")
+        self.assertEqual((e["supported"], e["variants"], e["latest"]), (True, ["cuda"], "v9.9.9"), e)
+        j = self.job(self.rpc("engine.install", id="strata")["job"]["id"], "done", "failed")
+        self.assertEqual(j["state"], "done", j)
+        r = self.rpc("model.search", engine="strata", query="tiny")
+        self.assertEqual([(m["id"], m["name"]) for m in r["items"]], [("tiny", "Tiny Family")])
+        v = self.rpc("model.files", engine="strata", id="tiny")
+        self.assertEqual([(x["id"], x["fit"], x["recommended"]) for x in v["variants"]], [("S", "ok", True), ("M", "slow", False)], v)
+        j = self.job(self.rpc("model.install", engine="strata", id="tiny", variant="S")["job"]["id"], "done", "failed")
+        self.assertEqual((j["state"], j["done"]), ("done", j["total"]), j)
+        d = self.rpc("config.get")["document"]
+        pf, md = d["profiles"][0], d["models"][0]
+        self.assertEqual((md["id"], pf["settings"]["context_per_slot"], pf["thinking"]), ("tiny-s", 32768, ["off", "low", "medium", "high"]))
+        pr = self.rpc("project.create", name="p", path=str(self.home / "proj"))
+        t = self.rpc("thread.create", project_id=pr["id"], title=None)["id"]
+        self.assertIn("strata tiny-s", self.chat(t, pf["id"], "off")[1])
+        a = json.loads((Path(md["settings"]["model_dir"]) / "setup/args.json").read_text())
+        self.assertEqual([a[a.index(k) + 1] for k in ("--family", "--model", "--context", "--parallel")], ["tiny", "S", "32768", "1"])
+        self.rpc("model.remove", key="tiny-s")
+        self.rpc("engine.remove", id="strata")
+        self.assertFalse((self.home / "t 공백/share/engines/strata").exists())
 
     def test_other_source_reuses_the_same_files(self):
         self.job(self.rpc("engine.install", id="llama_cpp", variant="cpu")["job"]["id"], "done")

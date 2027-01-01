@@ -215,7 +215,7 @@ class TetherSession(
 
     /**
      * 메시지를 보낸다. 먼저 기기에 저장하므로 결과를 모른 채 끊겨도 같은 client_id 로 다시 보낼 수 있고,
-     * 서버는 같은 client_id 를 한 번만 실행한다.
+     * 서버는 같은 client_id 를 한 번만 실행한다. 작업 중이면 서버의 대기열에 들어간다.
      */
     suspend fun send(threadId: String, text: String, profileId: String?, thinking: String?) {
         loaded.await()

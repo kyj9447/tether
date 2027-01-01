@@ -2,7 +2,7 @@ package dev.tether.core.image
 
 import dev.tether.core.model.FilePreview
 import dev.tether.core.rpc.TetherApi
-import dev.tether.core.ssh.SshConnection
+import dev.tether.ssh.SshConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred

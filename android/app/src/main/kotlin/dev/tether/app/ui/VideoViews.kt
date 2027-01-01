@@ -1,5 +1,6 @@
 package dev.tether.app.ui
 
+import dev.tether.design.*
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -9,7 +10,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.tether.core.model.FilePreview
 import kotlinx.coroutines.CancellationException
@@ -20,10 +20,10 @@ import java.io.File
 
 /** 대화 안의 영상. 눌러야 받는다. */
 @Composable
-fun VideoCard(path: String) {
+fun VideoRow(path: String) {
     val nav = LocalNav.current
-    Surface({ nav.go(Screen.VideoView(path)) }, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainer) {
-        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Ico.Play, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(12.dp)); Column { Text("영상 보기", style = MaterialTheme.typography.titleSmall); Hint(path.substringAfterLast('/')) } }
+    Surface({ nav.go(Screen.VideoView(path)) }, Modifier.fillMaxWidth(), shape = Tok.shape.box, color = Tok.color.panel) {
+        Row(Modifier.padding(Tok.space.lg), verticalAlignment = Alignment.CenterVertically) { Icon(Ico.Play, null, tint = Tok.color.ink); Spacer(Modifier.width(Tok.space.lg)); Column { Text("영상 보기", style = Tok.text.subhead); Hint(path.substringAfterLast('/')) } }
     }
 }
 
@@ -44,8 +44,8 @@ fun VideoScreen(path: String) {
         if (uri != null && f != null) scope.launch { try { withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } } } } catch (e: Exception) { error = "저장하지 못했습니다: ${e.message}" } }
     }
     Page(path.substringAfterLast('/'), scroll = false, bottom = {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), Arrangement.spacedBy(8.dp)) {
-            error?.let { Notice(it, error = true) { if (file == null) TextButton({ error = null; active.images.retry(path); attempt++ }) { Text("다시 받기") } } }
+        Column(Modifier.padding(horizontal = Tok.space.xl, vertical = Tok.space.md), Arrangement.spacedBy(Tok.space.md)) {
+            error?.let { Notice(it, error = true) { if (file == null) TextBtn({ error = null; active.images.retry(path); attempt++ }) { Text("다시 받기") } } }
             if (file != null) SoftButton("휴대폰에 저장", { save.launch(path.substringAfterLast('/')) }, Modifier.fillMaxWidth(), Ico.Download)
         }
     }) {
@@ -59,7 +59,7 @@ fun VideoScreen(path: String) {
                     setVideoPath(f.path)
                 }
             }, Modifier.fillMaxWidth(), onRelease = { it.stopPlayback() })
-            else if (error == null) Column(horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Spacer(Modifier.height(10.dp)); if (total > 0) Hint("${bytes(done)} / ${bytes(total)}") }
+            else if (error == null) Column(horizontalAlignment = Alignment.CenterHorizontally) { Spinner(Tok.size.spinnerBig); Spacer(Modifier.height(Tok.space.md)); if (total > 0) Hint("${bytes(done)} / ${bytes(total)}") }
         }
     }
 }
