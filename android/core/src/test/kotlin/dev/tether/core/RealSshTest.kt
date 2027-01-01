@@ -72,14 +72,22 @@ class RealSshTest {
     })).also { it.connection.start() }
     private suspend fun TetherSession.online() = withTimeout(20_000) { (conn.first { it is ConnState.Online } as ConnState.Online).link }
 
+    /** 제품에는 없는 가짜 모델. 시험용 컨테이너의 서버만 이 종류를 받아 준다. */
+    private suspend fun ensureMock(s: TetherSession) {
+        val c = s.refreshConfig(); if (ConfigDoc.backends(c.document).any { it.str("adapter") == "mock" }) return
+        val b = buildJsonObject { put("id", "mock"); put("name", "가짜 모델"); put("adapter", "mock"); putJsonObject("settings") { put("scenario", "echo") } }
+        val e = TetherJson.parseToJsonElement("""{"id":"mock-chat","name":"가짜 모델","backend_id":"mock","model":"mock","order":0,"capabilities":{"tools":true},"default_effort":"low","efforts":[{"id":"low","label":"낮음","context_limit":32768,"max_output_tokens":4096,"compact_at":24576,"params":{}}]}""") as JsonObject
+        s.requireApi().apply(c.revision, ConfigDoc.setDefault(ConfigDoc.putEntry(ConfigDoc.putBackend(c.document, null, b), null, e), "mock-chat"), restartNow = true, force = false)
+    }
+
     private suspend fun scenario(s: TetherSession, name: String, delayMs: Int = 5) {
-        val c = s.refreshConfig(); val mock = ConfigDoc.backends(c.document).first { it.str("adapter") == "mock" }
+        ensureMock(s); val c = s.refreshConfig(); val mock = ConfigDoc.backends(c.document).first { it.str("adapter") == "mock" }
         val next = mock.with("settings", mock.obj("settings").with("scenario", JsonPrimitive(name)).with("token_delay_ms", JsonPrimitive(delayMs)))
         s.requireApi().apply(c.revision, ConfigDoc.putBackend(c.document, mock.str("id"), next), restartNow = true, force = false)
         s.refreshConfig()
     }
     private suspend fun model(s: TetherSession): Pair<String, String> {
-        val doc = s.refreshConfig().document; val mock = ConfigDoc.backends(doc).first { it.str("adapter") == "mock" }.str("id")
+        ensureMock(s); val doc = s.refreshConfig().document; val mock = ConfigDoc.backends(doc).first { it.str("adapter") == "mock" }.str("id")
         val e = ConfigDoc.catalog(doc).first { it.str("backend_id") == mock }
         return e.str("id")!! to e.str("default_effort")!!
     }
@@ -174,8 +182,8 @@ class RealSshTest {
     @Test fun `06 설정은 서버 설명만으로 만들고 검사 적용 되돌리기가 된다`() = runBlocking {
         val s = session(); val api = s.online().api
         val adapters = api.adapters()
-        assertTrue(adapters.map { it.id }.containsAll(listOf("mock", "openai", "llama_server", "command")))
-        val known = setOf("string", "int", "float", "bool", "enum", "path", "secret", "string_list", "string_map")
+        assertTrue(adapters.map { it.id }.containsAll(listOf("mock", "openai", "llama_cpp", "halogen", "snowllm")))
+        val known = setOf("string", "int", "float", "bool", "enum", "path", "fixed", "secret", "string_list", "string_map")
         adapters.forEach { a -> a.fields.forEach { assertTrue("${a.id}.${it.key}: ${it.type}", it.type in known); val d = AdapterForm.defaults(a); if (!it.required) assertNull("${a.id}.${it.key}", AdapterForm.check(it, d)) } }
         val base = api.config()
         val openai = adapters.first { it.id == "openai" }
@@ -184,7 +192,7 @@ class RealSshTest {
             put("settings", AdapterForm.write(openai.fields.first { it.key == "base_url" }, FieldValue.Text(url), AdapterForm.defaults(openai)))
         })
         val bad = api.validate(add("이상한 주소"))
-        assertFalse(bad.ok); assertTrue(bad.issues.toString(), AdapterForm.issuesAt(bad.issues, "/backends/1").isNotEmpty())
+        assertFalse(bad.ok); assertTrue(bad.issues.toString(), AdapterForm.issuesAt(bad.issues, "/backends/${ConfigDoc.backends(base.document).size}").isNotEmpty())
         assertTrue(api.validate(add("http://127.0.0.1:9/v1")).also { println(it) }.ok)
         val applied = api.apply(base.revision, add("http://127.0.0.1:9/v1"), false, false)
         val stale = runCatching { api.apply(base.revision, base.document, false, false) }.exceptionOrNull() as RpcException.Remote

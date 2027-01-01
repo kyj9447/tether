@@ -24,7 +24,7 @@ impl Home {
     }
     pub fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
-        c.args(args).env("TETHER_HOME", &self.dir).env("HOME", &self.dir);
+        c.args(args).env("TETHER_HOME", &self.dir).env("HOME", &self.dir).env("TETHER_TEST_ADAPTERS", "1");
         c
     }
     pub fn state(&self, f: &str) -> PathBuf {

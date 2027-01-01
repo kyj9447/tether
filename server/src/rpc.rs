@@ -4,7 +4,7 @@ use crate::backend;
 use crate::config;
 use crate::store::Project;
 use crate::util::*;
-use crate::{adapters, agent, files, http_model, model, sys};
+use crate::{adapters, agent, engine, files, http_model, hub, jobs, model, models, sys};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -260,7 +260,7 @@ impl Conn {
     fn hello_result(&self) -> Value {
         json!({"protocol": PROTOCOL, "server_version": VERSION, "server_id": self.app.server_id,
                "active_turns": self.app.active_turns(),
-               "capabilities": ["events.replay", "threads.watch", "backend.managed", "catalog.scan", "catalog.import_codex", "file.preview", "system.shutdown", "system.update"]})
+               "capabilities": ["events.replay", "threads.watch", "backend.managed", "engine.install", "model.install", "file.preview", "system.shutdown", "system.update"]})
     }
 
     async fn unsubscribe(&mut self, thread: &str) {
@@ -332,6 +332,11 @@ async fn watch(app: Arc<App>, mut rx: broadcast::Receiver<Arc<str>>, out: Out) {
                         return;
                     }
                 }
+                for j in app.jobs.list()["items"].as_array().into_iter().flatten() {
+                    if out.send(jobs::line(j).into()).await.is_err() {
+                        return;
+                    }
+                }
             }
             Err(_) => return,
         }
@@ -387,7 +392,7 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
             if !b.managed() {
                 return Err(RpcError::conflict("서버가 관리하지 않는 백엔드라 시작할 수 없습니다"));
             }
-            Ok(json!({"state": app.backends.start(b)?.status().state}))
+            Ok(json!({"state": app.start_backend(b)?.status().state}))
         }
         "backend.logs" => {
             let id = s(p, "id")?;
@@ -400,6 +405,34 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
             let keep = lines.iter().rev().take_while(|l| { total += l.len() * 2 + 8; total < 3 << 20 }).count();
             lines.drain(..lines.len() - keep);
             Ok(json!({"lines": lines}))
+        }
+        "job.list" => Ok(app.jobs.list()),
+        "job.cancel" => {
+            if let Some(j) = app.jobs.cancel(s(p, "id")?)? {
+                let _ = app.changes.send(jobs::line(&j).into());
+            }
+            Ok(json!({}))
+        }
+        "job.retry" => added(app, app.jobs.retry(s(p, "id")?)?),
+        "engine.install" => {
+            let e = engine::find(s(p, "id")?)?;
+            let v = opt_s(p, "variant")?;
+            if v.is_some_and(|v| v.is_empty() || v.len() > 40) {
+                return Err(RpcError::invalid("variant 가 잘못됐습니다"));
+            }
+            added(app, app.jobs.add("engine", format!("{} 엔진 설치", engine::name(e.id)), json!({"engine": e.id, "variant": v})))
+        }
+        "model.list" => Ok(models::list(app)),
+        "model.install" => {
+            let e = engine::find(s(p, "engine")?)?;
+            let (id, v) = (s(p, "id")?, s(p, "variant")?);
+            // SnowLLM 의 모델은 저장소가 아니라 레시피 이름이다
+            let ok = |x: &str| !x.is_empty() && x.len() <= 300 && !x.starts_with('-') && !x.contains("..") && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:+@".contains(&b));
+            if !(ok(v) && if e.id == "snowllm" { ok(id) } else { hub::valid_repo(id) }) {
+                return Err(RpcError::invalid("모델 이름이 올바르지 않습니다"));
+            }
+            let title = format!("{} 받기", id.rsplit('/').next().unwrap_or(id));
+            added(app, app.jobs.add("model", title, json!({"engine": e.id, "id": id, "variant": v})))
         }
         "project.delete" => {
             let id = s(p, "id")?;
@@ -488,9 +521,14 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
     }
 }
 
-const SLOW: [&str; 14] = [
+fn added(app: &App, job: Value) -> RpcResult {
+    let _ = app.changes.send(jobs::line(&job).into());
+    Ok(json!({"job": job}))
+}
+
+const SLOW: [&str; 17] = [
     "system.status", "config.validate", "config.apply", "config.rollback", "secret.delete", "backend.stop", "backend.test",
-    "catalog.scan", "catalog.import_codex", "project.list", "project.create", "project.update", "fs.list", "file.preview",
+    "engine.list", "engine.remove", "model.search", "model.files", "model.remove", "project.list", "project.create", "project.update", "fs.list", "file.preview",
 ];
 
 async fn blocking(f: impl FnOnce() -> RpcResult + Send + 'static) -> RpcResult {
@@ -561,14 +599,18 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
             Ok(json!({"state": app.backends.stop(id).await}))
         }
         "backend.test" => backend_test(app, &p).await,
-        "catalog.scan" => {
-            let path = s(&p, "path")?.to_string();
-            blocking(move || files::scan(&path)).await
+        "engine.list" => Ok(engine::list(&app).await),
+        "engine.remove" => engine::remove(&app, s(&p, "id")?).await,
+        "model.search" => {
+            let e = engine::find(s(&p, "engine")?)?;
+            let q = clip(opt_s(&p, "query")?.unwrap_or("").trim(), 200);
+            hub::search(&app, e.id, q, opt_s(&p, "cursor")?).await.map_err(|e| RpcError::unavailable(hub::why(&e)))
         }
-        "catalog.import_codex" => {
-            let (path, b) = (s(&p, "path")?.to_string(), s(&p, "backend_id")?.to_string());
-            blocking(move || files::import_codex(&path, &b)).await
+        "model.files" => {
+            let e = engine::find(s(&p, "engine")?)?;
+            hub::variants(&app, e.id, s(&p, "id")?).await.map_err(|e| RpcError::unavailable(hub::why(&e)))
         }
+        "model.remove" => models::remove(&app, s(&p, "key")?, opt_b(&p, "force")? == Some(true)).await,
         "fs.list" => {
             let path = opt_s(&p, "path")?.map(String::from);
             blocking(move || files::list(path.as_deref())).await

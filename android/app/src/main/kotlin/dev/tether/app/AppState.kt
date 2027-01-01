@@ -245,10 +245,10 @@ sealed interface SetupPhase {
     data object NeedBundle : SetupPhase
     data class NeedPassphrase(val keyId: String) : SetupPhase
     data class Failed(val message: String, val cause: Throwable? = null, val code: String? = null) : SetupPhase
-    data class Done(val version: String, val note: String?) : SetupPhase
+    data class Done(val version: String, val note: String?, val models: Int = 0) : SetupPhase
 }
 
-/** 접속 → 설치 → hello → 가짜 모델 시험을 순서대로 진행한다. 어디서 실패해도 다시 부르면 이어진다. */
+/** 접속 → 설치 → hello → 상태 확인을 순서대로 진행한다. 어디서 실패해도 다시 부르면 이어진다. */
 class SetupController(private val app: AppState, private val active: ActiveProfile, private val openSsh: suspend () -> SshConnection) {
     data class Extra(val label: String, val state: StepState, val message: String = "")
     data class State(
@@ -256,7 +256,7 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
         val connect: Extra = Extra("SSH 접속", StepState.WAITING),
         val steps: List<StepProgress> = InstallStep.entries.map { StepProgress(it, StepState.WAITING) },
         val hello: Extra = Extra("프로토콜 확인", StepState.WAITING),
-        val selfTest: Extra = Extra("가짜 모델 시험", StepState.WAITING),
+        val selfTest: Extra = Extra("서버 상태 확인", StepState.WAITING),
     )
 
     private val _state = MutableStateFlow(State())
@@ -317,23 +317,15 @@ class SetupController(private val app: AppState, private val active: ActiveProfi
         _state.update { it.copy(hello = it.hello.copy(state = StepState.OK, message = "서버 ${link.hello.serverVersion}"), selfTest = it.selfTest.copy(state = StepState.RUNNING)) }
 
         try {
-            val doc = active.session.refreshConfig(link.api).document
-            val mock = ConfigDoc.backends(doc).firstOrNull { it.str("adapter") == "mock" }?.str("id")
-            if (mock == null) _state.update { it.copy(selfTest = it.selfTest.copy(state = StepState.SKIPPED, message = "설정에 가짜 모델이 없어 건너뜀")) }
-            else {
-                val entry = ConfigDoc.catalog(doc).firstOrNull { it.str("backend_id") == mock }?.str("id")
-                val r = link.api.backendTest(mock, entry, "inference")
-                val bad = r.steps.firstOrNull { !it.ok }
-                _state.update { it.copy(selfTest = it.selfTest.copy(state = if (r.ok) StepState.OK else StepState.ERROR, message = bad?.let { b -> "${b.name}: ${b.detail.orEmpty()}" } ?: "응답 정상")) }
-                if (!r.ok) { fail("가짜 모델 시험에 실패했습니다. ${bad?.detail.orEmpty()}"); return }
-            }
-            val note = (listOfNotNull("서버가 작업 중이라 버전을 바꾸지 않고 연결했습니다. 작업은 그대로 이어집니다.".takeIf { deferred }) +
-                runCatching { link.api.status().warnings }.getOrDefault(emptyList())).joinToString("\n").ifBlank { null }
+            val status = link.api.status()
+            val models = ConfigDoc.catalog(active.session.refreshConfig(link.api).document).size
+            _state.update { it.copy(selfTest = it.selfTest.copy(state = StepState.OK, message = "메모리 ${status.memory?.available?.let { n -> "${n shr 30} GB 사용 가능" } ?: "확인 안 됨"}")) }
+            val note = (listOfNotNull("서버가 작업 중이라 버전을 바꾸지 않고 연결했습니다. 작업은 그대로 이어집니다.".takeIf { deferred }) + status.warnings).joinToString("\n").ifBlank { null }
             active.profile?.let { app.profiles.save(it.copy(setupDone = true)) }
-            _state.update { it.copy(phase = SetupPhase.Done(version, note)) }
+            _state.update { it.copy(phase = SetupPhase.Done(version, note, models)) }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             _state.update { it.copy(selfTest = it.selfTest.copy(state = StepState.ERROR, message = e.message.orEmpty())) }
-            fail(e.message ?: "시험에 실패했습니다.", e)
+            fail(e.message ?: "상태를 확인하지 못했습니다.", e)
         }
     }
 }

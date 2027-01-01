@@ -1,5 +1,6 @@
 //! 관리형 엔진 프로세스. 데몬이 직접 시작한 것만 멈춘다.
 use crate::config::{fill, int, strings, text, Backend};
+use crate::engine;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::util::*;
@@ -64,48 +65,15 @@ impl Inst {
 }
 
 pub struct Manager {
+    paths: Paths,
     store: Arc<Store>,
     secrets: Arc<Secrets>,
     insts: Mutex<HashMap<String, Arc<Inst>>>,
 }
 
-/// 엔진에 넘길 인자. 셸을 거치지 않는다.
-pub fn argv(b: &Backend, r: &Map<String, Value>, port: u16) -> Vec<String> {
-    if b.adapter == "command" {
-        return strings(r, "argv").iter().map(|a| fill(a, port, r)).collect();
-    }
-    let (slots, ctx) = (int(r, "slots"), int(r, "context_per_slot"));
-    let mut v: Vec<String> = [
-        text(r, "executable"),
-        "-m",
-        text(r, "model_path"),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &port.to_string(),
-        "-np",
-        &slots.to_string(),
-        "-c",
-        &(slots * ctx).to_string(),
-        "--cache-type-k",
-        text(r, "cache_type_k"),
-        "--cache-type-v",
-        text(r, "cache_type_v"),
-        "--jinja",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    if int(r, "gpu_layers") >= 0 {
-        v.extend(["-ngl".into(), int(r, "gpu_layers").to_string()]);
-    }
-    v.extend(strings(r, "extra_args"));
-    v
-}
-
 impl Manager {
-    pub fn new(store: Arc<Store>, secrets: Arc<Secrets>) -> Self {
-        Self { store, secrets, insts: Mutex::default() }
+    pub fn new(paths: Paths, store: Arc<Store>, secrets: Arc<Secrets>) -> Self {
+        Self { paths, store, secrets, insts: Mutex::default() }
     }
     pub fn get(&self, id: &str) -> Option<Arc<Inst>> {
         self.insts.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
@@ -146,6 +114,13 @@ impl Manager {
                 p
             }
         };
+        let (args, env, reap) = if b.adapter == "command" {
+            let env = settings["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), fill(v.as_str().unwrap_or(""), port, &settings))).collect();
+            (strings(&settings, "argv").iter().map(|a| fill(a, port, &settings)).collect(), env, None)
+        } else {
+            let (a, e) = engine::launch(&self.paths, b, &settings, port).map_err(RpcError::unavailable)?;
+            (a, e, (b.adapter == "halogen").then(|| (self.paths.clone(), engine::container(&self.paths, &b.id))))
+        };
         let logs = m.get(&b.id).map(|i| i.logs.clone()).unwrap_or_default();
         let inst = Arc::new(Inst {
             launch: b.launch_key(),
@@ -157,8 +132,7 @@ impl Manager {
             last_used: AtomicI64::new(now_ms()),
         });
         m.insert(b.id.clone(), inst.clone());
-        let args = argv(b, &inst.settings, port);
-        tokio::spawn(supervise(b.id.clone(), inst.clone(), args, self.store.clone(), self.secrets.clone()));
+        tokio::spawn(supervise(b.id.clone(), inst.clone(), Launch { args, env, reap }, self.store.clone(), self.secrets.clone()));
         Ok(inst)
     }
 
@@ -179,7 +153,14 @@ impl Manager {
     }
 }
 
-async fn supervise(id: String, inst: Arc<Inst>, args: Vec<String>, store: Arc<Store>, secrets: Arc<Secrets>) {
+struct Launch {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    /// 끝난 뒤 치울 컨테이너. 실행 명령이 죽어도 컨테이너는 남을 수 있다.
+    reap: Option<(Paths, String)>,
+}
+
+async fn supervise(id: String, inst: Arc<Inst>, how: Launch, store: Arc<Store>, secrets: Arc<Secrets>) {
     let note = |s: String| {
         let mut l = inst.logs.lock().unwrap_or_else(|e| e.into_inner());
         l.push_back(s);
@@ -187,7 +168,11 @@ async fn supervise(id: String, inst: Arc<Inst>, args: Vec<String>, store: Arc<St
             l.pop_front();
         }
     };
+    let args = &how.args;
     note(format!("--- 시작: {}", args.join(" ")));
+    if let Some((p, n)) = &how.reap {
+        engine::reap(p, "halogen", n).await;
+    }
     let spawn = || -> std::io::Result<(tokio::process::Child, std::io::PipeReader)> {
         let (rx, tx) = std::io::pipe()?;
         let mut c = tokio::process::Command::new(&args[0]);
@@ -201,9 +186,7 @@ async fn supervise(id: String, inst: Arc<Inst>, args: Vec<String>, store: Arc<St
             })
             .env_remove("TETHER_HOME")
             .env_remove("TETHER_SYSTEMD");
-        for (k, v) in inst.settings["env"].as_object().into_iter().flatten() {
-            c.env(k, fill(v.as_str().unwrap_or(""), inst.port, &inst.settings));
-        }
+        c.envs(how.env.iter().map(|(k, v)| (k, v)));
         unsafe {
             c.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
         }
@@ -296,6 +279,9 @@ async fn supervise(id: String, inst: Arc<Inst>, args: Vec<String>, store: Arc<St
             }
         }
     };
+    if let Some((p, n)) = &how.reap {
+        engine::reap(p, "halogen", n).await;
+    }
     let _ = tokio::time::timeout(Duration::from_millis(500), reader).await;
     let _ = store.remove_process(pid);
     note(format!("--- 종료: {}", error.as_deref().unwrap_or("정지 요청")));
@@ -304,20 +290,4 @@ async fn supervise(id: String, inst: Arc<Inst>, args: Vec<String>, store: Arc<St
 
 pub fn status_json(id: &str, s: &Status, active: usize) -> Value {
     json!({"id": id, "state": s.state, "pid": s.pid, "error": s.error, "since": s.since, "active_turns": active})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn llama_argv() {
-        let b: Backend = serde_json::from_value(json!({"id":"l","name":"l","adapter":"llama_server","settings":{
-            "executable":"/x/llama-server","model_path":"/m; rm -rf.gguf","slots":2,"context_per_slot":65536,"extra_args":["--flash-attn","on"]}}))
-        .unwrap();
-        let v = argv(&b, &b.resolved(), 1234);
-        assert_eq!(v[2], "/m; rm -rf.gguf");
-        assert!(v.windows(2).any(|w| w == ["-c", "131072"]) && v.windows(2).any(|w| w == ["-np", "2"]));
-        assert!(!v.contains(&"-ngl".to_string()));
-        assert_eq!(v[v.len() - 2..], ["--flash-attn", "on"]);
-    }
 }

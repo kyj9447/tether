@@ -93,8 +93,15 @@ enum Val {
     Other,
 }
 
-/// 토큰 하나가 K (또는 V) 캐시에 쓰는 원소 수. 슬라이딩 창 등을 반영하지 않은 상한이다.
-pub fn kv_elements_per_token(p: &Path) -> Option<u64> {
+pub struct Info {
+    /// 토큰 하나가 K (또는 V) 캐시에 쓰는 원소 수. 슬라이딩 창 등을 반영하지 않은 상한이다.
+    pub kv_per_token: Option<u64>,
+    /// 모델이 지원하는 최대 컨텍스트
+    pub context: Option<u64>,
+}
+
+/// GGUF 가 아니면 None
+pub fn info(p: &Path) -> Option<Info> {
     let mut f = std::fs::File::open(p).ok()?;
     f.seek(SeekFrom::Start(0)).ok()?;
     let mut r = Rd { r: BufReader::new(f), read: 0 };
@@ -119,11 +126,14 @@ pub fn kv_elements_per_token(p: &Path) -> Option<u64> {
         }
     }
     let g = |k: &str| ints.get(&format!("{arch}.{k}")).copied();
-    let layers = g("block_count")?;
-    let heads = g("attention.head_count")?.max(1);
-    let kv = g("attention.head_count_kv").unwrap_or(heads);
-    let dim = g("attention.key_length").or_else(|| Some(g("embedding_length")? / heads))?;
-    layers.checked_mul(kv)?.checked_mul(dim)
+    let per_token = || {
+        let layers = g("block_count")?;
+        let heads = g("attention.head_count")?.max(1);
+        let kv = g("attention.head_count_kv").unwrap_or(heads);
+        let dim = g("attention.key_length").or_else(|| Some(g("embedding_length")? / heads))?;
+        layers.checked_mul(kv)?.checked_mul(dim)
+    };
+    Some(Info { kv_per_token: per_token(), context: g("context_length") })
 }
 
 #[cfg(test)]
@@ -134,7 +144,7 @@ mod tests {
         let mut b = b"GGUF".to_vec();
         b.extend(3u32.to_le_bytes());
         b.extend(0u64.to_le_bytes());
-        b.extend(5u64.to_le_bytes());
+        b.extend(6u64.to_le_bytes());
         let mut kv = |k: &str, t: u32, v: Vec<u8>| {
             b.extend((k.len() as u64).to_le_bytes());
             b.extend(k.as_bytes());
@@ -148,11 +158,13 @@ mod tests {
         kv("llama.embedding_length", 4, 64u32.to_le_bytes().to_vec());
         kv("llama.attention.head_count", 4, 8u32.to_le_bytes().to_vec());
         kv("llama.attention.head_count_kv", 4, 2u32.to_le_bytes().to_vec());
+        kv("llama.context_length", 4, 4096u32.to_le_bytes().to_vec());
         let p = std::env::temp_dir().join(format!("{}.gguf", uuid::Uuid::new_v4()));
         std::fs::write(&p, &b).unwrap();
-        assert_eq!(kv_elements_per_token(&p), Some(10 * 2 * 8));
+        let i = info(&p).unwrap();
+        assert_eq!((i.kv_per_token, i.context), (Some(10 * 2 * 8), Some(4096)));
         std::fs::write(&p, &b[..40]).unwrap();
-        assert_eq!(kv_elements_per_token(&p), None);
+        assert!(info(&p).is_none());
         std::fs::remove_file(&p).unwrap();
     }
 }

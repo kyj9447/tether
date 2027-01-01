@@ -88,7 +88,7 @@ async fn once(app: &Arc<App>) -> anyhow::Result<()> {
     set(app, "waiting", Some(&r.version), None);
     let since = now_ms();
     // 작업 중에는 바꾸지 않는다. 앱이 붙어 있어도 미루되, 앱이 직접 요청했으면 기다리지 않는다.
-    while app.active_turns() > 0 || (app.clients() > 0 && !app.update_asked() && now_ms() - since < PATIENCE_MS) {
+    while app.active_turns() > 0 || app.jobs.active() > 0 || (app.clients() > 0 && !app.update_asked() && now_ms() - since < PATIENCE_MS) {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             _ = app.shutdown.cancelled() => return Ok(()),

@@ -412,7 +412,7 @@ private fun ModelSheet(doc: JsonObject?, pick: Pair<JsonObject, JsonObject?>?, o
     ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
             val entries = doc?.let(ConfigDoc::catalog).orEmpty().filter { it.bool("hidden") != true || it.str("id") == pick?.first?.str("id") }
-            if (entries.isEmpty()) Hint("등록된 모델이 없습니다.", Modifier.padding(20.dp))
+            if (entries.isEmpty()) { Hint("아직 받은 모델이 없습니다.", Modifier.padding(horizontal = 20.dp, vertical = 12.dp)); BigButton("모델 받기", { onDismiss(); nav.go(Screen.FindModel) }, Modifier.padding(horizontal = 20.dp)) }
             entries.forEach { e ->
                 val on = e.str("id") == pick?.first?.str("id")
                 Row(Modifier.fillMaxWidth().clickable { onPick(e.str("id")!!, e.str("default_effort")) }.padding(horizontal = 20.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -424,7 +424,7 @@ private fun ModelSheet(doc: JsonObject?, pick: Pair<JsonObject, JsonObject?>?, o
                     efforts.forEach { f -> FilterChip(f.str("id") == pick?.second?.str("id"), { onPick(e.str("id")!!, f.str("id")) }, { Text("${f.str("label") ?: f.str("id")}, ${tokens(f.int("context_limit"))}") }) }
                 }
             }
-            TextButton({ onDismiss(); nav.go(Screen.Catalog) }, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { Text("모델 관리") }
+            TextButton({ onDismiss(); nav.go(Screen.Models) }, Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { Text("모델 관리") }
         }
     }
 }

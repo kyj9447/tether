@@ -15,8 +15,8 @@ android {
         applicationId = "dev.tether.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.3"
+        versionCode = 4
+        versionName = "0.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "RELEASE_BASE_URL", "\"${prop("tether.releaseBaseUrl")}\"")
         buildConfigField("String", "SERVER_VERSION", "\"${prop("tether.serverVersion")}\"")
@@ -32,6 +32,8 @@ android {
             "androidx.compose.foundation.layout.ExperimentalLayoutApi", "kotlinx.coroutines.ExperimentalCoroutinesApi")
     } }
     buildTypes {
+        // 배포판을 쓰는 휴대폰에서 시험할 때 -Ptether.idSuffix=.test 로 따로 설치한다
+        debug { prop("tether.idSuffix").ifEmpty { null }?.let { applicationIdSuffix = it } }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

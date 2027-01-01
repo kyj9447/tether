@@ -350,12 +350,15 @@ fn every_mock_scenario() {
     let (p, t) = c.setup(&h);
     c.ok("project.update", json!({"id": p, "approval_policy": "full"}));
     c.subscribe(&t, 0);
-    for (s, st) in [("echo", "completed"), ("markdown", "completed"), ("tool_read", "completed"), ("tool_shell", "completed"), ("tool_edit", "completed"), ("long", "completed"), ("error", "failed"), ("disconnect", "failed")] {
+    for (s, st) in [("echo", "completed"), ("markdown", "completed"), ("tool_read", "completed"), ("tool_shell", "completed"), ("tool_edit", "completed"), ("long", "completed"), ("error", "failed"), ("disconnect", "failed"), ("think_only", "completed")] {
         c.mock(json!({"scenario": s, "token_delay_ms": 0, "shell_command": "echo hi"}));
         c.turn(&t, s, "시험");
         let ev = c.until("turn.completed");
         assert_eq!(ev.last().unwrap()["data"]["status"], st, "{s}");
         assert!(ev.iter().any(|e| e["type"] == "reasoning.completed"));
+        if s == "think_only" {
+            assert_eq!(text_of(&ev, "message.completed"), "요청을 살펴보고 있습니다.생각에 적은 답");
+        }
         if s == "tool_read" {
             assert_eq!(ev.iter().filter(|e| e["type"] == "tool.completed" && e["data"]["ok"] == true).count(), 2);
         }
@@ -433,9 +436,6 @@ fn projects_threads_files() {
     let r = c.ok("fs.list", json!({}));
     assert_eq!(r["path"].as_str().unwrap(), h.dir.canonicalize().unwrap().to_str().unwrap());
     assert!(r["entries"].as_array().unwrap().iter().any(|e| e["name"] == "proj" && e["kind"] == "dir"));
-    std::fs::write(h.dir.join("m.gguf"), "GGUF").unwrap();
-    let r = c.ok("catalog.scan", json!({"path": h.dir}));
-    assert_eq!((r["items"][0]["name"].as_str(), r["items"][0]["format"].as_str()), (Some("m.gguf"), Some("gguf")));
     let s = c.ok("system.status", json!({}));
     assert!(s["memory"]["total"].as_u64().unwrap() > 0 && s["persistence"] == "background");
 }
@@ -470,7 +470,7 @@ fn config_conflict_rollback_validation() {
     h.kill9();
     assert_eq!(h.client().ok("config.get", json!({}))["revision"], rev + 2);
     let a = h.client().ok("adapter.list", json!({}));
-    assert_eq!(a["adapters"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["mock", "openai", "llama_server", "command"]);
+    assert_eq!(a["adapters"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["llama_cpp", "halogen", "snowllm", "mock", "openai", "command"]);
 }
 
 const ENGINE: &str = r#"

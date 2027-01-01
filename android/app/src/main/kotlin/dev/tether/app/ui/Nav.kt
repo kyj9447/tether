@@ -22,12 +22,14 @@ sealed interface Screen {
     @Serializable data object Projects : Screen
     @Serializable data class EditProject(val id: String?) : Screen
     @Serializable data object Settings : Screen
-    @Serializable data object Backends : Screen
-    @Serializable data class Backend(val id: String) : Screen
+    @Serializable data object Engines : Screen
+    @Serializable data object Models : Screen
+    @Serializable data object FindModel : Screen
+    @Serializable data class ModelFiles(val engine: String, val id: String) : Screen
+    @Serializable data class Model(val key: String) : Screen
     @Serializable data class EditBackend(val id: String) : Screen
-    @Serializable data object Catalog : Screen
     @Serializable data class EditEntry(val id: String) : Screen
-    @Serializable data object Secrets : Screen
+    @Serializable data object HfToken : Screen
     @Serializable data object Review : Screen
     @Serializable data object History : Screen
     @Serializable data object ServerStatus : Screen

@@ -46,6 +46,8 @@ impl Running {
 pub struct Turns {
     pub map: HashMap<String, Running>,
     pub closing: bool,
+    /// 설치·업데이트 중이라 쓸 수 없는 엔진
+    held: Option<&'static str>,
 }
 
 pub struct Pending {
@@ -59,6 +61,7 @@ pub struct App {
     pub store: Arc<Store>,
     pub secrets: Arc<Secrets>,
     pub backends: Manager,
+    pub jobs: crate::jobs::Jobs,
     pub server_id: String,
     pub started: Instant,
     pub shutdown: CancellationToken,
@@ -90,18 +93,35 @@ impl App {
     pub fn open(paths: Paths) -> anyhow::Result<Arc<Self>> {
         let store = Arc::new(Store::open(&paths.state.join("tether.db"))?);
         let secrets = Arc::new(Secrets::load(paths.state.join("secrets.json"))?);
-        let (revision, doc) = match store.latest_config()? {
+        let (mut revision, mut doc) = match store.latest_config()? {
             Some((r, d)) => (r, serde_json::from_str(&d)?),
             None => {
                 let d = config::default_document();
                 (store.save_config("초기 설정", &d)?, d)
             }
         };
+        // 이제 지원하지 않는 연결 방식(직접 입력한 서버, 가짜 모델)을 정리한다
+        let known = |b: &Value| crate::adapters::find(b["adapter"].as_str().unwrap_or("")).is_some();
+        let mut keys: Vec<String> = doc["backends"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| !known(b))
+            .filter_map(|b| b["settings"]["auth_secret"].as_str().map(String::from))
+            .collect();
+        if crate::models::drop_backends(&mut doc, |b| !known(b)) {
+            revision = store.save_config("지원하지 않는 백엔드와 모델 제거", &doc)?;
+            keys.retain(|k| !doc.to_string().contains(&format!("\"auth_secret\":\"{k}\"")));
+            for k in keys {
+                let _ = secrets.delete(&k);
+            }
+        }
         let cfg = config::parse(&doc).map_err(|i| anyhow::anyhow!("저장된 설정을 읽을 수 없습니다: {i}"))?;
         std::fs::create_dir_all(paths.state.join("previews"))?;
         Ok(Arc::new(Self {
             server_id: store.server_id()?,
-            backends: Manager::new(store.clone(), secrets.clone()),
+            backends: Manager::new(paths.clone(), store.clone(), secrets.clone()),
+            jobs: crate::jobs::Jobs::load(paths.state.join("jobs.json")),
             paths,
             store,
             secrets,
@@ -177,7 +197,12 @@ impl App {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn validation_env(&self) -> config::Env {
-        config::Env { secrets: self.secrets.name_set(), own_ports: self.backends.ports(), memory_total: crate::sys::memory().0 }
+        config::Env {
+            secrets: self.secrets.name_set(),
+            own_ports: self.backends.ports(),
+            memory_total: crate::sys::memory().0,
+            engines: crate::engine::ENGINES.iter().map(|e| e.id).filter(|e| crate::engine::installed(&self.paths, e).is_some()).collect(),
+        }
     }
     pub fn plan(&self, doc: &Value, cfg: &Config) -> Value {
         config::plan(&self.config().doc, doc, cfg, &self.backends.running(), &self.active_by_backend())
@@ -237,7 +262,7 @@ impl App {
                 self.stop_turns_on(id, BY_RESTART).await;
                 self.backends.stop(id).await;
                 if let Some(b) = self.config().cfg.backend(id).filter(|b| b.managed()) {
-                    self.backends.start(b)?;
+                    self.start_backend(b)?;
                 }
             }
         }
@@ -255,6 +280,42 @@ impl App {
     }
     pub fn active_turns(&self) -> usize {
         lock(&self.turns).map.len()
+    }
+    /// 이 엔진을 쓰는 작업이 끝나기를 기다렸다가 멈추고, 돌려준 값이 살아 있는 동안 새로 쓰지 못하게 한다
+    pub async fn hold_engine(&self, ctx: &crate::jobs::Ctx, engine: &'static str) -> anyhow::Result<Held<'_>> {
+        let mut told = false;
+        loop {
+            let c = self.config();
+            let uses = |id: &str| self.backends.get(id).is_some_and(|i| i.launch["adapter"] == engine) || c.cfg.backend(id).is_some_and(|b| b.adapter == engine);
+            {
+                let mut t = lock(&self.turns);
+                if !t.map.values().any(|r| uses(&r.backend_id)) {
+                    t.held = Some(engine);
+                    break;
+                }
+            }
+            if !std::mem::replace(&mut told, true) {
+                ctx.step("이 엔진을 쓰는 작업이 끝나기를 기다리는 중".into());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = ctx.cancelled() => anyhow::bail!("취소했습니다"),
+            }
+        }
+        let held = Held(self);
+        for (id, l) in self.backends.running() {
+            if l["adapter"] == engine {
+                self.backends.stop(&id).await;
+            }
+        }
+        Ok(held)
+    }
+    pub fn start_backend(&self, b: &Backend) -> RpcResult<Arc<backend::Inst>> {
+        let t = lock(&self.turns);
+        if t.held == Some(b.adapter.as_str()) {
+            return Err(RpcError::busy("엔진을 설치하거나 업데이트하는 중입니다. 끝난 뒤 다시 시도하세요"));
+        }
+        self.backends.start(b)
     }
     pub async fn stop_turns_on(&self, backend: &str, reason: u8) {
         let v: Vec<Running> = lock(&self.turns).map.values().filter(|r| r.backend_id == backend).cloned().collect();
@@ -285,7 +346,8 @@ impl App {
         };
         Ok(Endpoint::Http(HttpEndpoint {
             base_url,
-            chat: config::text(&r, "api") == "chat_completions",
+            // 내장 엔진은 모두 Chat Completions 로 부른다
+            chat: config::text(&r, "api") != "responses",
             auth,
             connect_timeout: Duration::from_millis(config::int(&r, "connect_timeout_ms").max(1) as u64),
             idle_timeout: Duration::from_millis(config::int(&r, "idle_timeout_ms").max(1) as u64),
@@ -300,7 +362,7 @@ impl App {
         for _ in 0..3 {
             let inst = match self.backends.get(&b.id).filter(|i| i.running()) {
                 Some(i) => i,
-                None if auto => self.backends.start(b)?,
+                None if auto => self.start_backend(b)?,
                 None => break,
             };
             let s = inst.wait(|s| s != "starting" && s != "stopping").await;
@@ -356,7 +418,7 @@ impl App {
             return Err(RpcError::busy("이 대화의 작업이 이미 진행 중입니다"));
         }
         let c = self.config();
-        let entry = c.cfg.entry(catalog_id).ok_or_else(|| RpcError::invalid("카탈로그에 없는 모델입니다"))?.clone();
+        let entry = c.cfg.entry(catalog_id).ok_or_else(|| RpcError::invalid("이 모델은 삭제됐습니다. 다른 모델을 고르세요"))?.clone();
         let eff = entry
             .efforts
             .iter()
@@ -364,6 +426,9 @@ impl App {
             .ok_or_else(|| RpcError::invalid("이 모델에 없는 effort 입니다"))?
             .clone();
         let b = c.cfg.backend(&entry.backend_id).ok_or_else(|| RpcError::invalid("모델의 백엔드가 없습니다"))?.clone();
+        if t.held == Some(b.adapter.as_str()) {
+            return Err(RpcError::busy("엔진을 설치하거나 업데이트하는 중입니다. 끝난 뒤 다시 시도하세요"));
+        }
         if b.managed() && b.resolved()["auto_start"] != true && !self.backends.get(&b.id).is_some_and(|i| i.running()) {
             return Err(RpcError::unavailable(format!("백엔드가 꺼져 있습니다: {}", b.name)));
         }
@@ -518,6 +583,14 @@ impl App {
             self.store.end_turn(&thread, &turn, "failed", &json!({"status": "failed", "error": "데몬 재시작", "usage": null}))?;
         }
         Ok(())
+    }
+}
+
+/// 엔진 사용 금지. 버리면 풀린다.
+pub struct Held<'a>(&'a App);
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.turns).held = None;
     }
 }
 

@@ -36,6 +36,9 @@ class TetherSession(
     val config: StateFlow<ConfigSnapshot?> = _config
     private val _adapters = MutableStateFlow<List<Adapter>>(emptyList())
     val adapters: StateFlow<List<Adapter>> = _adapters
+    private val _jobs = MutableStateFlow<List<ServerJob>>(emptyList())
+    /** 서버의 설치·내려받기 작업. 최근 것이 앞에 온다. */
+    val jobs: StateFlow<List<ServerJob>> = _jobs
     private val _pending = MutableStateFlow<List<PendingTurn>>(emptyList())
     val pending: StateFlow<List<PendingTurn>> = _pending
     private val _syncError = MutableStateFlow<String?>(null)
@@ -116,6 +119,7 @@ class TetherSession(
             for (n in l.rpc.notifications) when (n.method) {
                 "event" -> runCatching { TetherJson.decodeFromJsonElement(ThreadEvent.serializer(), n.params) }.getOrNull()
                     ?.let { e -> syncs[e.threadId]?.onEvent(e) }
+                "job.changed" -> runCatching { TetherJson.decodeFromJsonElement(ServerJob.serializer(), n.params["job"]!!) }.getOrNull()?.let { mergeJob(it) }
                 "thread.changed" -> runCatching { TetherJson.decodeFromJsonElement(ThreadInfo.serializer(), n.params["thread"]!!) }.getOrNull()
                     ?.let { t -> if (n.params.obj("thread").bool("deleted") == true) forget(t.id) else { mergeThread(t); syncs[t.id]?.onRemoteSeq(t.lastSeq) } }
             }
@@ -125,6 +129,7 @@ class TetherSession(
             try {
                 l.api.watchThreads()
                 refreshAll(l.api)
+                refreshJobs(l.api)
                 _syncError.value = null
             } catch (e: CancellationException) { throw e } catch (e: Exception) { _syncError.value = e.message }
         }
@@ -152,6 +157,15 @@ class TetherSession(
         _config.value = it
         store.putCache("config", TetherJson.encodeToString(ConfigSnapshot.serializer(), it))
     }
+
+    /** 요청한 작업이 알림보다 먼저 보이게 한다. */
+    fun mergeJob(j: ServerJob) {
+        val old = _jobs.value.firstOrNull { it.id == j.id }
+        _jobs.update { l -> if (j.state == "deleted") l.filterNot { it.id == j.id } else if (l.any { it.id == j.id }) l.map { if (it.id == j.id) j else it } else listOf(j) + l }
+        // 모델을 받으면 서버가 설정에 등록한다
+        if (j.state == "done" && old?.state != "done") scope.launch { try { refreshConfig() } catch (_: RpcException) {} }
+    }
+    suspend fun refreshJobs(api: TetherApi = requireApi()) { _jobs.value = api.jobs() }
 
     /** 목록을 받는 동안 도착한 변경. 값이 null 이면 삭제다. 받은 목록보다 우선한다. */
     private val changedMeanwhile = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<ThreadInfo>>()

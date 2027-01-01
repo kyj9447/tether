@@ -20,7 +20,7 @@ case $cmd in
         podman cp "$dir/id.pub" "$ctr:/root/id.pub"
         podman start "$ctr" >/dev/null
         podman exec "$ctr" sh -c 'chown root:root /etc/ssh/ssh_host_ed25519_key; chmod 600 /etc/ssh/ssh_host_ed25519_key
-            sed -i "s|^AuthorizedKeysFile.*|AuthorizedKeysFile .ssh/authorized_keys|" /etc/ssh/sshd_config
+            sed -i "s|^AuthorizedKeysFile.*|AuthorizedKeysFile .ssh/authorized_keys|" /etc/ssh/sshd_config; echo "SetEnv TETHER_TEST_ADAPTERS=1" >>/etc/ssh/sshd_config
             install -d -m 700 -o dev -g dev /home/dev/.ssh; install -m 600 -o dev -g dev /root/id.pub /home/dev/.ssh/authorized_keys; kill -HUP $(pidof -s sshd)'
         p=$(podman port "$ctr" 22/tcp | head -n 1); i=0
         until ssh -F /dev/null -i "$dir/id" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=accept-new \

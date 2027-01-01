@@ -9,7 +9,7 @@ SSH 전용 로컬 모델 코딩 에이전트. 앱은 인터페이스이고 대�
 - 호스트 키: 첫 접속 때 SHA256 지문을 사용자가 확인, 이후 변경되면 차단.
 - sudo 미사용. 모두 사용자 홈에 설치. 푸시 알림 없음.
 - SSH 가 끊겨도 작업은 계속된다. 재접속하면 누락·중복 없이 이어진다.
-- 모델이 꺼져 있어도 모든 설정·검사·가짜 모델 시험이 된다.
+- 모델이 꺼져 있어도 모든 설정과 검사가 된다.
 - 비밀값은 서버에만 저장하고 API 로 다시 내보내지 않는다. 로그에도 남기지 않는다.
 
 ## 2. 서버 배치
@@ -60,9 +60,18 @@ Plan = `{immediate:[pointer], restart_required:[{backend_id, pointers:[pointer]}
 - `backend.test {id, catalog_id|null, level:"config"|"connect"|"inference"}` → `{ok, steps:[{name, ok, detail, elapsed_ms}]}`. `config` 는 모델이 꺼져 있어도 성공할 수 있다. 접속 못 하면 RPC 오류가 아니라 ok:false.
 - `backend.logs {id, limit}` → `{lines:[string]}`
 
-### 카탈로그 보조
-- `catalog.scan {path}` → `{items:[{path, name, size, format}]}` (gguf, safetensors, hgn; 깊이·개수 제한)
-- `catalog.import_codex {path, backend_id}` → `{entries:[CatalogEntry], issues}` (초안만 반환. 저장하지 않음)
+### 엔진과 모델
+엔진은 `llama_cpp`, `halogen`, `snowllm` 으로 정해져 있고 설치 스크립트는 실행 파일에 들어 있다. 모델은 Hugging Face 에서만 받는다. 이름·주소·실행 파일을 직접 적는 항목은 없다.
+- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, supported, reason?, hint?, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`
+- `engine.install {id, variant?}` → `{job:Job}`. 이미 있으면 최신 버전으로 바꾼다.
+- `engine.remove {id}` → `{}` (쓰는 모델이 있으면 `conflict`)
+- `model.search {engine, query, cursor?}` → `{items:[{id, name, author, downloads, likes, gated, tools}], next_cursor}`. `snowllm` 은 설치된 패키지에 든 목록이라 엔진을 먼저 설치해야 한다.
+- `model.files {engine, id}` → `{id, url, license, gated, context, tools, variants:[{id, label, bytes, fit:"ok"|"busy"|"no", recommended, installed}]}`
+- `model.install {engine, id, variant}` → `{job:Job}`. 엔진이 없으면 먼저 설치하고, 다 받으면 백엔드와 카탈로그에 등록한다.
+- `model.list {}` → `{items:[{key, engine, id, variant, name, bytes, ready, catalog_id|null}]}`; `model.remove {key, force}` → `{}` (파일과 설정을 함께 지운다. 작업 중이면 `busy`)
+- `job.list {}` → `{items:[Job]}`; `job.cancel {id}`, `job.retry {id}`. 한 번에 하나씩 실행하고, 데몬이 재시작하면 받던 곳부터 잇는다. 바뀔 때마다 `job.changed` 알림을 보낸다.
+- Job = `{id, kind:"engine"|"model", title, params, state:"queued"|"running"|"done"|"failed"|"cancelled", step, done, total, error|null, log:[string], created_at}`
+- 동의가 필요한 모델은 비밀값 `hf_token` 을 쓴다.
 
 ### 프로젝트
 - `project.list {}` → `{items:[Project]}`; `project.create {name, path, create_dir}` → Project; `project.update {id, name?, approval_policy?, default_catalog_id?, default_effort?, instructions?}` → Project; `project.delete {id}` → `{}` (파일은 지우지 않음)
@@ -95,19 +104,14 @@ Plan = `{immediate:[pointer], restart_required:[{backend_id, pointers:[pointer]}
 ```json
 {
   "schema": 1,
-  "default_catalog_id": "mock-chat",
+  "default_catalog_id": "qwen",
   "backends": [
-    {"id":"mock","name":"가짜 모델","adapter":"mock","settings":{"scenario":"echo","token_delay_ms":20}},
-    {"id":"gw","name":"게이트웨이","adapter":"openai","settings":{
-      "base_url":"http://127.0.0.1:18750/v1","api":"responses","auth_secret":"gw-key",
-      "connect_timeout_ms":5000,"idle_timeout_ms":600000}},
-    {"id":"llama","name":"llama.cpp","adapter":"llama_server","settings":{
-      "executable":"/path/llama-server","model_path":"/path/m.gguf","extra_args":[],"env":{},
-      "slots":2,"context_per_slot":65536,"gpu_layers":-1,"cache_type_k":"f16","cache_type_v":"f16",
-      "auto_start":false,"idle_stop_s":0}}
+    {"id":"qwen","name":"Qwen3.5-4B Q4_K_M","adapter":"llama_cpp","settings":{
+      "model_path":"/home/me/.local/share/tether/models/qwen/m.gguf","slots":1,"context_per_slot":65536,
+      "gpu_layers":-1,"cache_type_k":"f16","cache_type_v":"f16","auto_start":true,"idle_stop_s":0}}
   ],
   "catalog": [
-    {"id":"mock-chat","name":"가짜 모델","description":"","backend_id":"mock","model":"mock",
+    {"id":"qwen","name":"Qwen3.5-4B Q4_K_M","description":"","backend_id":"qwen","model":"qwen",
      "order":0,"hidden":false,"capabilities":{"tools":true,"images":false,"reasoning":true},
      "default_effort":"low",
      "efforts":[{"id":"low","label":"낮음","context_limit":32768,"max_output_tokens":8192,"compact_at":24576,"params":{}}],
@@ -115,16 +119,18 @@ Plan = `{immediate:[pointer], restart_required:[{backend_id, pointers:[pointer]}
   ]
 }
 ```
-어댑터: `mock`, `openai`(연결형), `llama_server`(관리형), `command`(관리형: argv 배열, env, health_url, base_url, api, slots, context_per_slot, 플레이스홀더 `{slots}` `{context_per_slot}` `{port}`).
+새로 설치하면 `backends` 와 `catalog` 가 비어 있고 `default_catalog_id` 는 null 이다.
+어댑터는 엔진과 같다: `llama_cpp`, `halogen`, `snowllm`. 0.1.3 까지의 `mock`, `openai`, `llama_server`, `command` 는 데몬이 처음 켜질 때 그것을 쓰던 모델과 비밀값까지 함께 지운다.
+자동 시험은 환경 변수 `TETHER_TEST_ADAPTERS` 가 있을 때만 `mock`, `openai`, `command` 를 쓴다. 제품에서는 나타나지 않는다.
 관리형 모델 엔진이 127.0.0.1 에 여는 포트는 엔진 내부용이며 앱 연결에 쓰지 않는다.
 
 검사 규칙(최소): ID 형식·중복·참조, URL, 실행 파일·모델 파일 존재, 포트 충돌, `context_limit` ≤ 슬롯당 컨텍스트(알 수 있을 때), `max_output_tokens` < `context_limit`, `compact_at` < `context_limit`, 없는 비밀값, 예상 메모리 초과(warning). effort 별 컨텍스트는 요청 상한이지 메모리 예약이 아니다.
 
 Adapter = `{id, name, managed, description, fields:[Field]}`
-Field = `{key, label, help, type:"string"|"int"|"float"|"bool"|"enum"|"path"|"secret"|"string_list"|"string_map", required, default, options:[{value,label}]|null, min|null, max|null, apply:"immediate"|"restart", group}`
-앱은 이 정보로 백엔드 설정 화면을 만든다. 앱에 어댑터별 화면을 고정하지 않는다.
+Field = `{key, label, help, type:"string"|"int"|"float"|"bool"|"enum"|"path"|"fixed"|"secret"|"string_list"|"string_map", required, default, options:[{value,label}]|null, min|null, max|null, apply:"immediate"|"restart", group}`
+`fixed` 는 설치가 정하는 값이라 앱은 보여 주기만 한다. 앱은 이 정보로 백엔드 설정 화면을 만든다. 앱에 어댑터별 화면을 고정하지 않는다.
 
-mock scenario: `echo`, `markdown`, `tool_read`, `tool_shell`, `tool_edit`, `long`(긴 출력), `error`, `disconnect`(스트림 중단).
+시험용 mock scenario: `echo`, `markdown`, `tool_read`, `tool_shell`, `tool_edit`, `long`(긴 출력), `error`, `disconnect`(스트림 중단).
 
 ## 7. 도구와 권한
 도구: `read_file`, `list_files`, `search`, `write_file`, `edit_file`, `shell`.
@@ -145,12 +151,11 @@ manifest = `{"schema":1,"version","protocol":1,"artifacts":[{"target","file","sh
 
 ## 9. 구현 중 확정한 추가 항목
 호환되는 추가이며, 앱은 없는 경우도 처리한다.
-- `system.shutdown {force}`; `approval.requested.diff`; `approval.resolved.reason`; `fs.list` 링크의 `target_kind`; `catalog.scan.truncated`; 가져온 effort 의 `description`; 삭제된 대화의 `thread.changed` 에 `deleted:true`.
+- `system.shutdown {force}`; `approval.requested.diff`; `approval.resolved.reason`; `fs.list` 링크의 `target_kind`; 삭제된 대화의 `thread.changed` 에 `deleted:true`.
 - 설치 결과의 `code`, `message`, `version`, `rolled_back`. code: `busy`, `hash_mismatch`, `size_mismatch`, `health_failed`, `download_failed`, `locked`, `no_space`, `version_mismatch`, `stop_failed`, `file_missing`, `no_downloader`, `invalid_args`, `too_large`, `no_sha256`, `internal`.
 - systemd 사용자 서비스는 linger 가 켜져 있을 때만 쓴다. 아니면 백그라운드로 실행한다.
 - `approve_for_turn` 은 그 턴의 같은 이름 도구에만 적용한다.
-- `openai.api` 는 `responses` | `chat_completions`. `gpu_layers:-1` 은 엔진 기본값.
+- `gpu_layers:-1` 은 엔진 기본값.
 - `config.rollback.base_revision` 은 선택. `project.update` 의 null 은 해제, 생략은 유지.
 - 출력 한도 도달과 빈 응답은 `failed`. 꺼진 관리형 백엔드는 `auto_start` 가 없으면 `backend_unavailable`.
 - 프로젝트의 `AGENTS.md` 를 지침에 자동으로 포함한다.
-- 카탈로그의 mock 모델 이름이 시나리오 이름이면 그 시나리오를 실행한다.

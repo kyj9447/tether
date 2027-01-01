@@ -56,9 +56,30 @@ val TetherJson: Json = Json {
 )
 @Serializable data class TestStep(val name: String, val ok: Boolean, val detail: String? = null, val elapsedMs: Long = 0)
 @Serializable data class TestResult(val ok: Boolean, val steps: List<TestStep> = emptyList())
-@Serializable data class Scan(val items: List<ScanItem> = emptyList(), val truncated: Boolean = false)
-@Serializable data class ScanItem(val path: String, val name: String = "", val size: Long = 0, val format: String = "")
-@Serializable data class ImportResult(val entries: List<JsonObject> = emptyList(), val issues: List<Issue> = emptyList())
+/** 서버가 설치하고 관리하는 엔진. 목록은 서버가 정한다. */
+@Serializable data class EngineVersion(val version: String = "", val variant: String = "")
+@Serializable data class Engine(
+    val id: String, val name: String = "", val description: String = "", val homepage: String = "", val source: String = "", val license: String = "", val needGib: Int = 0,
+    val supported: Boolean = false, val reason: String? = null, val hint: String? = null, val variants: List<String> = emptyList(), val recommended: String = "",
+    val installed: EngineVersion? = null, val latest: String? = null, val models: Int = 0,
+) {
+    val outdated get() = installed != null && latest != null && installed.version != latest
+}
+
+@Serializable data class FoundModel(val id: String, val name: String = "", val author: String = "", val downloads: Long? = null, val likes: Long? = null, val gated: Boolean = false, val official: Boolean = false, val tools: Boolean? = null)
+@Serializable data class ModelPage(val items: List<FoundModel> = emptyList(), val nextCursor: String? = null)
+/** [fit]: ok 바로 실행 가능, busy 지금은 메모리 부족, no 이 서버에서는 불가 */
+@Serializable data class ModelVariant(val id: String, val label: String = "", val bytes: Long = 0, val fit: String = "ok", val installed: Boolean = false, val recommended: Boolean = false)
+@Serializable data class ModelFiles(val id: String, val url: String? = null, val license: String? = null, val gated: Boolean = false, val context: Int? = null, val tools: Boolean? = null, val variants: List<ModelVariant> = emptyList())
+@Serializable data class InstalledModel(val key: String, val engine: String = "", val id: String = "", val variant: String = "", val name: String = "", val bytes: Long = 0, val ready: Boolean = false, val catalogId: String? = null)
+
+/** 서버에서 도는 설치·내려받기. 연결이 끊겨도 계속된다. */
+@Serializable data class ServerJob(
+    val id: String, val kind: String = "", val title: String = "", val params: JsonObject = JsonObject(emptyMap()), val state: String = "queued", val step: String = "",
+    val done: Long = 0, val total: Long = 0, val error: String? = null, val log: List<String> = emptyList(), val createdAt: Long = 0,
+) {
+    val active get() = state == "queued" || state == "running"
+}
 
 @Serializable data class GitInfo(val branch: String? = null, val dirty: Boolean = false)
 @Serializable data class Project(

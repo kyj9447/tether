@@ -15,6 +15,7 @@ new=$(TETHER_DIST=$cache/dist TETHER_TARGETS=x86_64-unknown-linux-musl "$server/
 pids=
 for i in 0 1 2 3; do "$here/test_installer.py" "$old/$b" "$new/$b" $i & pids="$pids $!"; done
 for p in $pids; do wait "$p"; done
+"$here/test_models.py" "$old/$b"
 "$here/e2e.py" "$old" "$new"
 "$here/e2e.py" "$old" "$new" --systemd
 "$here/e2e.py" "$old" "$new" --no-linger

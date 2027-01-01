@@ -24,6 +24,10 @@ class TetherApi(private val rpc: RpcClient) {
     @Serializable private class Names(val names: List<String> = emptyList())
     @Serializable private class Statuses(val items: List<BackendStatus> = emptyList())
     @Serializable private class Lines(val lines: List<String> = emptyList())
+    @Serializable private class Engines(val items: List<Engine> = emptyList())
+    @Serializable private class Models(val items: List<InstalledModel> = emptyList())
+    @Serializable private class Jobs(val items: List<ServerJob> = emptyList())
+    @Serializable private class JobReply(val job: ServerJob)
     @Serializable private class Projects(val items: List<Project> = emptyList())
 
     /** 서버에게 지금 업데이트를 확인하게 한다. 작업이 있으면 끝난 뒤 바꾼다. */
@@ -58,10 +62,17 @@ class TetherApi(private val rpc: RpcClient) {
     }.decode(TestResult.serializer())
     suspend fun backendLogs(id: String, limit: Int = 500) = call("backend.logs") { put("id", id); put("limit", limit) }.decode(Lines.serializer()).lines
 
-    suspend fun scan(path: String) = call("catalog.scan", 60_000) { put("path", path) }.decode(Scan.serializer())
-    suspend fun importCodex(path: String, backendId: String) = call("catalog.import_codex") {
-        put("path", path); put("backend_id", backendId)
-    }.decode(ImportResult.serializer())
+    suspend fun engines() = call("engine.list", 60_000).decode(Engines.serializer()).items
+    suspend fun installEngine(id: String, variant: String? = null) = call("engine.install") { put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
+    suspend fun removeEngine(id: String) { call("engine.remove", 120_000) { put("id", id) } }
+    suspend fun searchModels(engine: String, query: String, cursor: String?) = call("model.search", 60_000) { put("engine", engine); put("query", query); put("cursor", cursor) }.decode(ModelPage.serializer())
+    suspend fun modelFiles(engine: String, id: String) = call("model.files", 60_000) { put("engine", engine); put("id", id) }.decode(ModelFiles.serializer())
+    suspend fun installModel(engine: String, id: String, variant: String) = call("model.install") { put("engine", engine); put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
+    suspend fun models() = call("model.list").decode(Models.serializer()).items
+    suspend fun removeModel(key: String, force: Boolean) { call("model.remove", 120_000) { put("key", key); put("force", force) } }
+    suspend fun jobs() = call("job.list").decode(Jobs.serializer()).items
+    suspend fun cancelJob(id: String) { call("job.cancel") { put("id", id) } }
+    suspend fun retryJob(id: String) = call("job.retry") { put("id", id) }.decode(JobReply.serializer()).job
 
     suspend fun projects() = call("project.list").decode(Projects.serializer()).items
     suspend fun createProject(name: String, path: String, createDir: Boolean) = call("project.create") {

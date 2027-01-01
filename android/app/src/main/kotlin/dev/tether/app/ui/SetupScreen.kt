@@ -54,9 +54,9 @@ fun SetupScreen(reinstall: Boolean) {
             })
             is SetupPhase.Done -> Panel(color = MaterialTheme.colorScheme.primaryContainer) {
                 Text("준비가 끝났습니다", style = MaterialTheme.typography.titleMedium)
-                Text("서버 ${p.version} 이 실행 중이고 가짜 모델로 왕복 시험을 마쳤습니다. 이제 실제 모델을 등록하거나 바로 대화를 시작할 수 있습니다.", style = MaterialTheme.typography.bodyMedium)
+                Text(if (p.models > 0) "서버 ${p.version} 이 실행 중입니다. 바로 대화를 시작할 수 있습니다." else "서버 ${p.version} 이 실행 중입니다. 대화하려면 모델을 하나 받으세요. 실행에 필요한 엔진은 자동으로 설치합니다.", style = MaterialTheme.typography.bodyMedium)
                 p.note?.let { Hint(it, color = MaterialTheme.colorScheme.onPrimaryContainer) }
-                BigButton("모델 설정", { active.setup.cancel(); nav.reset(Screen.Home, Screen.Settings) })
+                if (p.models == 0) BigButton("모델 받기", { active.setup.cancel(); nav.reset(Screen.Home, Screen.Models, Screen.FindModel) })
                 TextButton({ active.setup.cancel(); nav.reset(Screen.Home) }, Modifier.fillMaxWidth()) { Text("대화 목록으로") }
             }
             else -> Unit

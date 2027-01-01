@@ -89,6 +89,7 @@ pub async fn run(s: &Map<String, Value>, req: &ModelRequest, tx: Tx) -> Result<F
                         o.send(ModelEvent::Text(format!("토큰{i}{end}"))).await?;
                     }
                 }
+                "think_only" => o.send(ModelEvent::Reasoning("생각에 적은 답".into())).await?,
                 "error" => {
                     o.say("처리하던 중 ").await?;
                     return Err(ModelError::fatal("가짜 모델 오류입니다"));

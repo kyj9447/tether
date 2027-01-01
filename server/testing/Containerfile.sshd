@@ -2,5 +2,5 @@ FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-server curl wget ca-certificates git procps python3 \
       systemd systemd-sysv dbus dbus-user-session libpam-systemd \
  && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
- && useradd -m -s /bin/bash dev && mkdir -p /run/sshd
+ && useradd -m -s /bin/bash dev && mkdir -p /run/sshd /etc/environment.d
 COPY sshd_config /etc/ssh/sshd_config

@@ -36,7 +36,12 @@ pub async fn run() -> anyhow::Result<()> {
     let l = UnixListener::bind(&sock).map_err(|e| anyhow::anyhow!("소켓을 열 수 없습니다 ({}): {e}", sock.display()))?;
     std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     log(format!("데몬 시작: 버전 {VERSION}, pid {}", std::process::id()));
+    // 지난번에 갑자기 끝났으면 컨테이너가 남아 있을 수 있다
+    for b in app.config().cfg.backends.iter().filter(|b| b.adapter == "halogen") {
+        crate::engine::reap(&app.paths, "halogen", &crate::engine::container(&app.paths, &b.id)).await;
+    }
     tokio::spawn(app.clone().housekeeping());
+    tokio::spawn(crate::jobs::run(app.clone()));
     tokio::spawn(crate::update::run(app.clone()));
 
     use tokio::signal::unix::{signal, SignalKind};

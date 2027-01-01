@@ -72,6 +72,9 @@ pub struct Sampling {
 }
 
 pub fn default_document() -> Value {
+    if !adapters::testing() {
+        return json!({"schema": 1, "default_catalog_id": null, "backends": [], "catalog": []});
+    }
     json!({
       "schema": 1,
       "default_catalog_id": "mock-chat",
@@ -140,6 +143,8 @@ pub struct Env {
     /// 실행 중인 관리형 백엔드가 쓰는 포트
     pub own_ports: HashSet<u16>,
     pub memory_total: Option<u64>,
+    /// 설치된 엔진
+    pub engines: HashSet<&'static str>,
 }
 
 pub fn parse(doc: &Value) -> Result<Config, Value> {
@@ -291,19 +296,25 @@ fn check_backend(i: usize, b: &Backend, env: &Env, is: &mut Issues, ports: &mut 
     let r = b.resolved();
     match a.id {
         "openai" => check_url(text(&r, "base_url"), format!("{s}/base_url"), is),
-        "llama_server" => {
-            check_exec(text(&r, "executable"), format!("{s}/executable"), is);
-            let m = text(&r, "model_path");
-            if !m.starts_with('/') {
-                is.err(format!("{s}/model_path"), "path_not_absolute", "절대 경로가 필요합니다");
-            } else if !Path::new(m).is_file() {
-                is.err(format!("{s}/model_path"), "file_missing", format!("모델 파일을 찾을 수 없습니다: {m}"));
-            } else if std::fs::File::open(m).is_err() {
-                is.err(format!("{s}/model_path"), "file_unreadable", "모델 파일을 읽을 권한이 없습니다");
+        "llama_cpp" | "halogen" | "snowllm" => {
+            // 파일이나 엔진이 없어졌다고 다른 설정까지 못 바꾸게 하지는 않는다. 실행할 때 분명히 실패한다
+            let p = match a.id {
+                "llama_cpp" => text(&r, "model_path").into(),
+                "halogen" => Path::new(text(&r, "model_dir")).join(text(&r, "checkpoint")),
+                _ => std::path::PathBuf::from(text(&r, "model_dir")),
+            };
+            if !p.is_absolute() {
+                is.err(format!("{s}/{}", a.fields[0].key), "path_not_absolute", "절대 경로가 필요합니다");
+            } else if !p.exists() {
+                is.warn(format!("{s}/{}", a.fields[0].key), "file_missing", format!("모델 파일을 찾을 수 없습니다: {}", p.display()));
             }
+            if !env.engines.contains(a.id) {
+                is.warn(format!("{base}/adapter"), "engine_missing", format!("{} 엔진이 설치되어 있지 않습니다", a.name));
+            }
+            let reserved = ["--host", "--port", "-m", "--model", "-np", "--parallel", "-c", "--ctx-size", "--dir", "--max-num-seqs", "--max-model-len", "--api-key"];
             for (j, x) in strings(&r, "extra_args").iter().enumerate() {
                 let flag = x.split('=').next().unwrap_or("");
-                if ["--host", "--port", "-m", "--model", "-np", "--parallel", "-c", "--ctx-size"].contains(&flag) {
+                if reserved.contains(&flag) {
                     is.err(format!("{s}/extra_args/{j}"), "reserved_arg", format!("{flag} 는 전용 설정을 쓰세요"));
                 }
             }
@@ -450,16 +461,24 @@ pub fn memory(c: &Config) -> Vec<Value> {
 }
 
 fn estimate(b: &Backend) -> (Option<u64>, String) {
-    if b.adapter != "llama_server" {
-        return (None, "사용자 지정 명령은 메모리를 추정할 수 없습니다".into());
-    }
     let r = b.resolved();
+    match b.adapter.as_str() {
+        "llama_cpp" => {}
+        "halogen" | "snowllm" => {
+            let n = match text(&r, "model_dir") {
+                "" => 0,
+                d => crate::hub::used(Path::new(d)),
+            };
+            return ((n > 0).then_some(n), "모델 파일 크기만 반영했습니다 (컨텍스트 제외)".into());
+        }
+        _ => return (None, "사용자 지정 명령은 메모리를 추정할 수 없습니다".into()),
+    }
     let path = text(&r, "model_path");
     let Ok(files) = crate::gguf::parts(Path::new(path)) else {
         return (None, "모델 파일을 읽을 수 없습니다".into());
     };
     let size: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
-    let Some(per_token) = crate::gguf::kv_elements_per_token(Path::new(path)) else {
+    let Some(per_token) = crate::gguf::info(Path::new(path)).and_then(|i| i.kv_per_token) else {
         return (Some(size), "모델 파일 크기만 반영했습니다 (KV 캐시 정보 없음)".into());
     };
     let ctx = (int(&r, "slots") as f64) * (int(&r, "context_per_slot") as f64);
@@ -554,7 +573,7 @@ mod tests {
     use super::*;
 
     fn env() -> Env {
-        Env { secrets: ["k".to_string()].into(), own_ports: HashSet::new(), memory_total: Some(1000) }
+        Env { secrets: ["k".to_string()].into(), own_ports: HashSet::new(), memory_total: Some(1000), engines: HashSet::new() }
     }
     fn codes(doc: &Value) -> Vec<(String, String)> {
         let c = parse(doc).unwrap();
@@ -590,7 +609,7 @@ mod tests {
             json!({"id":"a","name":"a","adapter":"openai","settings":{"base_url":"ftp://x","auth_secret":"sk-real-value"}}),
             json!({"id":"c1","name":"c","adapter":"command","settings":{"argv":["/bin/sh"],"port":45123,"context_per_slot":4096}}),
             json!({"id":"c2","name":"c","adapter":"command","settings":{"argv":["/no/such"],"port":45123}}),
-            json!({"id":"l","name":"l","adapter":"llama_server","settings":{"executable":"/bin/sh","model_path":"/no.gguf","extra_args":["--host","0.0.0.0"]}}),
+            json!({"id":"l","name":"l","adapter":"llama_cpp","settings":{"model_path":"/no.gguf","extra_args":["--host","0.0.0.0"]}}),
         ]);
         d["catalog"][0]["backend_id"] = json!("c1");
         has(&d, "/backends/1/settings/base_url", "url_invalid");
@@ -598,6 +617,7 @@ mod tests {
         has(&d, "/backends/3/settings/port", "port_conflict");
         has(&d, "/backends/3/settings/argv/0", "file_missing");
         has(&d, "/backends/4/settings/model_path", "file_missing");
+        has(&d, "/backends/4/adapter", "engine_missing");
         has(&d, "/backends/4/settings/extra_args/0", "reserved_arg");
         has(&d, "/catalog/0/efforts/0/context_limit", "context_exceeds_slot");
         let is = validate(&parse(&d).unwrap(), &env());

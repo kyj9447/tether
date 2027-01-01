@@ -66,6 +66,8 @@ struct Call {
 #[derive(Default)]
 struct Reply {
     text: String,
+    /// 마지막으로 이어서 나온 생각
+    reasoning: String,
     calls: Vec<Call>,
     usage: Option<(u64, u64)>,
 }
@@ -146,7 +148,13 @@ impl Agent {
             }
             if reply.calls.is_empty() {
                 if reply.text.trim().is_empty() {
-                    return fail("모델이 빈 응답을 보냈습니다");
+                    // 작은 모델은 생각을 닫지 않고 그 안에 답을 쓰고 끝내기도 한다. 한 일을 버리지 않고 그 글을 답으로 삼는다
+                    let t = reply.reasoning.trim();
+                    if t.is_empty() {
+                        return fail("모델이 빈 응답을 보냈습니다");
+                    }
+                    self.app.store.push_history(&self.thread, &model::assistant(t))?;
+                    self.close(&mut Some(Seg { kind: "message", id: new_id("it"), full: t.into(), pending: t.into() }));
                 }
                 return Ok(());
             }
@@ -271,12 +279,15 @@ impl Agent {
                         }
                         if seg.as_ref().is_some_and(|s| s.kind != kind) {
                             self.close(&mut seg);
+                            reply.reasoning.clear();
                         }
                         let s = seg.get_or_insert_with(|| Seg { kind, id: new_id("it"), full: String::new(), pending: String::new() });
                         s.full.push_str(&t);
                         s.pending.push_str(&t);
                         if kind == "message" {
                             reply.text.push_str(&t);
+                        } else {
+                            reply.reasoning.push_str(&t);
                         }
                         if s.full.len() > MAX_TEXT {
                             break fail("모델 출력이 너무 깁니다");

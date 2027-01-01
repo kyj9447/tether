@@ -56,7 +56,7 @@ class T(unittest.TestCase):
 
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="ti-", dir=os.environ.get("TMPDIR")))
-        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "TETHER_HOME": str(self.home / "t 공백")}
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "TETHER_HOME": str(self.home / "t 공백"), "TETHER_TEST_ADAPTERS": "1"}
         self.share = self.home / "t 공백/share"
         Web.files, Web.cut, Web.log = {"/old": OLD.read_bytes(), "/new": NEW.read_bytes()}, {}, []
 

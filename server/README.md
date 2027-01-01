@@ -28,9 +28,11 @@ testing/all.sh                     # 위 + clippy + 설치 스크립트 + 실제
 SSH 시험 서버만 따로 쓰려면 다음과 같이 한다. 공개키 인증만 받고 127.0.0.1 에만 연다.
 
 ```sh
-testing/sshd.sh start --name app [--port 2222] [--systemd [--linger]]   # host, port, user, key, fingerprint 를 JSON 으로 출력
+testing/sshd.sh start --name app [--port 2222] [--systemd [--linger]] [--product]   # host, port, user, key, fingerprint 를 JSON 으로 출력
 testing/sshd.sh stop --name app
 ```
+
+`--product` 가 없으면 시험용 가짜 모델이 켜진다.
 
 ## 터미널에서 쓰기
 
@@ -43,8 +45,11 @@ tether cli chat --project /경로 "할 일"          # 승인은 y / a / n. --ye
 tether cli attach 대화ID                         # Ctrl+C 로 나가도 작업은 계속된다
 tether cli config get > c.json                   # 고친 뒤
 tether cli config apply c.json [--now] [--force]
-printf %s "$KEY" | tether cli secret set gw-key
-tether cli backends test gw inference
+tether cli rpc model.search '{"engine":"llama_cpp","query":"qwen3.5"}'
+tether cli rpc model.install '{"engine":"llama_cpp","id":"저장소","variant":"크기"}'
+tether cli rpc job.list                          # 진행 상황
+tether cli backends test 모델ID inference
+printf %s "$TOKEN" | tether cli secret set hf_token   # 동의가 필요한 모델만
 tether cli rpc METHOD '{"json":"params"}'
 tether cli --via "ssh HOST .local/share/tether/current/tether bridge" status
 ```
@@ -59,10 +64,12 @@ tether cli --via "ssh HOST .local/share/tether/current/tether bridge" status
 | `rpc.rs` | 연결별 JSON-RPC, 이벤트 구독 |
 | `app.rs` | 설정 적용, 턴·승인 상태, 재시작 복구 |
 | `agent.rs` | 모델 호출과 도구 반복, 컨텍스트 압축 |
-| `model.rs` `http_model.rs` `mock.rs` | Responses / Chat Completions / 가짜 모델 |
+| `model.rs` `http_model.rs` `mock.rs` | Responses / Chat Completions / 시험용 가짜 모델 |
+| `engine.rs` `../engines/*.sh` | 엔진 목록, 설치·삭제 스크립트, 실행 인자 |
+| `hub.rs` `models.rs` `jobs.rs` | Hugging Face 검색과 내려받기, 모델 등록·삭제, 설치 작업 큐 |
 | `backend.rs` `proc.rs` | 관리형 엔진, 프로세스 트리 종료 |
 | `config.rs` `adapters.rs` `gguf.rs` | 설정 검사·차이·메모리 추정, 어댑터 설명 |
-| `tools.rs` `files.rs` `store.rs` `secrets.rs` | 도구, 파일·미리보기·가져오기, SQLite, 비밀값 |
+| `tools.rs` `files.rs` `store.rs` `secrets.rs` | 도구, 파일·미리보기, SQLite, 비밀값 |
 
 구독은 항상 SQLite 에서 순서대로 읽고 알림은 깨우는 데만 쓴다. 그래서 재접속과 느린 클라이언트에서도 누락이나 중복이 생기지 않는다.
 

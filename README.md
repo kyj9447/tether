@@ -5,7 +5,7 @@
 - 앱과 서버는 **SSH로만** 연결합니다. 공개키 인증만 지원하며 데몬은 네트워크 포트를 열지 않습니다.
 - 대화와 도구 실행은 서버가 맡습니다. 앱을 끄거나 연결이 끊겨도 작업은 계속되고, 다시 접속하면 이어집니다.
 - 접속에 성공하면 앱이 이 저장소의 [릴리스](https://github.com/kyj9447/tether/releases)에서 서버를 받아 서명과 해시를 확인하고 설치합니다. sudo는 필요 없습니다.
-- 모델 백엔드, 카탈로그, effort별 컨텍스트 등을 앱에서 설정합니다. 모델이 꺼져 있어도 가짜 모델로 시험할 수 있습니다.
+- 앱에서 Hugging Face 모델을 찾아 고르면 서버가 엔진 설치, 내려받기, 등록까지 합니다. 슬롯 수, 컨텍스트, effort도 앱에서 바꿉니다.
 
 지원: 서버는 Linux x86_64(ARM64 빌드는 실행 시험 전), 앱은 Android 9 이상(Android 12에서 시험).
 
@@ -15,6 +15,17 @@
 3. 공개키를 서버에 등록하고 접속합니다. 서버 프로그램은 자동으로 설치됩니다.
 
 APK 서명 인증서 SHA-256: `68c7604d38b32f4565024b65ce40dafe53e3972129e730b8ffe8a06d37c174a4`
+
+## 모델 엔진
+앱의 **설정 → 모델 → 모델 받기**에서 엔진과 모델을 고릅니다. 엔진은 사용자 폴더(halogen은 podman 이미지)에 설치하며 sudo를 쓰지 않습니다.
+
+| 엔진 | 쓸 수 있는 서버 | 받는 곳 | 라이선스 |
+|---|---|---|---|
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | 대부분의 PC (Vulkan, CUDA, CPU) | GitHub 릴리스 | MIT |
+| [halogen](https://github.com/peonist-ai/halogen-flash-server) | AMD Strix Halo | 공식 컨테이너 이미지 | 전용 EULA (비공개 소스) |
+| [SnowLLM](https://github.com/SnowLLM/SnowLLM) | AMD Ryzen 내장 GPU (RDNA 3, 3.5) | PyPI, AMD ROCm | Apache-2.0 |
+
+0.1.3 이하에서 올리면 외부 게이트웨이와 가짜 모델 설정은 지워집니다. 대화 기록은 남습니다.
 
 ## 버전
 - 서버는 6시간마다 이 저장소의 최신 릴리스를 확인하고, 서명이 맞으면 작업과 접속이 없을 때 스스로 업데이트합니다. 문제가 생기면 이전 버전으로 돌아갑니다. 끄려면 서버에서 `touch ~/.local/state/tether/no-auto-update` 를 실행합니다.

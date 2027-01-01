@@ -95,14 +95,14 @@ class DataTest {
         val doc = json(CONFIG)["document"] as kotlinx.serialization.json.JsonObject
         val adapters = dev.tether.core.model.TetherJson.decodeFromString<List<dev.tether.core.model.Adapter>>(ADAPTERS)
         fun l(p: String) = dev.tether.app.ui.pointerLabel(p, doc, adapters)
-        assertEquals("백엔드 › llama.cpp › 슬롯 수", l("/backends/1/settings/slots")); assertEquals("모델 › Qwen 코딩 35B › Effort › 높음 › 컨텍스트 한도", l("/catalog/0/efforts/1/context_limit"))
-        assertEquals("백엔드 › llama.cpp › new_key", l("/backends/1/settings/new_key")); assertEquals("기본 모델", l("/default_catalog_id")); assertEquals("전체", l(""))
+        assertEquals("엔진 설정 › Qwen 코딩 35B › 슬롯 수", l("/backends/1/settings/slots")); assertEquals("모델 › Qwen 코딩 35B › Effort › 높음 › 컨텍스트 한도", l("/catalog/0/efforts/1/context_limit"))
+        assertEquals("엔진 설정 › Qwen 코딩 35B › new_key", l("/backends/1/settings/new_key")); assertEquals("기본 모델", l("/default_catalog_id")); assertEquals("전체", l(""))
     }
 
     @Test fun `설정 초안은 서버와 같아지면 사라지고 다시 켜도 남는다`() = runBlocking<Unit> {
         val app = seeded(); val a = app.active.value!!
         waitFor { a.session.config.value != null }
-        a.draft.edit { dev.tether.core.model.ConfigDoc.setDefault(it, "mock-chat") }
+        a.draft.edit { dev.tether.core.model.ConfigDoc.setDefault(it, "lfm") }
         assertEquals(7L, a.draft.state.value!!.base)
         waitFor { runBlocking { a.session.store.getCache("draft") } != null }
         a.draft.edit { dev.tether.core.model.ConfigDoc.setDefault(it, "qwen") }; assertNull(a.draft.state.value)

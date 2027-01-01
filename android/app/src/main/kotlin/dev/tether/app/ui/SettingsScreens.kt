@@ -41,12 +41,12 @@ fun SettingsScreen() {
     val config by active.session.config.collectAsStateWithLifecycle(); val conn by active.session.conn.collectAsStateWithLifecycle()
     Page("설정", bottom = { DraftBar() }) {
         ConnBanner(active)
-        if ((config?.pendingRestart).orEmpty().isNotEmpty()) Notice("재시작해야 적용되는 백엔드: ${config!!.pendingRestart.joinToString()}") { SoftButton("백엔드 보기", { nav.go(Screen.Backends) }) }
+        if ((config?.pendingRestart).orEmpty().isNotEmpty()) Notice("재시작해야 적용되는 모델: ${config!!.pendingRestart.joinToString { id -> doc?.let { ConfigDoc.backend(it, id)?.str("name") } ?: id }}") { SoftButton("모델 보기", { nav.go(Screen.Models) }) }
         Label("모델")
         ListPanel {
-            Row2("모델 백엔드", doc?.let { "${ConfigDoc.backends(it).size}개" }, Ico.Server) { nav.go(Screen.Backends) }; Line()
-            Row2("모델 카탈로그", doc?.let { d -> "${ConfigDoc.catalog(d).size}개, 기본: ${d.str("default_catalog_id")?.let { ConfigDoc.entry(d, it)?.str("name") } ?: "없음"}" }, Ico.File) { nav.go(Screen.Catalog) }; Line()
-            Row2("비밀값", "API 키처럼 서버에만 저장하는 값", Ico.Key) { nav.go(Screen.Secrets) }; Line()
+            Row2("모델", doc?.let { d -> "${ConfigDoc.backends(d).size}개, 기본: ${d.str("default_catalog_id")?.let { ConfigDoc.entry(d, it)?.str("name") } ?: "없음"}" }, Ico.File) { nav.go(Screen.Models) }; Line()
+            Row2("모델 엔진", "모델을 실행하는 프로그램 설치와 업데이트", Ico.Server) { nav.go(Screen.Engines) }; Line()
+            Row2("Hugging Face 토큰", "동의가 필요한 모델을 받을 때만", Ico.Key) { nav.go(Screen.HfToken) }; Line()
             Row2("변경 기록", config?.let { "현재 버전 ${it.revision}" }, Ico.Refresh) { nav.go(Screen.History) }
         }
         Label("서버")
@@ -100,38 +100,25 @@ private fun updateLabel(u: UpdateStatus) = when (u.state) {
 }
 @Composable fun Pair2(k: String, v: String) = Row(Modifier.fillMaxWidth()) { Hint(k, Modifier.width(110.dp)); Text(v, style = MaterialTheme.typography.bodyMedium) }
 
-@Composable
-fun SecretsScreen() {
-    val active = LocalProfile.current; val act = rememberAction()
-    val conn by active.session.conn.collectAsStateWithLifecycle()
-    val names = rememberLoaded(conn is ConnState.Online) { active.session.requireApi().secrets() }
-    var edit by remember { mutableStateOf<String?>(null) }; var remove by remember { mutableStateOf<String?>(null) }
-    Page("비밀값") {
-        ConnBanner(active)
-        Hint("값은 서버에만 저장되고 다시 볼 수 없습니다. 바꾸려면 새 값을 덮어쓰세요.")
-        (names.error?.takeIf { conn is ConnState.Online })?.let { Notice(it, error = true) }; ErrorNotice(act)
-        if (names.value?.isNotEmpty() == true) ListPanel { names.value!!.forEachIndexed { i, n ->
-            if (i > 0) Line()
-            Row2(n, "••••••••", Ico.Key, trailing = { Row { IconButton({ edit = n }) { Icon(Ico.Edit, "덮어쓰기") }; IconButton({ remove = n }) { Icon(Ico.Delete, "삭제") } } })
-        } }
-        SoftButton("비밀값 추가", { edit = "" }, Modifier.fillMaxWidth(), Ico.Add, enabled = conn is ConnState.Online)
-    }
-    edit?.let { n -> SecretDialog(n, { edit = null }) { names.reload() } }
-    remove?.let { n -> Confirm("'$n' 을 지울까요?", "사용 중인 비밀값은 지울 수 없습니다.", "삭제", { act.run { active.session.requireApi().deleteSecret(n); names.reload() } }, { remove = null }, danger = true) }
-}
+/** 이용 동의가 필요한 모델을 받을 때만 쓴다. 값은 서버에만 저장하고 다시 보여 주지 않는다. */
+const val HF_TOKEN = "hf_token"
 
 @Composable
-fun SecretDialog(name: String, onDismiss: () -> Unit, onSaved: (String) -> Unit) {
-    val active = LocalProfile.current; val act = rememberAction()
-    var n by remember { mutableStateOf(name) }; var v by remember { mutableStateOf("") }
-    AlertDialog(onDismiss, title = { Text(if (name.isEmpty()) "비밀값 추가" else "비밀값 덮어쓰기") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Field("이름", n, { n = it }, code = true, enabled = name.isEmpty(), placeholder = "gw-key")
-            Field("값", v, { v = it }, secret = true, mask = PasswordVisualTransformation())
-            ErrorNotice(act)
-        }
-    }, confirmButton = { TextButton({ act.run { active.session.requireApi().setSecret(n.trim(), v); v = ""; onSaved(n.trim()); onDismiss() } }, enabled = n.isNotBlank() && v.isNotEmpty() && !act.busy) { Text("저장") } },
-        dismissButton = { TextButton(onDismiss) { Text("취소") } })
+fun HfTokenScreen() {
+    val active = LocalProfile.current; val act = rememberAction(); val context = ctx()
+    val conn by active.session.conn.collectAsStateWithLifecycle(); val online = conn is ConnState.Online
+    val set = rememberLoaded(online) { HF_TOKEN in active.session.requireApi().secrets() }
+    var v by remember { mutableStateOf("") }
+    Page("Hugging Face 토큰") {
+        ConnBanner(active)
+        Hint("공개 모델은 토큰 없이 받을 수 있습니다. 이용 동의가 필요한 모델만 Hugging Face 에서 동의한 뒤 읽기(read) 토큰을 넣으세요.")
+        Pair2("상태", when (set.value) { true -> "저장됨"; false -> "없음"; null -> "확인 중" })
+        Field(if (set.value == true) "새 토큰" else "토큰", v, { v = it.trim() }, secret = true, mask = PasswordVisualTransformation(), placeholder = "hf_…", help = "서버에만 저장되며 다시 볼 수 없습니다.")
+        ErrorNotice(act)
+        BigButton("저장", { act.run { active.session.requireApi().setSecret(HF_TOKEN, v); v = ""; set.reload() } }, enabled = online && v.isNotEmpty(), busy = act.busy)
+        if (set.value == true) SoftButton("토큰 삭제", { act.run { active.session.requireApi().deleteSecret(HF_TOKEN); set.reload() } }, Modifier.fillMaxWidth(), Ico.Delete, enabled = online && !act.busy)
+        TextButton({ openLink(context, "https://huggingface.co/settings/tokens") }) { Text("토큰 만들기 (huggingface.co)") }
+    }
 }
 
 @Composable
@@ -153,7 +140,7 @@ fun PlanView(plan: Plan, doc: JsonObject?) {
     }
 }
 
-private val POINTER_NAMES = mapOf("name" to "이름", "description" to "설명", "model" to "모델 이름", "backend_id" to "백엔드", "order" to "순서", "hidden" to "목록에서 숨기기", "capabilities" to "기능", "default_effort" to "기본 effort",
+private val POINTER_NAMES = mapOf("name" to "이름", "description" to "설명", "model" to "모델", "backend_id" to "엔진", "order" to "순서", "hidden" to "목록에서 숨기기", "capabilities" to "기능", "default_effort" to "기본 effort",
     "efforts" to "Effort", "sampling" to "샘플링", "instructions" to "지침", "label" to "표시 이름", "context_limit" to "컨텍스트 한도", "max_output_tokens" to "최대 출력", "compact_at" to "요약 시점", "params" to "추가 인자", "adapter" to "방식")
 
 @Composable
@@ -162,7 +149,7 @@ fun pointerLabel(p: String, doc: JsonObject?): String { val a by LocalProfile.cu
 /** `/backends/0/settings/slots` 를 읽을 수 있는 말로 바꾼다. 백엔드 설정의 이름은 어댑터 설명에서 가져온다. */
 fun pointerLabel(p: String, doc: JsonObject?, adapters: List<dev.tether.core.model.Adapter>): String {
     val s = p.trim('/').split('/')
-    val kind = when (s.getOrNull(0)) { "backends" -> "백엔드"; "catalog" -> "모델"; "default_catalog_id" -> return "기본 모델"; else -> return p.ifEmpty { "전체" } }
+    val kind = when (s.getOrNull(0)) { "backends" -> "엔진 설정"; "catalog" -> "모델"; "default_catalog_id" -> return "기본 모델"; else -> return p.ifEmpty { "전체" } }
     val item = s.getOrNull(1)?.toIntOrNull()?.let { i -> doc?.objects(s[0])?.getOrNull(i) }
     val rest = if (s[0] == "backends" && s.getOrNull(2) == "settings") s.drop(3).map { k -> adapters.firstOrNull { it.id == item?.str("adapter") }?.fields?.firstOrNull { it.key == k }?.label ?: k }
         else s.drop(2).mapIndexed { n, k -> if (k.toIntOrNull() != null && s.getOrNull(n + 1) == "efforts") item?.objects("efforts")?.getOrNull(k.toInt())?.let { it.str("label") ?: it.str("id") } ?: k else POINTER_NAMES[k] ?: k }
@@ -208,7 +195,7 @@ fun ReviewScreen() {
             if (!v.ok) Hint("오류를 고쳐야 적용할 수 있습니다.", color = MaterialTheme.colorScheme.error)
             IssueList(v.issues, d.document)
             PlanView(v.plan, d.document)
-            if (v.plan.restartRequired.isNotEmpty()) Toggle("백엔드를 지금 재시작", now, { now = it }, if (now) "모델을 다시 불러오는 동안 대화할 수 없습니다." else "끄면 다음에 시작할 때 적용됩니다.")
+            if (v.plan.restartRequired.isNotEmpty()) Toggle("모델을 지금 재시작", now, { now = it }, if (now) "모델을 다시 불러오는 동안 대화할 수 없습니다." else "끄면 다음에 시작할 때 적용됩니다.")
         }
     }
     if (busy) Confirm("진행 중인 작업이 있습니다", "지금 재시작하면 진행 중인 작업이 중단됩니다.", "중단하고 적용", { apply(true) }, { busy = false }, danger = true)
@@ -234,6 +221,6 @@ fun HistoryScreen() {
             Row2("버전 ${h.revision}", dateTime(h.createdAt) + (h.summary.ifBlank { null }?.let { "\n$it" } ?: ""), trailing = { if (h.revision == config?.revision) Badge("현재", MaterialTheme.colorScheme.primaryContainer) else TextButton({ target = h }, enabled = !act.busy) { Text("되돌리기") } })
         } }
     }
-    target?.let { h -> Confirm("버전 ${h.revision} 으로 되돌릴까요?", "그때의 설정으로 새 버전을 만듭니다. 기록은 지워지지 않습니다.", "되돌리기", { roll(h, false) }, { target = null }) { Toggle("필요하면 백엔드 재시작", restart, { restart = it }) } }
+    target?.let { h -> Confirm("버전 ${h.revision} 으로 되돌릴까요?", "그때의 설정으로 새 버전을 만듭니다. 기록은 지워지지 않습니다.", "되돌리기", { roll(h, false) }, { target = null }) { Toggle("필요하면 모델 재시작", restart, { restart = it }) } }
     busy?.let { h -> Confirm("진행 중인 작업이 있습니다", "재시작하면 진행 중인 작업이 중단됩니다.", "중단하고 되돌리기", { roll(h, true) }, { busy = null }, danger = true) }
 }

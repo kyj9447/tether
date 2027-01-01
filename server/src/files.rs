@@ -1,12 +1,12 @@
-//! 폴더 목록, 모델 파일 찾기, 이미지 미리보기, Codex 카탈로그 가져오기.
+//! 폴더 목록과 이미지 미리보기.
 use crate::util::*;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use serde_json::{json, Value};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek};
+use std::io::Seek;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 fn io_err(e: std::io::Error) -> RpcError {
     match e.kind() {
@@ -48,35 +48,6 @@ pub fn list(path: Option<&str>) -> RpcResult {
     let is_dir = |o: &Value| o["kind"] == "dir" || o["target_kind"] == "dir";
     v.sort_by_cached_key(|o| (!is_dir(o), o["name"].as_str().unwrap_or("").to_lowercase()));
     Ok(json!({"path": dir, "parent": dir.parent(), "entries": v, "truncated": truncated}))
-}
-
-pub fn scan(path: &str) -> RpcResult {
-    let root = expand_path(path)?;
-    if !root.is_dir() {
-        return Err(RpcError::not_found("폴더를 찾을 수 없습니다"));
-    }
-    let start = Instant::now();
-    let (mut items, mut seen, mut truncated) = (vec![], 0usize, false);
-    let w = ignore::WalkBuilder::new(&root).standard_filters(false).max_depth(Some(8)).follow_links(false).build();
-    for e in w.flatten() {
-        seen += 1;
-        if items.len() >= 1000 || seen > 200_000 || start.elapsed().as_secs() >= 15 {
-            truncated = true;
-            break;
-        }
-        let p = e.path();
-        let Some(ext) = p.extension().and_then(|x| x.to_str()).map(|s| s.to_lowercase()) else { continue };
-        if !["gguf", "safetensors", "hgn"].contains(&ext.as_str()) {
-            continue;
-        }
-        // 모델 저장소는 링크를 자주 쓰므로 파일 링크는 대상의 크기를 본다
-        let Ok(m) = std::fs::metadata(p) else { continue };
-        if let (true, Some(s)) = (m.is_file(), p.to_str()) {
-            items.push(json!({"path": s, "name": e.file_name().to_string_lossy(), "size": m.len(), "format": ext}));
-        }
-    }
-    items.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    Ok(json!({"items": items, "truncated": truncated}))
 }
 
 const MAX_PIXELS: u64 = 50_000_000;
@@ -166,97 +137,6 @@ fn prune(cache: &Path) {
     }
 }
 
-fn effort_label(id: &str) -> &str {
-    match id {
-        "none" => "추론 끄기",
-        "minimal" => "최소",
-        "low" => "낮음",
-        "medium" => "보통",
-        "high" => "높음",
-        "xhigh" => "매우 높음",
-        "max" => "최대",
-        x => x,
-    }
-}
-
-pub fn import_codex(path: &str, backend_id: &str) -> RpcResult {
-    let p = expand_path(path)?;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).map_err(io_err)?;
-    if !f.metadata().map_err(io_err)?.is_file() {
-        return Err(RpcError::invalid("일반 파일이 아닙니다"));
-    }
-    let mut b = vec![];
-    f.take((8 << 20) + 1).read_to_end(&mut b).map_err(io_err)?;
-    let doc: Value = serde_json::from_slice(&b).map_err(|_| RpcError::invalid("Codex 모델 카탈로그(JSON)가 아닙니다"))?;
-    let models = doc["models"].as_array().ok_or_else(|| RpcError::invalid("models 배열이 없습니다"))?;
-    let (mut entries, mut issues) = (vec![], vec![]);
-    let mut ids = std::collections::HashSet::new();
-    let mut warn = |i: usize, code: &str, m: &str| {
-        issues.push(json!({"path": format!("/entries/{i}"), "severity": "warning", "code": code, "message": m}))
-    };
-    for (n, m) in models.iter().enumerate() {
-        let i = entries.len();
-        let Some(slug) = m["slug"].as_str().filter(|s| !s.is_empty()) else {
-            warn(i, "no_slug", &format!("{}번째 모델에 slug 가 없어 건너뛰었습니다", n + 1));
-            continue;
-        };
-        let base: String = slug.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).take(56).collect();
-        let base = if base.starts_with(|c: char| c.is_ascii_alphanumeric()) { base } else { format!("m{base}") };
-        let mut id = base.clone();
-        let mut k = 2;
-        while !ids.insert(id.clone()) {
-            id = format!("{base}-{k}");
-            k += 1;
-        }
-        let ctx = m["context_window"].as_u64().filter(|c| *c >= 1024).unwrap_or_else(|| {
-            warn(i, "no_context", "context_window 가 없어 32768 로 정했습니다");
-            32768
-        });
-        let compact = m["auto_compact_token_limit"].as_u64().filter(|c| *c > 0 && *c < ctx).unwrap_or_else(|| {
-            warn(i, "no_compact", "자동 압축 기준이 없거나 잘못돼 컨텍스트의 75% 로 정했습니다");
-            ctx / 4 * 3
-        });
-        let levels: Vec<(&str, &str)> = m["supported_reasoning_levels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| Some((l["effort"].as_str().or(l.as_str())?, l["description"].as_str().unwrap_or(""))))
-            .collect();
-        let reasoning = !levels.is_empty();
-        let default = m["default_reasoning_level"].as_str().unwrap_or("");
-        let levels = if reasoning { levels } else { vec![(if default.is_empty() { "default" } else { default }, "")] };
-        let mut no_limit = false;
-        let efforts: Vec<Value> = levels
-            .iter()
-            .map(|(e, d)| {
-                let out = m["output_limits"][e].as_u64().filter(|o| *o > 0 && *o < ctx).unwrap_or_else(|| {
-                    no_limit = true;
-                    8192.min(ctx / 4)
-                });
-                json!({"id": e, "label": effort_label(e), "description": d, "context_limit": ctx, "max_output_tokens": out, "compact_at": compact, "params": {}})
-            })
-            .collect();
-        if no_limit {
-            warn(i, "no_output_limit", "출력 한도가 없는 effort 는 8192 토큰(또는 컨텍스트의 1/4)으로 정했습니다");
-        }
-        let instructions = m["base_instructions"].as_str().unwrap_or("");
-        if !instructions.is_empty() {
-            warn(i, "instructions", "Codex 용 기본 지침을 그대로 가져왔습니다. 내용을 확인하세요");
-        }
-        let def = if levels.iter().any(|l| l.0 == default) { default } else { levels[0].0 };
-        entries.push(json!({
-            "id": id, "name": m["display_name"].as_str().unwrap_or(slug), "description": m["description"].as_str().unwrap_or(""),
-            "backend_id": backend_id, "model": slug, "order": m["priority"].as_i64().unwrap_or(n as i64),
-            "hidden": m["visibility"].as_str().is_some_and(|v| v != "list"),
-            "capabilities": {"tools": true, "reasoning": reasoning,
-                "images": m["input_modalities"].as_array().is_some_and(|a| a.iter().any(|x| x == "image"))},
-            "default_effort": def, "efforts": efforts,
-            "sampling": {"temperature": null, "top_p": null}, "instructions": instructions,
-        }));
-    }
-    Ok(json!({"entries": entries, "issues": issues}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,32 +176,6 @@ mod tests {
         assert!(e.message.contains("해상도"), "{}", e.message);
         std::fs::write(d.join("x.png"), "아님").unwrap();
         assert!(preview(&d, d.join("x.png").to_str().unwrap(), 100).is_err());
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn codex_import() {
-        let d = dir();
-        let p = d.join("m.json");
-        std::fs::write(&p, json!({"models":[
-            {"slug":"muse/1.5","display_name":"M","default_reasoning_level":"high","visibility":"list",
-             "supported_reasoning_levels":[{"effort":"low"},{"effort":"high","description":"높음"}],
-             "context_window":327680,"auto_compact_token_limit":49152,"output_limits":{"low":8192}},
-            {"display_name":"slug 없음"}]}).to_string()).unwrap();
-        let r = import_codex(p.to_str().unwrap(), "gw").unwrap();
-        let e = &r["entries"][0];
-        assert_eq!((e["id"].as_str(), e["model"].as_str(), e["default_effort"].as_str()), (Some("muse-1.5"), Some("muse/1.5"), Some("high")));
-        assert_eq!(e["efforts"][0]["max_output_tokens"], 8192);
-        assert_eq!(e["efforts"][1]["compact_at"], 49152);
-        assert_eq!(r["entries"].as_array().unwrap().len(), 1);
-        // 초안이 실제 설정 검사를 통과하는가
-        let mut doc = crate::config::default_document();
-        doc["backends"][0]["id"] = json!("gw");
-        doc["catalog"] = r["entries"].clone();
-        doc["default_catalog_id"] = json!("muse-1.5");
-        let c = crate::config::parse(&doc).unwrap();
-        let env = crate::config::Env { secrets: Default::default(), own_ports: Default::default(), memory_total: None };
-        assert!(crate::config::validate(&c, &env).ok());
         std::fs::remove_dir_all(d).unwrap();
     }
 }
