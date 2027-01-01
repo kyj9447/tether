@@ -54,7 +54,7 @@ class FormsTest {
     }
 
     @Test fun `설정 편집은 모르는 필드와 참조를 지킨다`() {
-        val doc = json("""{"schema":2,"x":9,"default_profile_id":"c","models":[{"id":"a","z":1,"settings":{"slots":1,"device":"auto"},"thinking":[{"id":"off"},{"id":"on"}]},{"id":"img","thinking":[]}],
+        val doc = json("""{"schema":2,"x":9,"default_profile_id":"c","models":[{"id":"a","z":1,"settings":{"slots":1,"device":"auto"},"thinking":[{"id":"off"},{"id":"on"}]},{"id":"img","thinking":[{"id":"default"}]}],
             "profiles":[{"id":"c","model_id":"a","name":"빠름","order":0,"y":2,"settings":{"slots":3},"thinking":["on"]},{"id":"i","model_id":"img","name":"그림","order":1}]}""")
         val c = ConfigDoc.profile(doc, "c")!!
         assertEquals(3, ConfigDoc.settings(doc, c).int("slots")); assertEquals("auto", ConfigDoc.settings(doc, c).str("device"))

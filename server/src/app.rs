@@ -726,13 +726,31 @@ impl Drop for Held<'_> {
     }
 }
 
+/// 변경 이력에 보일 한 줄. 경로 대신 사람이 붙인 이름으로 적는다.
 fn summarize(old: &Value, new: &Value) -> String {
-    let mut p = vec![];
-    config::diff(old, new, "", &mut p);
-    match p.len() {
-        0 => "변경 없음".into(),
-        n if n <= 3 => format!("변경: {}", p.join(", ")),
-        n => format!("변경 {n}건: {} 외", p[..3].join(", ")),
+    let mut out = vec![];
+    for (key, label) in [("models", "모델"), ("profiles", "프로파일")] {
+        let list = |d: &Value| d[key].as_array().cloned().unwrap_or_default();
+        let (was, now) = (list(old), list(new));
+        let find = |l: &[Value], x: &Value| l.iter().find(|y| y["id"] == x["id"]).cloned();
+        let mut add = |x: &Value, what: &str| out.push(format!("{label} {what}: {}", x["name"].as_str().or(x["id"].as_str()).unwrap_or("?")));
+        for x in &now {
+            match find(&was, x) {
+                None => add(x, "추가"),
+                Some(o) if o != *x => add(x, "변경"),
+                _ => {}
+            }
+        }
+        was.iter().filter(|x| find(&now, x).is_none()).for_each(|x| add(x, "삭제"));
+    }
+    if old["default_profile_id"] != new["default_profile_id"] {
+        out.push("기본 프로파일 변경".into());
+    }
+    match out.len() {
+        0 if old == new => "변경 없음".into(),
+        0 => "설정 변경".into(),
+        n if n <= 3 => out.join(", "),
+        n => format!("{} 외 {}건", out[..3].join(", "), n - 3),
     }
 }
 
@@ -760,4 +778,18 @@ pub fn shrink(v: &mut Value) {
 pub fn unmanaged_status(b: &Backend, active: usize) -> Value {
     let state = if b.adapter == "mock" { "ready" } else { "unknown" };
     backend::status_json(&b.id, &backend::Status { state, pid: None, error: None, since: 0 }, active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_line_uses_names() {
+        let doc = |p: Value, d: &str| json!({"models": [], "profiles": p, "default_profile_id": d});
+        let old = doc(json!([{"id": "a", "name": "빠름", "compact_at": 1}, {"id": "b", "name": "긴 글"}]), "a");
+        let new = doc(json!([{"id": "a", "name": "빠름", "compact_at": 2}, {"id": "c", "name": "새것"}]), "c");
+        assert_eq!(summarize(&old, &new), "프로파일 변경: 빠름, 프로파일 추가: 새것, 프로파일 삭제: 긴 글 외 1건");
+        assert_eq!(summarize(&old, &old), "변경 없음");
+    }
 }

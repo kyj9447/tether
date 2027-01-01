@@ -722,10 +722,11 @@ pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow
     let (mut list, meta) = match engine {
         "llama_cpp" => {
             let r = repo(app, source, id, None).await?;
+            let eye = projector(&r).map_or(0, |f| f.size); // 함께 받는 그림 변환기
             let l: Vec<Value> = group(&r.files)
                 .iter()
                 .map(|(vid, label, f)| {
-                    let n = f.iter().map(|x| x.size).sum();
+                    let n = f.iter().map(|x| x.size).sum::<u64>() + eye;
                     var(vid, label, n, n)
                 })
                 .collect();

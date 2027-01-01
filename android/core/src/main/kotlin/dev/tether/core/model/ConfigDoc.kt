@@ -41,8 +41,8 @@ object ConfigDoc {
         return if (doc.str("default_profile_id") == id) out.with("default_profile_id", chat(out).firstOrNull()?.get("id") ?: JsonNull) else out
     }
 
-    /** 대화에 쓰는 프로파일. 이미지·영상 모델은 도구로만 쓰이며 thinking 이 없다. */
-    fun chat(doc: JsonObject) = profiles(doc).filter { modelOf(doc, it)?.objects("thinking").orEmpty().isNotEmpty() }
+    /** 대화에 쓰는 프로파일. 이미지·영상 모델은 도구로만 쓰이며 thinking 이 없다. 0.2.1 까지의 서버는 그 모델에도 "기본" 하나를 적었으므로 프로파일도 본다. */
+    fun chat(doc: JsonObject) = profiles(doc).filter { it["thinking"] != null && modelOf(doc, it)?.objects("thinking").orEmpty().isNotEmpty() }
 
     fun setDefault(doc: JsonObject, id: String) = doc.with("default_profile_id", JsonPrimitive(id))
 

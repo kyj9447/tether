@@ -28,6 +28,10 @@ Do not invent anything. Write in the language the user used. Output only the sum
 
 const SUMMARY_MARK: &str = "[이전 대화 요약]";
 const REQUEST_MARK: &str = "\n\n[현재 요청 원문]\n";
+const PROGRESS_MARK: &str = "\n\n[지금까지 한 일]\n";
+/// 마지막에 오는 글이 새 요청처럼 보이면 모델이 처음부터 다시 한다. 이어서 하라는 말로 끝낸다.
+const CONTINUE: &str = "\n\n[Continue]\nThe request above is already in progress, not new. Everything listed under the progress section is done: do not repeat it. \
+Use the results recorded there and do only what remains. If nothing remains, give the final answer now.";
 
 enum Stop {
     Interrupted,
@@ -225,7 +229,8 @@ impl Agent {
     fn close(&self, s: &mut Option<Seg>) {
         self.flush(s);
         if let Some(s) = s.take() {
-            self.event(&format!("{}.completed", s.kind), json!({"item_id": s.id, "text": s.full}));
+            let text = if s.kind == "message" { without_thought(&s.full) } else { &s.full };
+            self.event(&format!("{}.completed", s.kind), json!({"item_id": s.id, "text": text}));
         }
     }
 
@@ -306,6 +311,7 @@ impl Agent {
             }
         };
         self.close(&mut seg);
+        reply.text = without_thought(&reply.text).to_string();
         r
     }
 
@@ -549,20 +555,19 @@ impl Agent {
         let (old, tail) = items.split_at(cut.max(1));
         let ratio = self.ratio;
         let bytes = |t: u64| (t as f64 / ratio) as usize * 3;
-        let out = self.effort.max_output_tokens.min(limit / 8).max(256);
+        // 생각을 끌 수 없는 모델은 생각에 한도를 다 쓰고 요약을 못 남길 수 있어 여유를 준다
+        let spare = if self.entry.no_thinking.is_some() { 0 } else { (self.effort.context_limit / 4).min(4096) };
+        let out = self.effort.max_output_tokens.min(limit / 8 + spare).max(256);
         let summary = self.summarize(old, bytes(self.effort.context_limit.saturating_sub(out + 1024)), out).await?;
-        let mut text = format!("{SUMMARY_MARK}\n{}", clip_middle(&summary.replace(REQUEST_MARK, "\n"), bytes(limit / 8).max(1024)));
+        let clean = [REQUEST_MARK, PROGRESS_MARK, CONTINUE].iter().fold(summary, |s, m| s.replace(m, "\n"));
+        let summary = clip_middle(&clean, bytes(limit / 8).max(1024));
         // 진행 중인 요청의 원문은 요약에만 맡기지 않는다
         let asks = |i: &&Value| i["role"] == "user" && !model::is_image(i);
-        if !tail.iter().any(|i| asks(&i)) {
-            if let Some(u) = old.iter().rev().find(asks).map(message_text) {
-                // 직전 압축이 만든 메시지면 그 안에 보존한 원문을 이어받는다
-                let u = if u.starts_with(SUMMARY_MARK) { u.split_once(REQUEST_MARK).map(|x| x.1.to_string()) } else { Some(u) };
-                if let Some(u) = u {
-                    text.push_str(&format!("{REQUEST_MARK}{}", clip_middle(&u, bytes(limit / 8).max(1024))));
-                }
-            }
-        }
+        let asked = if tail.iter().any(|i| asks(&i)) { None } else { old.iter().rev().find(asks).map(message_text).and_then(|u| request_in(&u)) };
+        let text = match asked {
+            Some(u) => format!("{SUMMARY_MARK}{REQUEST_MARK}{}{PROGRESS_MARK}{summary}{CONTINUE}", clip_middle(&u, bytes(limit / 8).max(1024))),
+            None => format!("{SUMMARY_MARK}\n{summary}"),
+        };
         let mut new = vec![model::user(&text)];
         new.extend_from_slice(tail);
         self.app.store.replace_history(&self.thread, &new)?;
@@ -583,7 +588,10 @@ impl Agent {
             t.push_str(&format!("## {who}\n{}\n\n", clip_middle(&x, per)));
         }
         let t = clip_middle(&t, cap);
-        let req = self.request(COMPACT_PROMPT.into(), vec![model::user(&t)], vec![], out, Purpose::Compact);
+        let mut req = self.request(COMPACT_PROMPT.into(), vec![model::user(&t)], vec![], out, Purpose::Compact);
+        if let Some(p) = &self.entry.no_thinking {
+            (req.effort, req.params) = ("off".into(), p.clone());
+        }
         let ep = self.app.endpoint(&self.backend)?;
         let r = self.or_cancel(collect(&ep, &req)).await?;
         match r {
@@ -594,13 +602,36 @@ impl Agent {
             }
             other => {
                 // 요약 모델이 실패해도 작업은 이어 간다: 앞뒤 원문을 줄여서 남긴다
-                if let Err(e) = other {
-                    log(format!("요약 실패, 원문을 줄여 대신합니다: {}", self.app.secrets.redact(&e.message)));
-                }
+                let why = other.err().map_or("본문이 비어 있음".into(), |e| self.app.secrets.redact(&e.message).to_string());
+                log(format!("요약 실패, 원문을 줄여 대신합니다: {why}"));
                 Ok(format!("(자동 요약 실패. 원문 일부)\n{}", clip_middle(&t, (out as usize * 3).max(2000))))
             }
         }
     }
+}
+
+/// 사용자의 글에서 요청 원문을 꺼낸다. 직전 압축이 만든 글이면 그 안에 보존한 원문을 이어받는다.
+fn request_in(text: &str) -> Option<String> {
+    if !text.starts_with(SUMMARY_MARK) {
+        return Some(text.to_string());
+    }
+    let r = text.split_once(REQUEST_MARK)?.1;
+    Some(r.split_once(PROGRESS_MARK).map_or(r, |x| x.0).to_string())
+}
+
+/// 엔진이 생각을 본문으로 흘리면 한 줄짜리 `</think>` 앞까지가 생각이다. 코드 블록 안의 것은 건드리지 않는다.
+fn without_thought(s: &str) -> &str {
+    let (mut at, mut fenced, mut cut) = (0, false, 0);
+    for l in s.split_inclusive('\n') {
+        at += l.len();
+        match l.trim() {
+            x if x.starts_with("```") => fenced = !fenced,
+            "</think>" if !fenced => cut = at,
+            _ => {}
+        }
+    }
+    let rest = s[cut..].trim_start();
+    if cut == 0 || rest.is_empty() { s } else { rest }
 }
 
 /// 스트림을 끝까지 모아 본문만 돌려준다. 길이 한도로 끝나도 본문은 쓸 수 있다.
@@ -618,7 +649,7 @@ pub async fn collect(ep: &Endpoint, req: &ModelRequest) -> Result<(String, (u64,
         (s, u)
     };
     let (r, x) = tokio::join!(model::run(ep, req, tx), gather);
-    r.map(|_| x)
+    r.map(|_| (without_thought(&x.0).to_string(), x.1))
 }
 
 pub fn test_request(entry: &CatalogEntry, e: &Effort) -> ModelRequest {
@@ -633,5 +664,30 @@ pub fn test_request(entry: &CatalogEntry, e: &Effort) -> ModelRequest {
         sampling: entry.sampling.clone(),
         params: Map::clone(&e.params),
         purpose: Purpose::Test,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaked_thought_is_removed() {
+        assert_eq!(without_thought("초안\n</think>\n\n답\n둘째 줄"), "답\n둘째 줄");
+        for s in ["답", "", "본문의 `</think>` 는 글자", "```\n</think>\n```\n답", "생각만\n</think>\n"] {
+            assert_eq!(without_thought(s), s);
+        }
+    }
+
+    #[test]
+    fn request_survives_repeated_compaction() {
+        let ask = "세 파일을 읽어줘\n\n둘째 문단";
+        let once = format!("{SUMMARY_MARK}{REQUEST_MARK}{ask}{PROGRESS_MARK}하나 읽음{CONTINUE}");
+        assert_eq!(request_in(ask).as_deref(), Some(ask));
+        assert_eq!(request_in(&once).as_deref(), Some(ask));
+        // 0.2.1 까지의 형식: 원문이 맨 뒤에 있었다
+        assert_eq!(request_in(&format!("{SUMMARY_MARK}\n요약{REQUEST_MARK}{ask}")).as_deref(), Some(ask));
+        assert_eq!(request_in(&format!("{SUMMARY_MARK}\n요약만")), None);
+        assert!(once.trim_end().ends_with("final answer now."));
     }
 }

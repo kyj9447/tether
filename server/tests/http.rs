@@ -333,6 +333,7 @@ fn compaction_inside_a_long_tool_turn() {
     let (h, mut c, t) = begin(&fake, "responses");
     std::fs::write(h.proj().join("big.txt"), "가나다라마바사 아자차카타파하 0123456789\n".repeat(300)).unwrap();
     let mut d = openai_doc(fake.port, "responses", Some("gw-key"));
+    d["models"][0]["thinking"] = json!([{"id": "off", "params": {"reasoning_effort": "none"}}, {"id": "low"}]);
     d["profiles"][0]["settings"]["context_per_slot"] = json!(12000);
     d["profiles"][0]["max_output_tokens"] = json!(1000);
     d["profiles"][0]["compact_at"] = json!(9000);
@@ -346,8 +347,11 @@ fn compaction_inside_a_long_tool_turn() {
         let i = q.body["input"].as_array().unwrap();
         assert!(q.body.to_string().len() / 3 < 12000, "컨텍스트 한도를 넘는 요청: {}", q.body.to_string().len());
         if q.body["tools"].is_null() {
+            assert_eq!(q.body["reasoning_effort"], "none", "요약에 생각을 켬: {}", q.body);
             continue;
         }
+        let first = i[0].to_string();
+        assert!(!first.contains("요약본") || (first.find("이 요청의 원문은") < first.find("요약본") && first.contains("do not repeat it")), "{first}");
         assert!(i[0]["role"] == "user" && i.iter().any(|x| x.to_string().contains("이 요청의 원문은")), "요청 원문이 사라짐");
         for (k, x) in i.iter().enumerate() {
             if x["type"] == "function_call" {

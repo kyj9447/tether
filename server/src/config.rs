@@ -103,6 +103,8 @@ pub struct CatalogEntry {
     pub capabilities: Capabilities,
     pub default_effort: String,
     pub efforts: Vec<Effort>,
+    /// 생각을 끄는 요청 설정. 모델이 지원하면 프로파일의 허용 목록과 상관없이 내부 작업(요약)에 쓴다.
+    pub no_thinking: Option<Map<String, Value>>,
     pub sampling: Sampling,
     pub instructions: String,
 }
@@ -250,6 +252,7 @@ fn build(d: Doc) -> Config {
                     params: t.params.clone(),
                 })
                 .collect(),
+            no_thinking: m.and_then(|m| m.thinking.iter().find(|t| t.id == "off")).map(|t| t.params.clone()),
             sampling: p.sampling.clone(),
             instructions: p.instructions.clone(),
         });

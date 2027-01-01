@@ -610,7 +610,7 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
             let rev = i(&p, "revision")?;
             let d = app.store.config_at(rev)?.ok_or_else(|| RpcError::not_found("해당 revision 이 없습니다"))?;
             let doc = config::upgrade(serde_json::from_str(&d).map_err(|_| RpcError::internal("저장된 설정이 손상됐습니다"))?);
-            app.apply(opt_i(&p, "base_revision")?, doc, restart_now(&p)?, opt_b(&p, "force")? == Some(true), Some(format!("revision {rev} 으로 되돌림"))).await
+            app.apply(opt_i(&p, "base_revision")?, doc, restart_now(&p)?, opt_b(&p, "force")? == Some(true), Some(format!("버전 {rev} 설정 복원"))).await
         }
         "secret.delete" => {
             let n = s(&p, "name")?;

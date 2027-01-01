@@ -251,6 +251,6 @@ fun HistoryScreen() {
             Row2("버전 ${h.revision}", dateTime(h.createdAt) + (h.summary.ifBlank { null }?.let { "\n$it" } ?: ""), trailing = { if (h.revision == config?.revision) Badge("현재", MaterialTheme.colorScheme.primaryContainer) else TextButton({ target = h }, enabled = !act.busy) { Text("되돌리기") } })
         } }
     }
-    target?.let { h -> Confirm("버전 ${h.revision} 으로 되돌릴까요?", "그때의 설정으로 새 버전을 만듭니다. 기록은 지워지지 않습니다.", "되돌리기", { roll(h, false) }, { target = null }) { Toggle("필요하면 모델 재시작", restart, { restart = it }) } }
+    target?.let { h -> Confirm("버전 ${h.revision} 설정으로 되돌릴까요?", "그때의 설정으로 새 버전을 만듭니다. 기록은 지워지지 않습니다.", "되돌리기", { roll(h, false) }, { target = null }) { Toggle("필요하면 모델 재시작", restart, { restart = it }) } }
     busy?.let { h -> Confirm("진행 중인 작업이 있습니다", "재시작하면 진행 중인 작업이 중단됩니다.", "중단하고 되돌리기", { roll(h, true) }, { busy = null }, danger = true) }
 }

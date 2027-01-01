@@ -108,7 +108,9 @@ pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, source: &str, id: 
 
 async fn register(app: &Arc<App>, engine: &str, key: &str, f: &Fetched) -> anyhow::Result<()> {
     let ctx = context(f, hub::budget().await.0);
-    let levels = thinking(f);
+    // 이미지·영상 모델은 도구로만 쓰므로 thinking 이 없다
+    let media = crate::adapters::find(engine).is_some_and(|a| a.media);
+    let levels = if media { vec![] } else { thinking(f) };
     for _ in 0..5 {
         let cur = app.config();
         let mut doc = cur.doc.clone();
@@ -121,7 +123,6 @@ async fn register(app: &Arc<App>, engine: &str, key: &str, f: &Fetched) -> anyho
             }));
         }
         if !cur.cfg.profiles.iter().any(|c| c.model_id == key) {
-            let media = crate::adapters::find(engine).is_some_and(|a| a.media);
             let p = if media { media_profile(&cur.cfg, key, &f.name) } else { new_profile(&cur.cfg, key, &f.name, &levels, ctx) };
             if doc["default_profile_id"].is_null() && !media {
                 doc["default_profile_id"] = p["id"].clone();
