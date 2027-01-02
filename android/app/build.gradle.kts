@@ -15,8 +15,8 @@ android {
         applicationId = "dev.tether.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.2.6"
+        versionCode = 12
+        versionName = "0.2.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "RELEASE_BASE_URL", "\"${prop("tether.releaseBaseUrl")}\"")
         buildConfigField("String", "SERVER_VERSION", "\"${prop("tether.serverVersion")}\"")

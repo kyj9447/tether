@@ -83,6 +83,10 @@ pub fn name(id: &str) -> &'static str {
 pub fn dir(paths: &Paths, id: &str) -> PathBuf {
     paths.share().join("engines").join(id)
 }
+/// 이미지·영상 엔진과 함께 쓰는 도구를 두는 곳. 엔진을 바꿔도 남는다.
+pub fn tools(paths: &Paths) -> PathBuf {
+    dir(paths, "sdcpp").join("tools")
+}
 /// 설치된 버전과 종류
 pub fn installed(paths: &Paths, id: &str) -> Option<(String, String)> {
     let d = dir(paths, id);
@@ -212,6 +216,31 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     run_script(app, ctx, command(&app.paths, e, &args)).await?;
     atomic_write(&d.join("engine.json"), json!({"version": version, "variant": kind}).to_string().as_bytes(), 0o600)?;
     let _ = std::fs::remove_dir_all(d.join("download"));
+    Ok(())
+}
+
+/// 영상 변환에 쓰는 ffmpeg 을 받는다. imageio-ffmpeg 이 PyPI 에 올리는 정적 실행 파일이다.
+pub async fn ffmpeg(app: &App, ctx: &Ctx) -> anyhow::Result<()> {
+    if tools(&app.paths).join("ffmpeg").is_file() {
+        return Ok(());
+    }
+    ctx.step("ffmpeg 내려받기".into());
+    let http = hub::client()?;
+    let url = hub::env("TETHER_PYPI_URL").unwrap_or_else(|| "https://pypi.org".into());
+    let r = hub::json(&http, &format!("{url}/pypi/imageio-ffmpeg/json"), None).await?;
+    let f = r["urls"].as_array().into_iter().flatten().find(|f| f["filename"].as_str().is_some_and(|n| n.contains("manylinux") && n.ends_with("_x86_64.whl")));
+    let f = f.ok_or_else(|| anyhow::anyhow!("이 서버에 맞는 ffmpeg 이 없습니다"))?;
+    let to = dir(&app.paths, "sdcpp").join("download").join("ffmpeg.whl");
+    let file = hub::File {
+        url: f["url"].as_str().unwrap_or("").into(),
+        path: to.clone(),
+        size: f["size"].as_u64().unwrap_or(0),
+        sha256: Some(f["digests"]["sha256"].as_str().ok_or_else(|| anyhow::anyhow!("ffmpeg 의 해시가 없어 확인할 수 없습니다"))?.into()),
+    };
+    hub::download(&http, ctx, &[file], None).await?;
+    let e = find("sdcpp").map_err(|e| anyhow::anyhow!(e.message))?;
+    run_script(app, ctx, command(&app.paths, e, &["ffmpeg", to.to_str().unwrap_or("")])).await?;
+    let _ = std::fs::remove_file(to);
     Ok(())
 }
 

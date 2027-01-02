@@ -1,5 +1,5 @@
 //! 엔진 설치와 모델 내려받기처럼 오래 걸리는 작업. 접속과 무관하게 하나씩 차례로 진행하고,
-//! 데몬이 다시 시작되면 이어서 한다.
+//! 데몬이 다시 시작되면 이어서 한다. 시험 실행은 내려받기를 기다리지 않게 따로 줄을 선다.
 use crate::app::App;
 use crate::util::*;
 use serde_json::{json, Value};
@@ -20,11 +20,16 @@ struct Job {
 pub struct Jobs {
     path: std::path::PathBuf,
     list: Mutex<Vec<Job>>,
-    wake: Notify,
+    /// [설치, 시험 실행]
+    wake: [Notify; 2],
 }
 
 fn active(v: &Value) -> bool {
     matches!(v["state"].as_str(), Some("queued" | "running"))
+}
+
+fn trial(v: &Value) -> bool {
+    v["kind"] == "trial"
 }
 
 impl Jobs {
@@ -39,7 +44,7 @@ impl Jobs {
                 Job { v, cancel: CancellationToken::new() }
             })
             .collect();
-        Self { path, list: Mutex::new(list), wake: Notify::new() }
+        Self { path, list: Mutex::new(list), wake: [Notify::new(), Notify::new()] }
     }
     fn lock(&self) -> MutexGuard<'_, Vec<Job>> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
@@ -78,7 +83,7 @@ impl Jobs {
         }
         self.save(&l);
         drop(l);
-        self.wake.notify_one();
+        self.wake[usize::from(trial(&v))].notify_one();
         v
     }
     /// 진행 중이면 취소하고, 끝난 것이면 목록에서 지운다
@@ -118,7 +123,7 @@ impl Jobs {
         l.push(Job { v: v.clone(), cancel: CancellationToken::new() });
         self.save(&l);
         drop(l);
-        self.wake.notify_one();
+        self.wake[usize::from(trial(&v))].notify_one();
         Ok(v)
     }
     fn edit(&self, id: &str, save: bool, f: impl FnOnce(&mut Value)) -> Option<Value> {
@@ -190,12 +195,13 @@ impl Ctx {
     }
 }
 
-pub async fn run(app: Arc<App>) {
+/// 설치와 시험 실행이 각각 하나씩 돈다
+pub async fn run(app: Arc<App>, trials: bool) {
     loop {
-        let next = app.jobs.lock().iter().find(|j| j.v["state"] == "queued").map(|j| (j.v.clone(), j.cancel.clone()));
+        let next = app.jobs.lock().iter().find(|j| j.v["state"] == "queued" && trial(&j.v) == trials).map(|j| (j.v.clone(), j.cancel.clone()));
         let Some((v, cancel)) = next else {
             tokio::select! {
-                _ = app.jobs.wake.notified() => continue,
+                _ = app.jobs.wake[usize::from(trials)].notified() => continue,
                 _ = app.shutdown.cancelled() => return,
             }
         };
@@ -209,7 +215,22 @@ pub async fn run(app: Arc<App>) {
             let s = |k: &str| p[k].as_str().unwrap_or("");
             match v["kind"].as_str() {
                 Some("engine") => crate::engine::install(&app, &ctx, s("engine"), p["variant"].as_str()).await,
-                Some("model") => crate::models::install(&app, &ctx, s("engine"), p["source"].as_str().unwrap_or("huggingface"), s("id"), s("variant")).await,
+                Some("model") => crate::models::install(&app, &ctx, s("engine"), p["source"].as_str().unwrap_or("huggingface"), s("id"), s("variant"), p).await,
+                Some("lora") => crate::lora::install(&app, &ctx, s("id"), s("path")).await,
+                Some("trial") => {
+                    ctx.step("시험 실행 중".into());
+                    let say = |x: &str| match x.trim().strip_suffix(" 단계").and_then(|x| x.split_once('/')) {
+                        Some((a, b)) => ctx.progress(a.parse().unwrap_or(0), b.parse().unwrap_or(0)),
+                        None => ctx.step(x.trim().into()),
+                    };
+                    match crate::media::trial(&app, s("id"), &ctx.token(), &say).await {
+                        Ok(r) => {
+                            ctx.set(true, |v| v["result"] = r);
+                            Ok(())
+                        }
+                        Err(e) => Err(anyhow::Error::msg(e)),
+                    }
+                }
                 _ => anyhow::bail!("알 수 없는 작업입니다"),
             }
         };

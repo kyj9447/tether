@@ -1,4 +1,5 @@
 //! Tether 서버: 로컬 모델 코딩 에이전트. 밖에서는 SSH 로, 같은 계정에서는 소켓으로 접속한다.
+mod lora;
 mod adapters;
 mod agent;
 mod app;

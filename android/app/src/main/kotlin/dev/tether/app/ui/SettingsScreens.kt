@@ -169,7 +169,7 @@ fun PlanView(plan: Plan, doc: JsonObject?) {
 }
 
 private val POINTER_NAMES = mapOf("name" to "별명", "model" to "모델", "model_id" to "모델", "engine" to "백엔드", "order" to "순서", "hidden" to "목록에서 숨기기", "thinking" to "허용 thinking", "default_thinking" to "기본 thinking",
-    "sampling" to "샘플링", "instructions" to "지침", "label" to "표시 이름", "max_output_tokens" to "최대 출력", "compact_at" to "자동 압축 시점", "params" to "추가 인자", "settings" to "설정")
+    "sampling" to "샘플링", "instructions" to "지침", "label" to "표시 이름", "max_output_tokens" to "최대 출력", "compact_at" to "자동 압축 시점", "params" to "추가 인자", "settings" to "설정", "media" to "이미지·영상 모델")
 
 @Composable
 fun pointerLabel(p: String, doc: JsonObject?): String { val a by LocalProfile.current.session.adapters.collectAsStateWithLifecycle(); return pointerLabel(p, doc, a) }

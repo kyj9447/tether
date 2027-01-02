@@ -100,11 +100,13 @@ pub struct Agent {
     has_usage: bool,
     /// 실제 토큰 수 / 추정치
     ratio: f64,
+    /// 이 작업에서 모델이 본 영상
+    viewed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Agent {
     pub fn new(app: Arc<App>, thread: String, project: String, run: Running, entry: CatalogEntry, effort: Effort, backend: Backend) -> Self {
-        Self { app, thread, project, run, entry, effort, backend, used: (0, 0), has_usage: false, ratio: 1.0 }
+        Self { app, thread, project, run, entry, effort, backend, used: (0, 0), has_usage: false, ratio: 1.0, viewed: Default::default() }
     }
 
     pub async fn run(mut self) {
@@ -409,6 +411,13 @@ impl Agent {
         self.run.approved.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 
+    fn viewed(&self, p: &str) -> bool {
+        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).contains(p)
+    }
+    fn saw(&self, p: &str) {
+        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).insert(p.into());
+    }
+
     async fn tool(&self, root: &std::path::Path, c: Call) -> Step<()> {
         let item = new_id("it");
         let parsed: Option<Value> = if c.args.trim().is_empty() { Some(json!({})) } else { serde_json::from_str(&c.args).ok().filter(Value::is_object) };
@@ -427,6 +436,19 @@ impl Agent {
         };
         if parsed.is_none() {
             return finish(tools::ToolResult::fail("도구 인자가 올바른 JSON 객체가 아닙니다"), None);
+        }
+        // 작은 모델은 영상을 보지 않고 장면을 지어내므로, 몇 분을 쓰기 전에 한 장면을 먼저 보여 준다
+        if self.entry.capabilities.vision {
+            let look = crate::media::must_look(&self.app, &self.entry.id, root, &c.name, &args).filter(|p| !self.viewed(p));
+            if let Some(p) = &look {
+                if self.picture(p).await.is_ok() {
+                    self.saw(p);
+                    let say = "Not started yet. One frame of the source video is attached below. Write `scene` to match what it really shows, then call this tool again.";
+                    finish(tools::ToolResult::done(say.into(), false), None)?;
+                    self.app.store.push_history(&self.thread, &model::image(p))?;
+                    return Ok(());
+                }
+            }
         }
         // 정책은 실행 중에 바뀔 수 있으므로 매번 읽는다
         let (policy, extra, services) = self.app.store.project(&self.project)?.map(|p| (p.approval_policy, p.write_paths, p.user_services)).unwrap_or_default();
@@ -466,18 +488,19 @@ impl Agent {
         let mut seen = None;
         let mut r = match c.name.as_str() {
             "subagent" if self.run.parent.is_none() => self.subagent(&item, &args, cap).await,
-            "generate_image" | "edit_image" | "generate_video" => {
+            n if crate::media::task_of(n).is_some() => {
                 self.run.parked.store(true, Ordering::SeqCst);
-                let r = crate::media::run(&self.app, root, &c.name, &args, &self.run.cancel, &emit).await;
+                let r = crate::media::run(&self.app, &self.entry.id, root, &c.name, &args, &self.run.cancel, &emit).await;
                 self.run.parked.store(false, Ordering::SeqCst);
                 r.unwrap_or_else(tools::ToolResult::fail)
             }
             "view_image" if self.entry.capabilities.vision => match self.look(root, &args).await {
                 Ok(p) => {
                     let r = tools::ToolResult {
-                        files: vec![json!({"path": p, "kind": "image"})],
+                        files: vec![json!({"path": p, "kind": if crate::media::is_video(&p) { "video" } else { "image" }})],
                         ..tools::ToolResult::done("The image is attached below.".into(), false)
                     };
+                    self.saw(&p);
                     seen = Some(p);
                     r
                 }
@@ -523,7 +546,8 @@ impl Agent {
         let agents = c.cfg.catalog.iter().filter(|e| (shown(&e.id) || e.id == self.entry.id) && c.cfg.instance(&e.id).is_some_and(|b| !b.media()));
         tools::Extras {
             view: self.entry.capabilities.vision,
-            media: crate::media::available(&self.app),
+            media: crate::media::available(&self.app, &self.entry.id),
+            ffmpeg: crate::media::ffmpeg(&self.app).is_some(),
             agents: self.run.parent.is_none().then(|| agents.map(|e| (e.name.clone(), e.efforts.iter().map(|x| x.id.clone()).collect())).collect()),
         }
     }
@@ -537,13 +561,17 @@ impl Agent {
     /// 모델에 보낼 크기로 줄인 JPEG
     async fn picture(&self, path: &str) -> Result<String, String> {
         let _g = self.app.preview_lock.lock().await;
+        use base64::Engine;
+        if crate::media::is_video(path) {
+            let b = crate::media::frame(&self.app, path).await?;
+            return Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(b)));
+        }
         let (dir, p) = (self.app.paths.state.join("previews"), path.to_string());
         let r = tokio::task::spawn_blocking(move || {
             let v = crate::files::preview(&dir, &p, 1024).map_err(|e| e.message)?;
             std::fs::read(v["preview_path"].as_str().unwrap_or("")).map_err(|e| e.to_string())
         });
         let b = r.await.map_err(|_| "이미지를 읽을 수 없습니다".to_string())??;
-        use base64::Engine;
         Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(b)))
     }
     /// 대화 기록의 이미지 경로를 그림으로 바꾼다. 오래된 것과 볼 수 없는 것은 글로 둔다.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """엔진 설치와 모델 검색·내려받기 시험. 가짜 Hugging Face 와 llama.cpp 릴리스를 띄우고 제품 그대로의 데몬을 격리된 홈에서 돌린다.
 사용: test_models.py 실행파일"""
-import hashlib, http.server, io, json, os, shutil, socket, sqlite3, struct, subprocess, sys, tarfile, tempfile, threading, time, unittest
+import hashlib, http.server, io, json, os, shutil, socket, sqlite3, struct, subprocess, sys, tarfile, tempfile, threading, time, unittest, zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -60,6 +60,15 @@ class Web(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    @staticmethod
+    def asset(base, name, files):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            for n, t in files.items():
+                z.writestr(n, t)
+        b = Web.files.setdefault("/dl/" + name, b.getvalue())
+        return {"name": name, "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": f"{base}/dl/{name}"}
+
     def do_GET(self):
         W, u = Web, urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
@@ -80,6 +89,9 @@ class Web(http.server.BaseHTTPRequestHandler):
             W.files["/dl/install.sh"] = b
             return self.out(json.dumps({"assets": [{"name": "install.sh", "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/install.sh"}]}).encode())
         if u.path == "/api/models":
+            if q.get("filter") != "gguf":
+                hit = [r for r in SEED if q.get("search", "").lower() in r.lower() and (q.get("filter") != "lora" or "Lora" in r)]
+                return self.out(json.dumps([{"id": r, "pipeline_tag": "text-to-image", "tags": ["lora"] if "Lora" in r else [], "gated": False} for r in hit]).encode())
             m = {"id": REPO, "downloads": 5, "likes": 1, "pipeline_tag": "text-generation", "gated": False, "gguf": {"architecture": "llama", "chat_template": "{{tools}} enable_thinking"}}
             return self.out(json.dumps([m, {**m, "id": "acme/Embed", "pipeline_tag": "feature-extraction"}]).encode(), link=f'<{base}/api/models?cursor=zz%3D>; rel="next"')
         if u.path == "/ms/openapi/v1/models":
@@ -88,6 +100,17 @@ class Web(http.server.BaseHTTPRequestHandler):
         if u.path == "/ms/api/v1/models/acme/Only-MS-GGUF/repo/files":
             fs = [{"Path": n, "Size": len(b), "Sha256": hashlib.sha256(b).hexdigest(), "Type": "blob"} for n, b in MODEL.items()]
             return self.out(json.dumps({"Code": 200, "Data": {"Files": fs}}).encode())
+        if u.path == "/sd/releases/latest":
+            return self.out(b'{"tag_name": "master-1-abc"}')
+        if u.path == "/sd/releases/tags/master-1-abc":
+            return self.out(json.dumps({"assets": [W.asset(base, "sd-master-abc-bin-Linux-Ubuntu-24.04-x86_64.zip", {"sd-cli": SD})]}).encode())
+        if u.path == "/pypi/imageio-ffmpeg/json":
+            a = W.asset(base, "imageio_ffmpeg-9-py3-none-manylinux_2_28_x86_64.whl", {"imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9": "#!/bin/sh\necho ffmpeg test\n"})
+            return self.out(json.dumps({"urls": [{"filename": "x.tar.gz"}, {"filename": a["name"], "url": a["browser_download_url"], "size": a["size"], "digests": {"sha256": a["digest"][7:]}}]}).encode())
+        if u.path[12:] in SEED and u.path.startswith("/api/models/"):
+            return self.out(json.dumps({"sha": SHA, "gated": False, "cardData": {"instance_prompt": "in <ink> style"}, "siblings": [{"rfilename": n, "size": 4, "lfs": {"sha256": hashlib.sha256(b"seed").hexdigest()}} for n in SEED[u.path[12:]]]}).encode())
+        if f"/resolve/{SHA}/" in u.path and u.path.split("/resolve/")[0][1:] in SEED:
+            return self.out(b"seed")
         if u.path == "/api/models/" + REPO:
             sib = [{"rfilename": n, "size": len(b), "lfs": {"sha256": "0" * 64 if W.bad_hash else hashlib.sha256(b).hexdigest()}} for n, b in MODEL.items()]
             return self.out(json.dumps({"sha": SHA, "gated": False, "cardData": {"license": "mit"}, "siblings": sib, "gguf": {"chat_template": "{{tools}} enable_thinking", "context_length": 16384}}).encode())
@@ -117,6 +140,19 @@ class Web(http.server.BaseHTTPRequestHandler):
 
 
 MODEL = {"Tiny-Q4_K_M.gguf": gguf(3_000_000), "Tiny-Q8_0-00001-of-00002.gguf": gguf(10_000), "Tiny-Q8_0-00002-of-00002.gguf": os.urandom(9000), "mmproj-F16.gguf": b"x", "README.md": b"x"}
+
+# 진짜 sd-cli 대신 인자를 기록하고 4x4 그림을 남긴다
+SD = """#!/usr/bin/env python3
+import os, struct, sys, zlib
+a = sys.argv[1:]
+if a[0] == "--list-devices": sys.exit()
+d = a[a.index("--lora-model-dir") + 1] if "--lora-model-dir" in a else None
+open(os.environ["HOME"] + "/sd-args", "w").write(repr((a, {f: os.path.realpath(d + "/" + f) for f in os.listdir(d)} if d else {})))
+c = lambda t, b: struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b))
+open(a[a.index("-o") + 1], "wb").write(b"\\x89PNG\\r\\n\\x1a\\n" + c(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)) + c(b"IDAT", zlib.compress(b"\\0" * 52)) + c(b"IEND", b""))
+"""
+SEED = {"acme/My-SDXL": ["my xl.safetensors", "vae/diffusion_pytorch_model.safetensors"], "acme/Vae": ["v/new.safetensors"], "acme/Style-Lora": ["style.safetensors"],
+        "madebyollin/sdxl-vae-fp16-fix": ["sdxl_vae.safetensors"], "Comfy-Org/SeedVR2": ["diffusion_models/seedvr2_3b_int8_convrot.safetensors", "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors", "vae/seedvr2_ema_vae_fp16.safetensors"]}
 
 
 class T(unittest.TestCase):
@@ -271,6 +307,99 @@ class T(unittest.TestCase):
         self.rpc("model.remove", key="tiny-s")
         self.rpc("engine.remove", id="strata")
         self.assertFalse((self.home / "t 공백/share/engines/strata").exists())
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x86_64 전용 백엔드")
+    def test_media(self):
+        # 이미지·영상 모델은 하는 일로 찾고, 영상 모델을 받으면 ffmpeg 도 함께 온다
+        b = f"http://127.0.0.1:{self.web.server_port}"
+        self.env.update(TETHER_SD_API=b + "/sd", TETHER_PYPI_URL=b)
+        e = self.engine("sdcpp")
+        if not e["supported"]:
+            self.skipTest(e["reason"])
+        j = self.job(self.rpc("engine.install", id="sdcpp", variant="cpu")["job"]["id"], "done", "failed")
+        self.assertEqual(j["state"], "done", j)
+        tool = self.home / "t 공백/share/engines/sdcpp/tools/ffmpeg"
+        self.assertFalse(tool.exists())
+        r = self.rpc("model.search", engine="sdcpp", query="영상 업스케일")["items"]
+        self.assertEqual([(m["id"], m["summary"]) for m in r], [("Comfy-Org/SeedVR2", "추천 · 이미지 업스케일, 영상 업스케일")])
+        j = self.job(self.rpc("model.install", engine="sdcpp", id="Comfy-Org/SeedVR2", variant="3B")["job"]["id"], "done", "failed")
+        self.assertEqual(j["state"], "done", j)
+        self.assertTrue(os.access(tool, os.X_OK))
+        d = self.rpc("config.get")["document"]
+        m, p = d["models"][0], d["profiles"][0]
+        self.assertEqual((m["model"], m["thinking"], d["default_profile_id"]), ("Comfy-Org/SeedVR2", [], None))
+        self.assertTrue((Path(m["settings"]["model_dir"]) / "vae/seedvr2_ema_vae_fp16.safetensors").is_file())
+        a = next(a for a in self.rpc("adapter.list")["adapters"] if a["id"] == "sdcpp")
+        self.assertEqual([t["id"] for t in a["tasks"] if m["model"] in t["models"]], ["upscale", "video_upscale"])
+        shown = [f["key"] for f in a["fields"] if f["type"] != "fixed" and (not f["models"] or m["model"] in f["models"])]
+        self.assertEqual(shown, ["device", "scale", "window", "timeout_s"])
+        self.rpc("model.remove", key=m["id"])
+        self.rpc("engine.remove", id="sdcpp")
+        self.assertFalse(tool.exists())
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x86_64 전용 백엔드")
+    def test_custom_media(self):
+        b = f"http://127.0.0.1:{self.web.server_port}"
+        self.env.update(TETHER_SD_API=b + "/sd", TETHER_PYPI_URL=b)
+        if not self.engine("sdcpp")["supported"]:
+            self.skipTest("지원하지 않음")
+        self.rpc("engine.install", id="sdcpp", variant="cpu")
+        get = lambda **p: self.job(self.rpc("model.install", engine="sdcpp", id="acme/My-SDXL", variant="my xl.safetensors", **p)["job"]["id"], "done", "failed")
+        self.assertEqual([m["id"] for m in self.rpc("model.search", engine="sdcpp", query="my-sdxl")["items"]], ["acme/My-SDXL"])
+        f = self.rpc("model.files", engine="sdcpp", source="huggingface", id="acme/My-SDXL")
+        self.assertEqual(([v["id"] for v in f["variants"]], f["family"], [(p["role"], p["optional"]) for p in f["parts"]]), (["my xl.safetensors"], "sdxl", [("vae", True)]))
+        self.assertIn("flux1", [x["id"] for x in f["families"]])
+        for bad in [dict(family="nope"), dict(family="sdxl", parts={"vae": {"id": "acme/Vae", "path": "../x.safetensors"}}), dict(family="sdxl", parts={"llm": None}),
+                    dict(family="flux1", parts={"vae": None}), dict(family="sdxl", parts={"vae": {"id": "acme/Vae", "path": "run.sh"}}), {}]:
+            self.rpc("model.install", ok=False, engine="sdcpp", id="acme/My-SDXL", variant="my xl.safetensors", **bad)
+        j = get(family="sdxl", parts={"vae": {"id": "acme/Vae", "path": "v/new.safetensors"}})
+        self.assertEqual(j["state"], "done", j)
+        d = self.rpc("config.get")
+        doc, rev = d["document"], d["revision"]
+        m, p = doc["models"][0], doc["profiles"][0]
+        self.assertEqual((m["id"], m["model"], m["name"]), ("my-xl", "sdxl", "my xl"))
+        root = Path(m["settings"]["model_dir"])
+        self.assertTrue((root / "parts/vae/new.safetensors").is_file() and not (root / "sdxl_vae.safetensors").exists())
+        # LoRA 를 받아 프로파일에 더하고 시험한다
+        self.assertEqual([x["id"] for x in self.rpc("model.search", engine="sdcpp", kind="lora", query="style")["items"]], ["acme/Style-Lora"])
+        self.rpc("lora.install", ok=False, id="acme/Style-Lora", path="../x.safetensors")
+        j = self.job(self.rpc("lora.install", id="acme/Style-Lora", path="style.safetensors")["job"]["id"], "done", "failed")
+        self.assertEqual(j["state"], "done", j)
+        lora = self.rpc("lora.list")["items"][0]
+        p["settings"]["loras"] = [{"id": lora["id"], "strength": 9}]
+        self.rpc("config.apply", ok=False, base_revision=rev, document=doc, restart="next_start")
+        p["settings"]["loras"][0]["strength"] = 0.7
+        p["settings"]["prefix"] = "soft light,"
+        self.rpc("config.apply", base_revision=rev, document=doc, restart="next_start")
+        try_ = lambda: self.job(self.rpc("media.trial", id=p["id"])["job"]["id"], "done", "failed")
+        j = try_()
+        self.assertEqual(j["state"], "done", j)
+        self.assertTrue(Path(j["result"]["image"]).is_file())
+        a, loras = eval((Path(self.env["HOME"]) / "sd-args").read_text())
+        self.assertTrue(a[-1].startswith("in ink style, soft light, ") and a[-1].endswith("<lora:l0:0.7>") and a[a.index("--vae") + 1] == str(root / "parts/vae/new.safetensors"))
+        self.assertTrue(loras["l0.safetensors"].endswith("style.safetensors"))
+        # 내려받는 중에도 시험 실행은 기다리지 않는다
+        self.job(self.rpc("engine.install", id="llama_cpp", variant="cpu")["job"]["id"], "done")
+        Web.slow = 0.15
+        big = self.get()
+        while self.job(big, "running")["done"] == 0:
+            time.sleep(0.05)
+        self.assertEqual(try_()["state"], "done")
+        self.assertEqual(self.job(big, "running", "done")["state"], "running")
+        self.rpc("job.cancel", id=big)
+        self.job(big, "cancelled")
+        Web.slow = 0
+        # 구성만 바꿔 다시 받으면 프로파일은 그대로다
+        self.assertEqual(get(parts={"vae": None})["state"], "done")
+        self.assertEqual(list((root / "parts/vae").iterdir()), [])
+        self.assertEqual(get()["state"], "done")  # 구성을 적지 않으면 전에 고른 대로
+        self.assertEqual(self.rpc("model.files", engine="sdcpp", source="huggingface", id="acme/My-SDXL")["variants"][0]["parts"], {"vae": None})
+        self.assertEqual(get(parts={})["state"], "done")
+        self.assertTrue((root / "sdxl_vae.safetensors").is_file() and not (root / "parts/vae").exists())
+        self.assertEqual(len(self.rpc("config.get")["document"]["profiles"]), 1)
+        self.rpc("lora.remove", id=lora["id"])
+        self.assertEqual(self.rpc("config.get")["document"]["profiles"][0]["settings"]["loras"], [])
+        self.assertEqual(try_()["state"], "done")
 
     def test_other_source_reuses_the_same_files(self):
         self.job(self.rpc("engine.install", id="llama_cpp", variant="cpu")["job"]["id"], "done")

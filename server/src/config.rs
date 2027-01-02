@@ -66,6 +66,9 @@ pub struct Profile {
     pub sampling: Sampling,
     #[serde(default)]
     pub instructions: String,
+    /// 이미지·영상 작업마다 쓸 프로파일. 없으면 자동, off 면 쓰지 않는다.
+    #[serde(default)]
+    pub media: std::collections::BTreeMap<String, String>,
 }
 
 /// 해석한 설정. backends 와 catalog 는 모델과 프로파일에서 계산한 실행용 값이다.
@@ -455,6 +458,7 @@ fn check_backend(c: &Config, b: &Backend, env: &Env, is: &mut Issues, ports: &mu
             "int" => v.is_i64(),
             "float" => v.is_number(),
             "bool" => v.is_boolean(),
+            "loras" => crate::lora::check(v),
             "string_list" => v.as_array().is_some_and(|x| x.iter().all(|y| y.as_str().is_some_and(|z| !z.contains('\0')))),
             "string_map" => {
                 v.as_object().is_some_and(|x| x.iter().all(|(k, y)| !k.is_empty() && !k.contains(['=', '\0']) && y.as_str().is_some_and(|z| !z.contains('\0'))))
@@ -615,6 +619,17 @@ pub fn validate(c: &Config, env: &Env) -> Issues {
         };
         if adapters::find(&m.engine).is_some_and(|a| a.media) {
             continue; // 대화 설정이 없다
+        }
+        for (k, v) in &e.media {
+            let at = format!("{p}/media/{}", ptr_escape(k));
+            let Some(t) = crate::media::TASKS.iter().find(|t| t.id == k) else {
+                is.err(at, "unknown_task", "없는 작업입니다");
+                continue;
+            };
+            let to = c.catalog.iter().find(|x| x.id == *v).and_then(|x| crate::media::find(&x.model));
+            if v != "off" && !to.is_some_and(|m| m.tasks.contains(&t.id)) {
+                is.err(at, "dangling_ref", format!("{} 에 쓸 수 없는 프로파일입니다", t.label));
+            }
         }
         if e.thinking.is_empty() {
             is.err(format!("{p}/thinking"), "required", "허용할 thinking 을 하나 이상 고르세요");

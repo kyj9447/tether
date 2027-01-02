@@ -71,7 +71,7 @@ tether cli --via "ssh HOST .local/share/tether/current/tether bridge" status
 | `model.rs` `http_model.rs` `mock.rs` | Responses / Chat Completions / 시험용 가짜 모델 |
 | `engine.rs` `../engines/*.sh` | 엔진 목록, 설치·삭제 스크립트, 실행 인자 |
 | `hub.rs` `models.rs` `blobs.rs` `jobs.rs` | 배포처 검색과 내려받기, 모델 등록·삭제, 같은 파일 재사용, 설치 작업 큐 |
-| `media.rs` | 이미지·영상 생성 |
+| `media.rs` `lora.rs` | 이미지·영상 생성과 시험 실행, 모델 계열, LoRA |
 | `monitor.rs` `sys.rs` | 메모리·CPU·GPU·NPU 사용량, 호스트 사양 |
 | `backend.rs` `proc.rs` | 관리형 엔진, 프로세스 트리 종료 |
 | `config.rs` `adapters.rs` `gguf.rs` | 설정 검사·차이·메모리 추정, 어댑터 설명 |

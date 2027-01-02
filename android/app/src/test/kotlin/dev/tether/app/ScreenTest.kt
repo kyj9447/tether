@@ -195,7 +195,17 @@ class SettingsScreenTest : ScreenBase() {
         assertEquals("""{"model_path":"/data/models/qwen.gguf"}""", dev.tether.core.model.ConfigDoc.model(app.active.value!!.draft.state.value!!.document, "llama")!!["settings"].toString())
         rule.onNodeWithText("32768").performScrollTo().performTextReplacement("10"); wait("512 이상이어야 합니다")
     }
-    @Test fun `이미지 프로파일에는 대화 설정이 없다`() { show(seeded(), true, Screen.Settings, Screen.Profile("flux")); wait("생성 단계"); rule.onAllNodesWithText("허용 thinking").assertCountEquals(0); rule.onAllNodesWithText("응답 시험").assertCountEquals(0); shot("25-media-profile-dark") }
+    @Test fun `이미지 프로파일에는 대화 설정이 없다`() { show(seeded(), true, Screen.Settings, Screen.Profile("flux")); wait("생성 단계"); rule.onNodeWithText("이미지 생성, 이미지 수정").assertExists(); rule.onAllNodesWithText("기본 배율").assertCountEquals(0); rule.onAllNodesWithText("허용 thinking").assertCountEquals(0); rule.onAllNodesWithText("응답 시험").assertCountEquals(0); shot("25-media-profile-dark") }
+    @Test fun `대화 프로파일에서 이미지와 영상 모델을 고른다`() {
+        val app = seeded(); show(app, true, Screen.Settings, Screen.Profile("qwen")); wait("이미지·영상 모델")
+        fun media() = dev.tether.core.model.ConfigDoc.profile(app.active.value!!.draft.state.value!!.document, "qwen")!!["media"].toString()
+        rule.onNodeWithText("모델 없음: 영상 생성").performScrollTo(); shot("28-profile-media-dark")
+        rule.onAllNodesWithText("자동 (FLUX.2 klein 4B)").onFirst().performScrollTo().performClick(); rule.onAllNodesWithText("FLUX.2 klein 4B").onLast().performClick()
+        assertEquals("""{"image":"flux"}""", media())
+        rule.onNodeWithText("자동 (FLUX.2 klein 4B)").performScrollTo().performClick(); rule.onNodeWithText("사용 안 함").performClick()
+        assertEquals("""{"image":"flux","edit":"off"}""", media())
+        app.active.value!!.draft.edit { dev.tether.core.model.ConfigDoc.removeProfile(it, "flux") }; assertEquals("""{"edit":"off"}""", media())
+    }
     @Test fun `연결이 없어도 프로파일을 본다`() { show(seeded(), true, Screen.Settings, Screen.Profiles); wait("빠른 답변"); shot("27-profiles-offline-dark") }
     @Test fun `맞는 백엔드를 먼저, 못 쓰는 것은 이유를 보인다`() {
         val server = FakeServer(); val app = seeded(server); show(app, false, Screen.Home, Screen.AddBackend); app.onForeground(); wait("설치됨, 관리하기"); wait("workstation")
@@ -218,6 +228,21 @@ class SettingsScreenTest : ScreenBase() {
         rule.onNodeWithText("Q4_K_M").performScrollTo().performClick(); rule.onNodeWithText("설치 (", substring = true).performScrollTo().performClick()
         wait("Tiny-GGUF 내려받기"); shot("44-backend-job-light")
         assertEquals(json("""{"engine":"llama_cpp","source":"modelscope","id":"acme/Tiny-GGUF","variant":"q4"}"""), server.calls.last { it.first == "model.install" }.second)
+    }
+    @Test fun `이미지 모델의 계열과 부품을 고른다`() {
+        val server = FakeServer().apply { media = true }; val app = seeded(server); show(app, false, Screen.Home, Screen.Settings, Screen.FindModel("sdcpp")); app.onForeground()
+        wait("SDXL 계열"); rule.onNodeWithText("My-XL").performClick(); wait("함께 쓰는 파일"); shot("50-media-setup-light")
+        rule.onNodeWithText("sdxl_vae.safetensors", substring = true).performScrollTo().performClick(); rule.onNodeWithText("모델에 든 것 쓰기").performClick(); wait("모델에 든 것")
+        rule.onNodeWithText("my-xl").performScrollTo().performClick(); rule.onNodeWithText("설치 (", substring = true).performScrollTo().performClick()
+        rule.waitUntil(5_000) { server.calls.any { it.first == "model.install" } }
+        assertEquals(json("""{"engine":"sdcpp","source":"huggingface","id":"acme/My-XL","variant":"my-xl.safetensors","family":"sdxl","parts":{"vae":null}}"""), server.calls.last { it.first == "model.install" }.second)
+    }
+    @Test fun `LoRA 를 더하고 시험 실행한다`() {
+        val server = FakeServer().apply { media = true }; val app = seeded(server); show(app, false, Screen.Home, Screen.Settings, Screen.Profile("flux")); app.onForeground()
+        wait("성공, 8.2초"); wait("pixel-art-xl"); rule.onNodeWithText("시험 실행").performScrollTo().performClick()
+        rule.waitUntil(5_000) { server.calls.any { it.first == "media.trial" && it.second["id"].toString() == "\"flux\"" } }; wait("차례를 기다리는 중")
+        rule.onNodeWithText("pixel-art-xl").performScrollTo().performClick(); wait("강도 (-2 ~ 2)"); rule.onNodeWithText("0.8").performScrollTo().performTextReplacement("0.5"); shot("51-lora-light")
+        assertEquals("""[{"id":"lora_1","strength":0.5}]""", dev.tether.core.model.ConfigDoc.profile(app.active.value!!.draft.state.value!!.document, "flux")!!.let { (it["settings"] as kotlinx.serialization.json.JsonObject)["loras"] }.toString())
     }
     @Test fun `상태 모니터`() {
         val server = FakeServer(); val app = seeded(server); show(app, false, Screen.Home, Screen.Monitor); app.onForeground(); wait("Tether 합계")

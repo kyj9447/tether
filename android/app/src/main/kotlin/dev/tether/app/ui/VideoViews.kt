@@ -39,7 +39,7 @@ fun VideoScreen(path: String) {
             file = active.images.original(path, FilePreview("${e.modifiedAt}", 0, 0, originalSize = total)) { done = it }.getOrThrow()
         } catch (e: CancellationException) { throw e } catch (e: Exception) { error = describe(e) }
     }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/webm")) { uri ->
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(if (path.endsWith(".webm", true)) "video/webm" else "video/mp4")) { uri ->
         val f = file
         if (uri != null && f != null) scope.launch { try { withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } } } } catch (e: Exception) { error = "저장하지 못했습니다: ${e.message}" } }
     }

@@ -66,6 +66,7 @@ private fun NumberField(label: String, value: JsonElement?, modifier: Modifier =
 fun ProfileScreen(id: String) {
     val nav = LocalNav.current; val active = LocalProfile.current; val session = active.session; val doc = currentDoc(active)
     val adapters by session.adapters.collectAsStateWithLifecycle(); val conn by session.conn.collectAsStateWithLifecycle(); val online = conn is ConnState.Online
+    val draft by active.draft.state.collectAsStateWithLifecycle()
     val p = doc?.let { ConfigDoc.profile(it, id) }; val m = p?.let { ConfigDoc.modelOf(doc, it) }
     if (p == null || m == null) { Page("프로파일") { Hint("삭제된 프로파일") }; return }
     val adapter = adapters.firstOrNull { it.id == m.str("engine") }; val media = adapter?.media == true
@@ -79,12 +80,14 @@ fun ProfileScreen(id: String) {
     Page(p.str("name")?.ifBlank { null } ?: "프로파일", bottom = { DraftBar() }, actions = { if (ConfigDoc.profilesOf(doc, m.str("id")!!).size > 1) IconBtn({ remove = true }) { Icon(Ico.Delete, "프로파일 삭제") } }) {
         ConnBanner(active)
         Hint("${m.str("name")}, ${adapter?.name ?: m.str("engine").orEmpty()}")
-        if (!media) RunPanel(id, p, m)
+        if (!media) RunPanel(id, p, m) else adapter?.tasks.orEmpty().filter { m.str("model") in it.models }.takeIf { it.isNotEmpty() }?.let { t -> Pair2("하는 일", t.joinToString(", ") { it.label }) }
+        val applied by session.config.collectAsStateWithLifecycle()
+        if (media) { if (applied?.document?.let { ConfigDoc.profile(it, id) } == null) Hint("적용 후 사용 가능") else TrialPanel(id, draft != null) }
         Field("별명", p.str("name").orEmpty(), { set("name", JsonPrimitive(it)) }, error = err("name"))
         if (!media) Toggle("기본 프로파일", doc.str("default_profile_id") == id, { if (it) active.draft.edit { d -> ConfigDoc.setDefault(d, id) } })
 
         val own = p.obj("settings"); val merged = ConfigDoc.settings(doc, p)
-        @Composable fun fields(a: Adapter, show: (AdapterField) -> Boolean) = a.fields.filter { it.type != "fixed" && show(it) }.groupBy { it.group.orEmpty() }.forEach { (g, list) ->
+        @Composable fun fields(a: Adapter, show: (AdapterField) -> Boolean) = a.fields.filter { it.type != "fixed" && (it.models.isEmpty() || m.str("model") in it.models) && show(it) }.groupBy { it.group.orEmpty() }.forEach { (g, list) ->
             if (g.isNotBlank()) Label(g)
             list.forEach { f -> key(f.key) { AdapterFieldView(f, own, merged,
                 AdapterForm.check(f, merged) ?: (AdapterForm.issuesAt(issues, "$at/settings/${f.key}") + AdapterForm.issuesAt(issues, "$under/settings/${f.key}")).firstOrNull()?.message,
@@ -112,6 +115,7 @@ fun ProfileScreen(id: String) {
                 } }
                 if (allowed.size > 1) Choice("기본 thinking", levels.filter { it.str("id") in allowed }.map { it.str("id")!! to (it.str("label") ?: it.str("id")!!) }, p.str("default_thinking"), { set("default_thinking", JsonPrimitive(it)) }, error = err("default_thinking"))
             }
+            MediaPicks(id, p, doc, adapters.firstOrNull { it.tasks.isNotEmpty() })
             check.value?.plan?.memory?.firstOrNull { it.profileId == id }?.estimatedBytes?.let { Hint("예상 메모리 약 ${bytes(it)}") }
         }
         SoftButton(if (more) "고급 설정 접기" else "고급 설정", { more = !more }, Modifier.fillMaxWidth(), if (more) Ico.Up else Ico.Down)
@@ -182,8 +186,26 @@ private fun RunPanel(id: String, p: JsonObject, m: JsonObject) {
 }
 
 /** 서버가 알려 준 설명으로 그리는 입력칸. 값은 [merged] 에서 읽고 바꾼 것만 [own] 에 쓴다. */
+/** 대화에서 이미지·영상 작업마다 쓸 모델. */
+@Composable
+private fun MediaPicks(id: String, p: JsonObject, doc: JsonObject, a: Adapter?) {
+    if (a == null) return
+    val nav = LocalNav.current; val active = LocalProfile.current; val pins = p.obj("media")
+    val (ready, none) = a.tasks.map { it to ConfigDoc.mediaProfiles(doc, it) }.partition { it.second.isNotEmpty() }
+    Label("이미지·영상 모델")
+    ready.forEach { (t, list) -> key(t.id) {
+        val first = list.first().str("name").orEmpty()
+        Choice(t.label, listOf("" to "자동 ($first)") + list.map { it.str("id")!! to (it.str("name") ?: it.str("id")!!) } + ("off" to "사용 안 함"), pins.str(t.id) ?: "", { to -> active.draft.edit { d -> ConfigDoc.pinMedia(d, id, t.id, to.ifEmpty { null }) } })
+    } }
+    if (none.isNotEmpty()) {
+        Hint("모델 없음: ${none.joinToString(", ") { it.first.label }}")
+        SoftButton("이미지·영상 모델 설치", { nav.go(Screen.Backend(a.id)) }, Modifier.fillMaxWidth(), Ico.Add)
+    }
+}
+
 @Composable
 private fun AdapterFieldView(f: AdapterField, own: JsonObject, merged: JsonObject, error: String?, note: String?, onChange: (JsonObject) -> Unit) {
+    if (f.type == "loras") { LoraField(merged[f.key] as? JsonArray ?: JsonArray(emptyList()), error) { onChange(own.with(f.key, it)) }; return }
     val v = AdapterForm.read(f, merged)
     val label = (f.label.ifBlank { f.key }) + if (f.required) " *" else ""
     val help = listOfNotNull(f.help?.ifBlank { null }, note, "재시작 필요".takeIf { f.apply == "restart" }).joinToString(", ").ifEmpty { null }

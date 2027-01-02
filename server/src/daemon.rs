@@ -44,7 +44,8 @@ pub async fn run() -> anyhow::Result<()> {
         crate::engine::reap(&app.paths, "halogen", &crate::engine::container(&app.paths, &b.id)).await;
     }
     tokio::spawn(app.clone().housekeeping());
-    tokio::spawn(crate::jobs::run(app.clone()));
+    tokio::spawn(crate::jobs::run(app.clone(), false));
+    tokio::spawn(crate::jobs::run(app.clone(), true));
     tokio::spawn(crate::update::run(app.clone()));
 
     use tokio::signal::unix::{signal, SignalKind};

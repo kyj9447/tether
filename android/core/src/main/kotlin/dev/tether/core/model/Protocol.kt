@@ -32,9 +32,11 @@ val TetherJson: Json = Json {
 @Serializable data class AdapterField(
     val key: String, val label: String = "", val help: String? = null, val type: String, val required: Boolean = false,
     val default: JsonElement? = null, val options: List<FieldOption>? = null, val min: Double? = null, val max: Double? = null,
-    val apply: String = "immediate", val group: String? = null,
+    val apply: String = "immediate", val group: String? = null, /** 이 모델들에만 있는 항목. 비어 있으면 모두 */ val models: List<String> = emptyList(),
 )
-@Serializable data class Adapter(val id: String, val name: String = "", val managed: Boolean = false, val media: Boolean = false, val description: String = "", val fields: List<AdapterField> = emptyList())
+/** 이미지·영상 작업과 그 일을 할 수 있는 모델 */
+@Serializable data class MediaTask(val id: String, val label: String = "", val models: List<String> = emptyList())
+@Serializable data class Adapter(val id: String, val name: String = "", val managed: Boolean = false, val media: Boolean = false, val description: String = "", val fields: List<AdapterField> = emptyList(), val tasks: List<MediaTask> = emptyList())
 
 @Serializable data class ConfigSnapshot(val revision: Long, val document: JsonObject, val pendingRestart: List<String> = emptyList())
 @Serializable data class Issue(val path: String = "", val severity: String = "error", val code: String = "", val message: String = "") {
@@ -90,18 +92,25 @@ val TetherJson: Json = Json {
     val outdated get() = installed != null && latest != null && installed.version != latest
 }
 
-@Serializable data class FoundModel(val id: String, val name: String = "", val author: String = "", val downloads: Long? = null, val likes: Long? = null, val gated: Boolean = false, val official: Boolean = false, val tools: Boolean? = null,
+@Serializable data class FoundModel(/** 이미지·영상 모델이 하는 일 */ val summary: String? = null, val id: String, val name: String = "", val author: String = "", val downloads: Long? = null, val likes: Long? = null, val gated: Boolean = false, val official: Boolean = false, val tools: Boolean? = null,
     val source: String = "huggingface", /** 매개변수의 수 */ val params: Long? = null, val fit: String? = null)
 @Serializable data class ModelPage(val items: List<FoundModel> = emptyList(), val nextCursor: String? = null, val warnings: List<String> = emptyList())
 /** [fit]: ok 바로 실행 가능, busy 지금은 메모리 부족, no 이 서버에서는 불가 */
-@Serializable data class ModelVariant(val id: String, val label: String = "", val bytes: Long = 0, val fit: String = "ok", val installed: Boolean = false, val recommended: Boolean = false)
-@Serializable data class ModelFiles(val id: String, val url: String? = null, val license: String? = null, val gated: Boolean = false, val context: Int? = null, val tools: Boolean? = null, val variants: List<ModelVariant> = emptyList(), val hidden: Int = 0)
+@Serializable data class ModelVariant(val id: String, val label: String = "", val bytes: Long = 0, val fit: String = "ok", val installed: Boolean = false, val recommended: Boolean = false, /** 설치할 때 바꾼 부품 */ val parts: JsonObject? = null)
+/** 이미지·영상 모델의 실행 방법이 같은 묶음. */
+@Serializable data class MediaFamily(val id: String, val name: String = "", val summary: String = "")
+/** 본체와 함께 쓰는 파일. [optional] 이면 본체에 든 것을 쓸 수 있다. */
+@Serializable data class MediaPart(val role: String, val label: String = "", val id: String = "", val path: String = "", val bytes: Long = 0, val optional: Boolean = false)
+@Serializable data class LoraFile(val id: String, val name: String = "", val repo: String = "", val file: String = "", val bytes: Long = 0, val family: String? = null, /** 지시 앞에 자동으로 붙는 말 */ val trigger: String = "")
+@Serializable data class Loras(val items: List<LoraFile> = emptyList())
+@Serializable data class ModelFiles(val id: String, val summary: String? = null, val url: String? = null, val license: String? = null, val gated: Boolean = false, val context: Int? = null, val tools: Boolean? = null, val variants: List<ModelVariant> = emptyList(), val hidden: Int = 0,
+    val family: String? = null, val families: List<MediaFamily> = emptyList(), val parts: List<MediaPart> = emptyList())
 @Serializable data class InstalledModel(val key: String, val engine: String = "", val id: String = "", val variant: String = "", val name: String = "", val bytes: Long = 0, val ready: Boolean = false, val source: String = "huggingface", val profiles: List<String> = emptyList())
 
 /** 서버에서 도는 설치·내려받기. 연결이 끊겨도 계속된다. */
 @Serializable data class ServerJob(
     val id: String, val kind: String = "", val title: String = "", val params: JsonObject = JsonObject(emptyMap()), val state: String = "queued", val step: String = "",
-    val done: Long = 0, val total: Long = 0, val error: String? = null, val log: List<String> = emptyList(), val createdAt: Long = 0,
+    val done: Long = 0, val total: Long = 0, val error: String? = null, val log: List<String> = emptyList(), val createdAt: Long = 0, /** 시험 실행의 결과 */ val result: JsonObject? = null,
 ) {
     val active get() = state == "queued" || state == "running"
 }

@@ -34,7 +34,7 @@ const val CONFIG = """{"revision":7,"pending_restart":[],"document":{"schema":2,
   {"id":"quick","model_id":"llama","name":"빠른 답변","order":1,"hidden":false,"settings":{"context_per_slot":32768,"device":"cpu"},"thinking":["off"],"default_thinking":"off","max_output_tokens":4096,"compact_at":24576,"sampling":{},"instructions":""},
   {"id":"lfm","model_id":"lfm","name":"LFM2.5-8B Q4_K_M","order":2,"hidden":false,"settings":{},"thinking":["default"],"default_thinking":"default","max_output_tokens":8192,"compact_at":24576,"sampling":{},"instructions":""},
   {"id":"flux","model_id":"flux","name":"FLUX.2 klein 4B","order":3,"hidden":false,"settings":{}}]}}"""
-const val ADAPTERS = """[{"id":"snowllm","name":"SnowLLM","managed":true,"description":"","fields":[]},{"id":"sdcpp","name":"stable-diffusion.cpp","managed":true,"media":true,"description":"","fields":[{"key":"steps","label":"생성 단계","help":"0 이면 모델의 권장값","type":"int","required":false,"default":0,"options":null,"min":0,"max":100,"apply":"immediate","group":"생성"}]},
+const val ADAPTERS = """[{"id":"snowllm","name":"SnowLLM","managed":true,"description":"","fields":[]},{"id":"sdcpp","name":"stable-diffusion.cpp","managed":true,"media":true,"description":"","fields":[{"key":"loras","label":"LoRA","help":"","type":"loras","required":false,"default":[],"options":null,"min":null,"max":null,"apply":"immediate","group":"생성","models":["flux"]},{"key":"steps","label":"생성 단계","help":"0 이면 모델의 권장값","type":"int","required":false,"default":0,"options":null,"min":0,"max":100,"apply":"immediate","group":"생성"},{"key":"scale","label":"기본 배율","help":"","type":"enum","required":false,"default":"2","options":[{"value":"2","label":"2배"}],"apply":"immediate","group":"생성","models":["seed"]}],"tasks":[{"id":"image","label":"이미지 생성","models":["flux"]},{"id":"edit","label":"이미지 수정","models":["flux"]},{"id":"video","label":"영상 생성","models":["h3"]}]},
  {"id":"llama_cpp","name":"llama.cpp","managed":true,"description":"GGUF 모델을 폭넓게 지원하는 범용 엔진","fields":[
  {"key":"model_path","label":"모델 파일","help":"","type":"fixed","required":true,"default":null,"options":null,"min":null,"max":null,"apply":"restart","group":"실행"},
  {"key":"device","label":"연산 장치","help":"","type":"enum","required":false,"default":"auto","options":[{"value":"auto","label":"자동 (GPU 우선, 남는 것은 CPU)"},{"value":"gpu","label":"GPU"},{"value":"cpu","label":"CPU 만"}],"min":null,"max":null,"apply":"restart","group":"연산"},
@@ -60,6 +60,15 @@ val EVENTS = listOf(
 
 const val HOST = """{"hostname":"workstation","os":"Ubuntu 26.04 LTS","kernel":"7.0.0","arch":"x86_64","cpu":"AMD RYZEN AI MAX+ 395","threads":32,"memory":131209408512,"gpus":[{"name":"AMD Radeon 8060S","integrated":true,"total":1073741824,"used":183500800,"shared_total":103079215104}],"npu":{"name":"AMD RyzenAI-npu5"},"disk":{"path":"/","total":1900000000000,"free":1400000000000}}"""
 
+/** 이미지·영상 모델을 직접 구성할 때의 답 */
+val MEDIA = mapOf(
+    "model.search" to """{"items":[{"id":"acme/My-XL","name":"My-XL","author":"acme","source":"huggingface","summary":"SDXL 계열"}]}""",
+    "model.files" to """{"id":"acme/My-XL","summary":"이미지 생성","license":"mit","variants":[{"id":"my-xl.safetensors","label":"my-xl","bytes":6900000000,"fit":"ok","installed":false,"parts":{}}],"family":"sdxl","families":[{"id":"sdxl","name":"SDXL","summary":"이미지 생성"},{"id":"flux1","name":"FLUX.1","summary":"이미지 생성"}],"parts":[{"role":"vae","label":"VAE","id":"madebyollin/sdxl-vae-fp16-fix","path":"sdxl_vae.safetensors","bytes":334000000,"optional":true}]}""",
+    "lora.list" to """{"items":[{"id":"lora_1","name":"pixel-art-xl","repo":"nerijs/pixel-art-xl","file":"pixel-art-xl.safetensors","bytes":170000000,"family":"SDXL","trigger":"pixel art"}]}""",
+    "job.list" to """{"items":[{"id":"t1","kind":"trial","title":"FLUX 시험 실행","params":{"engine":"sdcpp","id":"flux"},"state":"done","step":"완료","created_at":9,"result":{"path":"/s/trial.png","image":"/s/trial.png","kind":"image","elapsed_ms":8200}}]}""",
+    "media.trial" to """{"job":{"id":"t2","kind":"trial","title":"FLUX 시험 실행","params":{"engine":"sdcpp","id":"flux"},"state":"queued","step":"차례를 기다리는 중","created_at":10}}""",
+)
+
 /** 요청에 정해진 답을 하는 서버. 실제 SSH 대신 bridge 의 양 끝을 흉내 낸다. */
 class FakeServer : SshConnector {
     val calls = java.util.Collections.synchronizedList(ArrayList<Pair<String, kotlinx.serialization.json.JsonObject>>())
@@ -71,7 +80,8 @@ class FakeServer : SshConnector {
     private var tick = 0; @Volatile var lastSeq = 0
     private fun monitor(n: Int): String { val g = 50 + 40 * kotlin.math.sin(n / 5.0); return """{"at":$n,"cpu":${12 + n % 7},"memory":{"total":131209408512,"available":85210038272,"tether":30212560384,"daemon":13008896},"gpus":[{"name":"AMD Radeon 8060S","integrated":true,"total":1073741824,"used":183500800,"shared_total":103079215104,"shared_used":29500000000,"percent":$g}],"npu":{"name":"AMD RyzenAI-npu5","percent":0.0},"disk":{"path":"/","total":1900000000000,"free":1400000000000},"instances":[{"id":"qwen","name":"Qwen 코딩","profiles":["Qwen 코딩"],"model":"Qwen3.5 35B Q4_K_M","engine":"llama.cpp","device":"auto","state":"ready","active_turns":1,"memory":{"total":30199551488,"model":21500000000,"kv":7800000000,"other":899551488,"measured":true,"split_measured":true}}],"media":null}""" }
     private val job = """{"id":"jb1","kind":"model","title":"Tiny-GGUF 받기","params":{"engine":"llama_cpp","id":"acme/Tiny-GGUF","variant":"q4"},"state":"running","step":"Tiny-GGUF 내려받기","done":1200000000,"total":2740937888,"error":null,"log":[],"created_at":5}"""
-    fun answer(m: String): String = when (m) {
+    @Volatile var media = false
+    fun answer(m: String): String = if (media && m in MEDIA) MEDIA.getValue(m) else when (m) {
         "system.hello" -> """{"protocol":1,"server_version":"${dev.tether.app.BuildConfig.VERSION_NAME}","server_id":"s1","active_turns":0,"capabilities":[]}"""
         "config.get" -> CONFIG; "adapter.list" -> """{"adapters":$ADAPTERS}"""
         "project.list", "thread.list", "job.list" -> """{"items":[]}"""

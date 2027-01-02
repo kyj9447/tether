@@ -268,7 +268,7 @@ impl Conn {
     fn hello_result(&self) -> Value {
         json!({"protocol": PROTOCOL, "server_version": VERSION, "server_id": self.app.server_id,
                "active_turns": self.app.active_turns(),
-               "capabilities": ["events.replay", "threads.watch", "profiles", "monitor", "subagents", "media", "engine.install", "model.install", "file.preview", "system.shutdown", "system.update"]})
+               "capabilities": ["events.replay", "threads.watch", "profiles", "monitor", "subagents", "media", "engine.install", "model.install", "file.preview", "media.setup", "media.trial", "system.shutdown", "system.update"]})
     }
 
     async fn unsubscribe(&mut self, thread: &str) {
@@ -447,11 +447,34 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
                     && !x.contains("..")
                     && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:+@".contains(&b))
             };
+            if e.id == "sdcpp" {
+                let (family, parts) = (opt_s(p, "family")?, p.get("parts").filter(|v| !v.is_null()));
+                let x = hub::setup(app, id, v, family, parts).map_err(RpcError::invalid)?;
+                let title = format!("{} 받기", id.rsplit('/').next().unwrap_or(id));
+                let params = json!({"engine": e.id, "source": src, "id": id, "variant": v, "family": x.family.id, "parts": x.parts});
+                return added(app, app.jobs.add("model", title, params));
+            }
             if !(ok(v) && if matches!(e.id, "snowllm" | "strata") { ok(id) } else { hub::valid_repo(id) }) {
                 return Err(RpcError::invalid("모델 이름이 올바르지 않습니다"));
             }
             let title = format!("{} 받기", id.rsplit('/').next().unwrap_or(id));
             added(app, app.jobs.add("model", title, json!({"engine": e.id, "source": src, "id": id, "variant": v})))
+        }
+        "lora.list" => Ok(json!({"items": crate::lora::list(&app.paths)})),
+        "lora.install" => {
+            let (id, f) = (s(p, "id")?, s(p, "path")?);
+            if !hub::valid_repo(id) || !hub::valid_path(f) || !f.ends_with(".safetensors") {
+                return Err(RpcError::invalid("LoRA 이름이 올바르지 않습니다"));
+            }
+            added(app, app.jobs.add("lora", format!("{} 받기", f.rsplit('/').next().unwrap_or(f)), json!({"id": id, "path": f})))
+        }
+        "media.trial" => {
+            let (id, c) = (s(p, "id")?, app.config());
+            if !c.cfg.instance(id).is_some_and(|b| b.media()) {
+                return Err(RpcError::not_found("이미지·영상 프로파일을 찾을 수 없습니다"));
+            }
+            let name = c.cfg.entry(id).map_or(id, |e| &e.name);
+            added(app, app.jobs.add("trial", format!("{name} 시험 실행"), json!({"engine": "sdcpp", "id": id})))
         }
         "project.delete" => {
             let id = s(p, "id")?;
@@ -566,7 +589,7 @@ fn added(app: &App, job: Value) -> RpcResult {
     Ok(json!({"job": job}))
 }
 
-const SLOW: [&str; 20] = [
+const SLOW: [&str; 21] = [
     "system.status",
     "system.monitor",
     "host.info",
@@ -582,6 +605,7 @@ const SLOW: [&str; 20] = [
     "model.search",
     "model.files",
     "model.remove",
+    "lora.remove",
     "project.list",
     "project.create",
     "project.update",
@@ -691,12 +715,13 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
         "model.search" => {
             let e = engine::find(s(&p, "engine")?)?;
             let q = clip(opt_s(&p, "query")?.unwrap_or("").trim(), 200);
-            hub::search(&app, e.id, q, opt_s(&p, "cursor")?).await.map_err(|e| RpcError::unavailable(hub::why(&e)))
+            hub::search(&app, e.id, q, opt_s(&p, "cursor")?, media_kind(&p, e.id)?).await.map_err(|e| RpcError::unavailable(hub::why(&e)))
         }
         "model.files" => {
             let e = engine::find(s(&p, "engine")?)?;
-            hub::variants(&app, e.id, source(&p, e.id)?, s(&p, "id")?).await.map_err(|e| RpcError::unavailable(hub::why(&e)))
+            hub::variants(&app, e.id, source(&p, e.id)?, s(&p, "id")?, media_kind(&p, e.id)?, opt_s(&p, "family")?).await.map_err(|e| RpcError::unavailable(hub::why(&e)))
         }
+        "lora.remove" => crate::lora::remove(&app, s(&p, "id")?).await,
         "model.remove" => models::remove(&app, s(&p, "key")?, opt_b(&p, "force")? == Some(true)).await,
         "fs.list" => {
             let path = opt_s(&p, "path")?.map(String::from);
@@ -782,6 +807,15 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
             Ok(project_json(&pr).await)
         }
         _ => Err(RpcError::internal("처리할 수 없는 메서드입니다")),
+    }
+}
+
+/// 이미지·영상 엔진에서 본체 말고 찾을 것
+fn media_kind<'a>(p: &'a P, engine: &str) -> RpcResult<Option<&'a str>> {
+    match opt_s(p, "kind")? {
+        None => Ok(None),
+        Some(k @ ("part" | "lora")) if engine == "sdcpp" => Ok(Some(k)),
+        _ => Err(RpcError::invalid("kind 가 잘못됐습니다")),
     }
 }
 

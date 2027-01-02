@@ -24,16 +24,19 @@ pub fn manifests(p: &Paths) -> Vec<Value> {
     v
 }
 
-fn key(p: &Paths, engine: &str, source: &str, id: &str, variant: &str) -> String {
+fn key(p: &Paths, engine: &str, source: &str, id: &str, variant: &str, family: Option<&str>) -> String {
     let all = manifests(p);
     if let Some(m) =
-        all.iter().find(|m| m["engine"] == engine && m["id"] == id && m["variant"] == variant && m["source"].as_str().unwrap_or("huggingface") == source)
+        all.iter().find(|m| m["engine"] == engine && m["id"] == id && m["variant"] == variant && (family.is_none() || m["family"].is_null() || m["family"] == json!(family)) && m["source"].as_str().unwrap_or("huggingface") == source)
     {
         return m["key"].as_str().unwrap_or("").into();
     }
     let base = match engine {
         "snowllm" | "flm" => variant.to_string(),
         "strata" => format!("{id}-{variant}"),
+        "sdcpp" if hub::valid_path(variant) && crate::media::weights(variant) => {
+            std::path::Path::new(variant).file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        }
         "sdcpp" => format!("{}-{variant}", id.rsplit('/').next().unwrap_or(id).trim_end_matches("-GGUF")),
         "halogen" => id.rsplit('/').next().unwrap_or(id).into(),
         _ => variant.rsplit('/').next().unwrap_or(variant).into(),
@@ -87,20 +90,27 @@ fn thinking(f: &Fetched) -> Vec<Value> {
         .collect()
 }
 
-pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, source: &str, id: &str, variant: &str) -> anyhow::Result<()> {
+pub async fn install(app: &Arc<App>, ctx: &Ctx, engine: &str, source: &str, id: &str, variant: &str, params: &Value) -> anyhow::Result<()> {
+    let setup = match engine {
+        "sdcpp" => Some(hub::setup(app, id, variant, params["family"].as_str(), params.get("parts").filter(|v| !v.is_null())).map_err(anyhow::Error::msg)?),
+        _ => None,
+    };
     if engine::installed(&app.paths, engine).is_none() {
         engine::install(app, ctx, engine, None).await?;
     }
-    let k = key(&app.paths, engine, source, id, variant);
+    let k = key(&app.paths, engine, source, id, variant, setup.as_ref().map(|s| s.family.id));
     let dir = root(&app.paths).join(&k);
     std::fs::create_dir_all(&dir)?;
     let mark = |ready: bool, name: &str, bytes: u64| {
-        let v = json!({"key": k, "engine": engine, "source": source, "id": id, "variant": variant, "name": name, "bytes": bytes, "ready": ready});
+        let mut v = json!({"key": k, "engine": engine, "source": source, "id": id, "variant": variant, "name": name, "bytes": bytes, "ready": ready});
+        if let Some(s) = &setup {
+            (v["family"], v["parts"]) = (json!(s.family.id), s.parts.clone());
+        }
         atomic_write(&dir.join("tether.json"), v.to_string().as_bytes(), 0o600)
     };
     // 받다가 멈춰도 목록에 보여 이어받거나 지울 수 있게 먼저 남긴다
     mark(false, id.rsplit('/').next().unwrap_or(id), 0)?;
-    let f = hub::fetch_model(app, ctx, engine, source, id, variant, &dir).await?;
+    let f = hub::fetch_model(app, ctx, engine, source, id, variant, setup.as_ref(), &dir).await?;
     ctx.step("모델 등록".into());
     register(app, engine, &k, &f).await?;
     mark(true, &f.name, f.bytes)?;
@@ -179,8 +189,8 @@ pub fn list(app: &App) -> Value {
 /// 엔진을 멈추고 설정에서 뺀 뒤 파일을 지운다
 pub async fn remove(app: &Arc<App>, key: &str, force: bool) -> RpcResult {
     let m = manifests(&app.paths).into_iter().find(|m| m["key"] == key).ok_or_else(|| RpcError::not_found("모델을 찾을 수 없습니다"))?;
-    let params = json!({"engine": m["engine"], "source": m["source"].as_str().unwrap_or("huggingface"), "id": m["id"], "variant": m["variant"]});
-    if app.jobs.list()["items"].as_array().is_some_and(|a| a.iter().any(|j| j["params"] == params && matches!(j["state"].as_str(), Some("queued" | "running"))))
+    let same = |p: &Value| ["engine", "id", "variant"].iter().all(|k| p[k] == m[k]) && (p["family"].is_null() || p["family"] == m["family"]);
+    if app.jobs.list()["items"].as_array().is_some_and(|a| a.iter().any(|j| j["kind"] == "model" && same(&j["params"]) && matches!(j["state"].as_str(), Some("queued" | "running"))))
     {
         return Err(RpcError::busy("이 모델을 받는 중입니다. 먼저 취소하세요"));
     }
@@ -226,6 +236,16 @@ pub async fn remove(app: &Arc<App>, key: &str, force: bool) -> RpcResult {
     Ok(json!({}))
 }
 
+/// 없어진 이미지·영상 프로파일을 가리키는 선택을 자동으로 되돌린다
+pub fn unpin(doc: &mut Value) {
+    let ids: Vec<Value> = doc["profiles"].as_array().into_iter().flatten().map(|p| p["id"].clone()).collect();
+    for p in doc["profiles"].as_array_mut().into_iter().flatten() {
+        if let Some(m) = p.get_mut("media").and_then(Value::as_object_mut) {
+            m.retain(|_, v| v == "off" || ids.contains(v));
+        }
+    }
+}
+
 /// 조건에 맞는 모델과 그 프로파일을 뺀다. 바뀌었으면 true
 pub fn drop_models(doc: &mut Value, gone: impl Fn(&Value) -> bool) -> bool {
     let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -240,6 +260,7 @@ pub fn drop_models(doc: &mut Value, gone: impl Fn(&Value) -> bool) -> bool {
     }
     doc["models"] = json!(keep);
     doc["profiles"] = json!(left);
+    unpin(doc);
     true
 }
 
@@ -293,5 +314,8 @@ mod tests {
         assert!(!drop_models(&mut d, |b| b["engine"] == "openai"));
         assert!(drop_models(&mut d, |_| true));
         assert!(d["default_profile_id"].is_null());
+        let mut d = json!({"profiles": [{"id": "a"}, {"id": "b", "media": {"image": "gone", "edit": "a", "video": "off"}}]});
+        unpin(&mut d);
+        assert_eq!(d, json!({"profiles": [{"id": "a"}, {"id": "b", "media": {"edit": "a", "video": "off"}}]}));
     }
 }

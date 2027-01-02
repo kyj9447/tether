@@ -37,8 +37,10 @@ impl ToolResult {
 pub struct Extras {
     /// 이미지를 볼 수 있는 모델인가
     pub view: bool,
-    /// (종류, 프로파일 별명)
-    pub media: Vec<(&'static crate::media::Preset, String)>,
+    /// 작업마다 쓸 수 있는 모델
+    pub media: Vec<crate::media::Ready>,
+    /// 셸에서 ffmpeg 을 쓸 수 있는가
+    pub ffmpeg: bool,
     /// 서브에이전트로 부를 수 있는 프로파일: (별명, thinking 목록)
     pub agents: Option<Vec<(String, Vec<String>)>>,
 }
@@ -88,31 +90,16 @@ pub fn definitions(x: &Extras) -> Vec<Value> {
             &["command"],
         ),
     ];
-    let pick = |f: fn(&crate::media::Preset) -> bool| x.media.iter().filter(|m| f(m.0)).map(|m| m.1.as_str()).collect::<Vec<_>>();
-    let model = |names: &[&str]| json!({"type": "string", "enum": names, "description": "Model to use (default: the first)"});
-    let out = |e: &str| s(&format!("Output path inside the project, ending in {e} (default: a new file under generated/)"));
-    let edge = |d: &str| i(&format!("{d} in pixels, 256-2048 (default: model's native size)"));
-    let names = pick(|p| p.image);
-    if !names.is_empty() {
-        v.push(d("generate_image", "Create a new image from a text description and save it in the project as PNG. The user sees the result. Describe the picture in detail, in English.",
-          json!({"prompt": s("Detailed description of the image"), "path": out(".png"), "width": edge("Width"), "height": edge("Height"), "seed": i("Random seed for a reproducible result"), "model": model(&names)}), &["prompt"]));
-    }
-    let names = pick(|p| p.edit);
-    if !names.is_empty() {
-        v.push(d("edit_image", "Edit or combine existing images following an instruction and save the result as a new PNG.",
-          json!({"prompt": s("What to change, in English"), "images": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4, "description": "Project paths of the source images"},
-                 "path": out(".png"), "width": edge("Width"), "height": edge("Height"), "seed": i("Random seed"), "model": model(&names)}), &["prompt", "images"]));
-    }
-    let names = pick(|p| p.video);
-    if !names.is_empty() {
-        v.push(d("generate_video", "Create a short video (up to 5 seconds, no sound) from a text description, optionally starting from an image. This takes several minutes.",
-          json!({"prompt": s("Detailed description of the scene and motion, in English"), "image": s("Project path of the first frame (optional)"), "seconds": {"type": "number", "description": "Length 1-5 (default 2)"},
-                 "path": out(crate::media::VIDEO_EXT), "width": edge("Width"), "height": edge("Height"), "seed": i("Random seed"), "model": model(&names)}), &["prompt"]));
+    media(&x.media, &mut v, &d);
+    if x.ffmpeg {
+        if let Some(t) = v.iter_mut().find(|t| t["name"] == "shell") {
+            t["description"] = json!(format!("{} `ffmpeg` is available for cutting, joining, converting and adding sound to media files.", t["description"].as_str().unwrap_or("")));
+        }
     }
     if x.view {
         v.push(d(
             "view_image",
-            "Look at an image file in the project. The image is attached to the conversation.",
+            "Look at an image file in the project, or at one frame of a video file. The image is attached to the conversation.",
             json!({"path": s("Path relative to the project root")}),
             &["path"],
         ));
@@ -127,12 +114,95 @@ pub fn definitions(x: &Extras) -> Vec<Value> {
     v
 }
 
+/// 이미지·영상 도구. 쓸 모델이 있는 작업만 보인다.
+type Define<'a> = &'a dyn Fn(&str, &str, Value, &[&str]) -> Value;
+fn media(all: &[crate::media::Ready], v: &mut Vec<Value>, d: Define) {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let n = |d: &str| json!({"type": "number", "description": d});
+    for t in &crate::media::TASKS {
+        let fit: Vec<_> = all.iter().filter(|m| m.task == t.id).collect();
+        let Some(first) = fit.first() else { continue };
+        let long = fit.iter().map(|m| m.preset.max_s).fold(0.0, f64::max);
+        let sound = fit.iter().any(|m| m.preset.sound);
+        let video = !matches!(t.id, "image" | "edit" | "upscale");
+        let mut p = json!({
+            "path": s(&format!("Output path inside the project, ending in {} (default: a new file under generated/)", if video { ".mp4" } else { ".png" })),
+            "seed": {"type": "integer", "description": "Random seed for a reproducible result"},
+            "model": {"type": "string", "enum": fit.iter().map(|m| &m.alias).collect::<Vec<_>>(), "description": format!("Model to use (default: {})", first.alias)},
+        });
+        if !t.id.ends_with("upscale") {
+            for k in ["width", "height"] {
+                p[k] = json!({"type": "integer", "description": format!("{k} in pixels, 256-2048 (default: fits the source or the model)")});
+            }
+        } else {
+            p["scale"] = json!({"type": "integer", "enum": [2, 3, 4], "description": "Enlargement factor"});
+        }
+        let refs = |d: &str| json!({"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4, "description": d});
+        let (text, need): (String, &[&str]) = match t.id {
+            "image" => {
+                p["prompt"] = s("Detailed description of the image");
+                ("Create a new image from a text description and save it in the project as PNG. The user sees the result. Describe the picture in detail, in English.".into(), &["prompt"])
+            }
+            "edit" => {
+                p["prompt"] = s("What to change, in English");
+                p["images"] = refs("Project paths of the source images");
+                ("Edit or combine existing images following an instruction and save the result as a new PNG.".into(), &["prompt", "images"])
+            }
+            "upscale" => {
+                p["image"] = s("Project path of the image");
+                ("Enlarge an image and sharpen its details without changing the content. Saves a new PNG.".into(), &["image"])
+            }
+            "video" => {
+                p["prompt"] = s(if sound { "Detailed description of the scene, motion and sound, in English. Put spoken lines in quotes and say who speaks them and in which language" } else { "Detailed description of the scene and motion, in English" });
+                p["image"] = s("Project path of the first frame (optional)");
+                if sound {
+                    p["last_image"] = s("Project path of the last frame (optional, needs image)");
+                    p["sound"] = json!({"type": "string", "enum": ["new", "none"], "description": "none makes a silent video"});
+                }
+                p["seconds"] = n(&format!("Length, up to {long}"));
+                (format!("Create a short video{} from a text description, optionally starting from an image. This takes several minutes.", if sound { " with sound, music or speech" } else { " (no sound)" }), &["prompt"])
+            }
+            "v2v" => {
+                let each = |f: fn(&crate::media::Preset) -> &'static str| fit.iter().map(|m| format!("{}: {}", m.alias, f(m.preset))).collect::<Vec<_>>().join(". ");
+                p["prompt"] = s(&format!("In English. What to write depends on the model. {}", each(|m| m.edits.2)));
+                p["model"]["description"] = json!(format!("Pick the one that fits the change (default: {}). {}", first.alias, each(|m| m.edits.1)));
+                p["video"] = s("Project path of the source video");
+                let outlined: Vec<&str> = fit.iter().filter(|m| !m.preset.sound).map(|m| m.alias.as_str()).collect();
+                if !outlined.is_empty() {
+                    p["scene"] = s(&format!("Required for {}. What the source video shows: every subject, the place and the colors, in English. Look at the video with view_image first; do not guess from the file name", outlined.join(", ")));
+                }
+                p["images"] = refs("Project paths of reference images for a character, object or style (optional)");
+                p["start"] = n("Start position in the source, in seconds (default 0)");
+                p["seconds"] = n(&format!("Length to process, up to {long}"));
+                p["sound"] = json!({"type": "string", "enum": if sound { vec!["original", "new", "none"] } else { vec!["original", "none"] }, "description": "Soundtrack of the result (default original)"});
+                ("Change an existing video, following its motion. See model for what is possible. Saves a new video. Process long videos in parts and join them. This takes several minutes.".into(), if outlined.len() == fit.len() { &["prompt", "video", "scene"] } else { &["prompt", "video"] })
+            }
+            "talk" => {
+                p["prompt"] = s("Who is speaking or singing and how, in English");
+                p["image"] = s("Project path of a picture of the speaker");
+                p["audio"] = s("Project path of the speech or song, audio or video file");
+                p["start"] = n("Start position in the audio, in seconds (default 0)");
+                p["seconds"] = n(&format!("Length, up to {long}"));
+                ("Make the person in a picture speak or sing an existing audio recording. Saves a video with that audio. This takes many minutes.".into(), &["prompt", "image", "audio"])
+            }
+            _ => {
+                p["video"] = s("Project path of the video");
+                p["start"] = n("Start position, in seconds (default 0)");
+                p["seconds"] = n(&format!("Length to process, up to {long} (default: all)"));
+                p["sound"] = json!({"type": "string", "enum": ["original", "none"]});
+                ("Enlarge a video and sharpen its details, keeping its sound. Slow: several seconds per frame for large results.".into(), &["video"])
+            }
+        };
+        v.push(d(t.tool, &text, p, need));
+    }
+}
+
 /// 승인이 필요한 정책인가
 pub fn needs_approval(policy: &str, tool: &str) -> bool {
     match policy {
         "full" => false,
         "auto_edit" => tool == "shell",
-        _ => matches!(tool, "shell" | "write_file" | "edit_file" | "generate_image" | "edit_image" | "generate_video"),
+        _ => matches!(tool, "shell" | "write_file" | "edit_file") || crate::media::task_of(tool).is_some(),
     }
 }
 
@@ -155,6 +225,10 @@ pub fn summary(name: &str, a: &Value) -> String {
         "generate_image" => format!("이미지 만들기: {}", one(a["prompt"].as_str().unwrap_or(""))),
         "edit_image" => format!("이미지 고치기: {}", one(a["prompt"].as_str().unwrap_or(""))),
         "generate_video" => format!("영상 만들기: {}", one(a["prompt"].as_str().unwrap_or(""))),
+        "edit_video" => format!("영상 고치기: {}", one(a["prompt"].as_str().unwrap_or(""))),
+        "talking_video" => format!("음성 영상 만들기: {}", one(a["prompt"].as_str().unwrap_or(""))),
+        "upscale_image" => format!("이미지 키우기: {}", one(a["image"].as_str().unwrap_or(""))),
+        "upscale_video" => format!("영상 키우기: {}", one(a["video"].as_str().unwrap_or(""))),
         "view_image" => format!("이미지 보기: {}", one(p)),
         "subagent" => {
             format!("서브에이전트{}: {}", a["profile"].as_str().map(|p| format!(" ({})", one(p))).unwrap_or_default(), one(a["task"].as_str().unwrap_or("")))
@@ -469,7 +543,9 @@ async fn shell(ctx: &Ctx<'_>, a: &Value) -> Result<ToolResult, String> {
     let (sh, flag) = if Path::new("/bin/bash").exists() { ("/bin/bash", "-lc") } else { ("/bin/sh", "-c") };
     let mut c = tokio::process::Command::new(sh);
     c.arg(flag)
-        .arg(cmd)
+        // 영상 모델과 함께 받은 ffmpeg 을 쓸 수 있게 한다. 사용자가 설치한 것이 먼저다
+        .arg(format!("PATH=\"$PATH:$TETHER_TOOLS\"\n{cmd}"))
+        .env("TETHER_TOOLS", crate::engine::tools(ctx.paths))
         .current_dir(ctx.root)
         .env("TERM", "dumb")
         .env("PAGER", "cat")

@@ -65,12 +65,15 @@ fn subagent_reports_back_and_shares_approval() {
     let child = started["data"]["thread_id"].as_str().unwrap().to_string();
     assert_eq!((started["data"]["profile"].as_str(), started["data"]["profile_id"].as_str()), (Some("조수"), Some("helper")));
     let ask = ev.last().unwrap();
-    assert!(text_of(&ev, "tool.output").contains("명령 실행: echo 결과값"));
+    // 진행 표시는 승인 요청과 다른 길로 오므로 조금 늦을 수 있다
+    let mut shown = text_of(&ev, "tool.output");
     assert_eq!((ask["data"]["name"].as_str(), ask["data"]["subagent"].as_str()), (Some("shell"), Some(child.as_str())));
     assert_eq!(ask["data"]["item_id"], started["data"]["item_id"]);
     assert_eq!(c.ok("thread.list", json!({}))["items"][0]["state"], "waiting_approval");
     c.ok("approval.respond", json!({"approval_id": ask["data"]["approval_id"], "decision": "approve"}));
     let ev = c.until("turn.completed");
+    shown += &text_of(&ev, "tool.output");
+    assert!(shown.contains("명령 실행: echo 결과값"), "{shown}");
     assert_eq!(ev.last().unwrap()["data"]["status"], "completed", "{:?}", ev.last());
     find(&ev, "approval.resolved");
     assert!(text_of(&ev, "message.completed").contains("결론 보고:") && text_of(&ev, "message.completed").contains("결과값"));
@@ -280,4 +283,142 @@ fn idle_models_make_room() {
     let e = c.call("profile.start", json!({"id": "b"})).unwrap_err();
     assert!(e["message"].as_str().unwrap().contains("메모리가 부족"), "{e}");
     assert_eq!(state(&mut c)[0].0, "stopped");
+}
+
+
+/// 받은 인자를 적고 마지막 인자에 결과를 쓰는 가짜 ffmpeg. 입력만 주면 정보를 보인다.
+fn fake_ffmpeg(h: &Home) {
+    let d = h.dir.join("share/engines/sdcpp/tools");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("ffmpeg");
+    std::fs::write(
+        &f,
+        format!(
+            "#!/bin/sh\nfor o; do p=$q; q=$o; done\nif [ \"$p\" = -i ]; then\necho 'Duration: 00:00:06.50, start: 0' >&2\necho '  Stream #0:0: Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 640x360 [SAR 1:1 DAR 16:9], 30 fps, 30 tbr' >&2\necho '  Stream #0:1: Audio: aac, 48000 Hz' >&2\nexit 1\nfi\n[ \"$o\" = - ] && {{ echo data; exit; }}\necho \"$@\" >> {}/ff\necho data > \"$o\"\n",
+            h.dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn media_models_per_profile() {
+    let fake = Fake::start(|_, r, s| {
+        let last = messages(r).last().unwrap();
+        let said = messages(r).iter().rfind(|m| m["role"] == "user" && m["content"].is_string()).map(text).unwrap();
+        match (last["role"].as_str().unwrap(), said.as_str()) {
+            ("user", "바꿔") => use_tool(s, "edit_video", json!({"prompt": "make it snow", "video": "in.mp4", "images": ["ref.png"], "start": 1, "seconds": 3})),
+            ("user", "화풍") => use_tool(s, "edit_video", json!({"prompt": "An oil painting.", "video": "in.mp4", "scene": "a red fox on a wet street at night", "start": 1, "seconds": 3})),
+            ("user", "새소리") => use_tool(s, "edit_video", json!({"prompt": "x", "video": "in.mp4", "sound": "new", "seconds": 2})),
+            ("user", "영상") => use_tool(s, "generate_video", json!({"prompt": "a cat", "path": "cat.mp4"})),
+            ("user", "말해") => use_tool(s, "talking_video", json!({"prompt": "a man", "image": "ref.png", "audio": "in.mp4"})),
+            ("user", "키워") => use_tool(s, "upscale_video", json!({"video": "in.mp4"})),
+            ("user", "그림") => use_tool(s, "upscale_image", json!({"image": "ref.png", "scale": 3})),
+            ("user", "도구") => use_tool(s, "shell", json!({"command": "ffmpeg -version x; command -v ffmpeg"})),
+            _ => say(s, &format!("끝 {}", text(last))),
+        }
+    });
+    let h = Home::new();
+    let png = base64(b"iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC");
+    std::fs::write(h.dir.join("src.png"), &png).unwrap();
+    let mut c = h.client();
+    let (p, t) = c.setup(&h);
+    c.ok("project.update", json!({"id": p, "approval_policy": "full"}));
+    std::fs::write(h.proj().join("ref.png"), &png).unwrap();
+    std::fs::write(h.proj().join("in.mp4"), "x").unwrap();
+    // SeedVR2 는 -o 대신 스크립트 값으로 자리를 받는다
+    let base = media_engine(&h, &format!("for a; do case $a in output_path=*) o=${{a#output_path=}};; esac; done\ncp {}/src.png \"$o\"", h.dir.display()));
+    let mut d = doc(fake.port, true);
+    let add = |d: &mut Value, id: &str, model: &str, settings: Value| {
+        let mut m = base.clone();
+        (m["id"], m["name"], m["model"]) = (json!(id), json!(id), json!(model));
+        d["models"].as_array_mut().unwrap().push(m);
+        d["profiles"].as_array_mut().unwrap().push(json!({"id": id, "model_id": id, "name": id.to_uppercase(), "settings": settings}));
+    };
+    add(&mut d, "wan", "QuantStack/Wan2.2-TI2V-5B-GGUF", json!({}));
+    add(&mut d, "h3", "VideoRebirthAI/hyperflow-h3-flash-fl2va", json!({"seconds": 4.0, "steps_flash": "8"}));
+    add(&mut d, "ref", "VideoRebirthAI/hyperflow-h3-flash-ref2va", json!({}));
+    add(&mut d, "vace", "calcuis/wan-1.3b-gguf", json!({"strength": 1.5}));
+    add(&mut d, "s2v", "QuantStack/Wan2.2-S2V-14B-GGUF", json!({}));
+    add(&mut d, "seed", "Comfy-Org/SeedVR2", json!({"scale": "4", "window": "9"}));
+    // 잘못된 선택은 저장되지 않는다
+    for (k, v) in [("video", "ref"), ("v2v", "없음"), ("없는작업", "off")] {
+        let mut bad = d.clone();
+        bad["profiles"][0]["media"] = json!({k: v});
+        assert_eq!(c.ok("config.validate", json!({"document": bad}))["ok"], false, "{k}={v}");
+    }
+    d["profiles"][0]["media"] = json!({"video": "h3", "upscale": "off"});
+    c.apply(d.clone());
+    c.subscribe(&t, 0);
+    let asked = |c: &mut Client, id: &str, text: &str| {
+        let _ = std::fs::remove_file(h.dir.join("args"));
+        let _ = std::fs::remove_file(h.dir.join("ff"));
+        c.turn(&t, id, text);
+        let ev = c.until("turn.completed");
+        let r = find(&ev, "tool.completed")["data"].clone();
+        let read = |n: &str| std::fs::read_to_string(h.dir.join(n)).unwrap_or_default();
+        (r, read("args"), read("ff"))
+    };
+    // ffmpeg 이 없으면 영상 만들기만 되고 WebM 으로 남는다
+    let (r, args, _) = asked(&mut c, "a", "영상");
+    assert!(r["ok"] == true && r["files"][0]["path"].as_str().unwrap().ends_with("cat.mp4.webm"), "{r}");
+    assert!(args.contains("--sigmas hyperflow-h3-flash-8") && args.contains("--video-frames 90 ") && args.contains("--audio-vae"), "{args}");
+    {
+        let r = fake.reqs.lock().unwrap();
+        let has = tools(&r[0]);
+        assert!(has.contains(&"generate_video".into()) && !has.iter().any(|t| t == "edit_video" || t == "upscale_image" || t == "talking_video"), "{has:?}");
+    }
+    fake_ffmpeg(&h);
+    let (r, args, ff) = asked(&mut c, "b", "영상");
+    assert!(r["files"][0]["path"].as_str().unwrap().ends_with("/cat.mp4") && r["files"][0]["kind"] == "video", "{r}");
+    assert!(args.contains("raw.avi") && ff.contains("libx264") && ff.contains("0:a:0?"), "{ff}");
+    // 정하지 않은 작업은 첫 번째 모델이 기본이다
+    let (r, args, ff) = asked(&mut c, "c", "바꿔");
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(args.contains("--ref-video") && args.contains("-r ") && args.contains("The same video as <Video 1>") && args.contains("--video-frames 73 "), "{args}");
+    assert!(ff.contains("-ss 1.000 -t 3.000") && ff.contains("source.wav -map 0:v:0 -map 1:a:0?"), "{ff}");
+    let (_, _, ff) = asked(&mut c, "d", "새소리");
+    assert!(ff.lines().last().unwrap().contains("raw.avi -map 0:v:0 -map 0:a:0?"), "{ff}");
+    let (r, args, ff) = asked(&mut c, "e", "말해");
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(args.contains("--audio ") && args.contains("-i ") && args.contains("--video-frames 81 ") && ff.contains("-ar 16000"), "{args}{ff}");
+    // 큰 결과는 나누어 키우고 이어 붙인다
+    let (r, args, ff) = asked(&mut c, "f", "키워");
+    assert_eq!(r["ok"], true, "{r}");
+    let n = args.lines().count();
+    assert!(n > 1 && args.contains("factor=4") && args.contains("video=true") && args.contains("window_size=5"), "{args}");
+    assert!(ff.contains("-f concat") && ff.matches("select=").count() == n, "{ff}");
+    assert!(std::fs::read_dir(h.dir.join("state/media")).map_or(0, |d| d.count()) == 0, "임시 파일이 남음");
+    let (r, ..) = asked(&mut c, "g", "그림");
+    assert_eq!(r["ok"], false, "끈 작업이 실행됨");
+    let (r, ..) = asked(&mut c, "h", "도구");
+    assert!(r["output"].as_str().unwrap_or("").contains("tools/ffmpeg") || command_exists("ffmpeg"), "{r}");
+    // 다른 모델로 바꾸면 그 모델의 설정을 쓴다
+    d["profiles"][0]["media"] = json!({"v2v": "vace"});
+    c.apply(d);
+    // 윤곽선만 보는 모델은 장면 설명이 있어야 하고, 영상을 한 번 본 뒤에야 만든다
+    let (r, args, _) = asked(&mut c, "i0", "바꿔");
+    assert!(r["output"].as_str().unwrap().starts_with("Not started yet") && args.is_empty(), "{r}{args}");
+    let _ = std::fs::remove_file(h.dir.join("ff"));
+    c.turn(&t, "i", "화풍");
+    let ev = c.until("turn.completed");
+    let done: Vec<&Value> = ev.iter().filter(|e| e["type"] == "tool.completed").map(|e| &e["data"]).collect();
+    assert!(done.len() == 2 && done[0]["output"].as_str().unwrap().starts_with("Not started yet") && done[1]["ok"] == true, "{done:?}");
+    let read = |n: &str| std::fs::read_to_string(h.dir.join(n)).unwrap_or_default();
+    let (args, ff) = (read("args"), read("ff"));
+    assert!(args.contains("An oil painting. a red fox on a wet street at night"), "{args}");
+    assert!(args.contains("--control-video") && args.contains("--vace-strength 1.5") && args.contains("--video-frames 49 ") && ff.contains("edgedetect"), "{args}{ff}");
+    let (r, args, _) = asked(&mut c, "j", "그림");
+    assert!(r["ok"] == true && args.contains("factor=3"), "{r}{args}");
+    let out = h.proj().join("generated/image.png");
+    assert_eq!(image_size(&std::fs::read(out).unwrap()), (6, 3));
+}
+
+fn command_exists(n: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(n).is_file()))
+}
+fn image_size(b: &[u8]) -> (u32, u32) {
+    let n = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+    (n(16), n(20))
 }

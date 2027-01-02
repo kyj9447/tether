@@ -254,8 +254,8 @@ private fun ThinkingRow(r: TimelineItem.Reasoning) {
 }
 
 private fun toolTitle(name: String) = when (name) { "read_file" -> "파일 읽기"; "list_files" -> "목록 보기"; "search" -> "검색"; "write_file" -> "파일 쓰기"; "edit_file" -> "파일 고치기"; "shell" -> "명령 실행"
-    "generate_image" -> "이미지 만들기"; "edit_image" -> "이미지 고치기"; "generate_video" -> "영상 만들기"; "view_image" -> "이미지 보기"; "subagent" -> "서브에이전트"; else -> name }
-private fun toolIcon(name: String) = when (name) { "shell" -> Ico.Terminal; "search" -> Ico.Search; "list_files" -> Ico.Folder; "edit_file", "write_file" -> Ico.Edit; "generate_image", "edit_image", "view_image" -> Ico.Image; "generate_video" -> Ico.Play; "subagent" -> Ico.Agent; else -> Ico.File }
+    "generate_image" -> "이미지 만들기"; "edit_image" -> "이미지 고치기"; "upscale_image" -> "이미지 키우기"; "generate_video" -> "영상 만들기"; "edit_video" -> "영상 고치기"; "talking_video" -> "음성 영상 만들기"; "upscale_video" -> "영상 키우기"; "view_image" -> "이미지 보기"; "subagent" -> "서브에이전트"; else -> name }
+private fun toolIcon(name: String) = when (name) { "shell" -> Ico.Terminal; "search" -> Ico.Search; "list_files" -> Ico.Folder; "edit_file", "write_file" -> Ico.Edit; "generate_image", "edit_image", "upscale_image", "view_image" -> Ico.Image; "generate_video", "edit_video", "talking_video", "upscale_video" -> Ico.Play; "subagent" -> Ico.Agent; else -> Ico.File }
 
 @Composable
 fun ToolRow(t: TimelineItem.Tool, onOpenText: (String, String) -> Unit, session: TetherSession?, projectId: String? = null) {

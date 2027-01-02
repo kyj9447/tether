@@ -13,6 +13,7 @@ import dev.tether.core.model.*
 import dev.tether.core.rpc.RpcException
 import dev.tether.core.sync.ConnState
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 fun sourceName(id: String) = when (id) { "huggingface" -> "Hugging Face"; "modelscope" -> "ModelScope"; else -> id }
@@ -179,7 +180,7 @@ fun FindModelScreen(engine: String) {
     }
     Page("${engineName(engine, adapters)} 모델 설치") {
         ConnBanner(active)
-        Field("모델 찾기", query, { query = it }, placeholder = if (engine == "llama_cpp") "예: qwen3.5 coder" else "이름으로 거르기", trailing = { Icon(Ico.Search, null, Modifier.padding(end = Tok.space.md).size(Tok.size.iconS), tint = Tok.color.sub) })
+        Field("모델 찾기", query, { query = it }, placeholder = when (engine) { "llama_cpp" -> "예: qwen3.5 coder"; "sdcpp" -> "예: sdxl, flux, wan"; else -> "이름으로 거르기" }, trailing = { Icon(Ico.Search, null, Modifier.padding(end = Tok.space.md).size(Tok.size.iconS), tint = Tok.color.sub) })
         found.error?.let { Notice(it, error = true) { SoftButton("다시 시도", { found.reload() }) } }
         found.value?.warnings?.forEach { Notice(it) }
         if (found.loading) Waiting("배포처에서 이 서버에 맞는 모델을 찾는 중")
@@ -187,7 +188,7 @@ fun FindModelScreen(engine: String) {
         if (found.value != null && !found.loading && items.isEmpty()) Hint("맞는 모델 없음")
         if (items.isNotEmpty()) ListPanel { items.forEachIndexed { i, m ->
             if (i > 0) Line()
-            Row2(m.name.ifBlank { m.id }, listOfNotNull(sourceName(m.source), m.author.ifBlank { null }, m.params?.let(::paramCount), m.downloads?.let { "받은 횟수 ${count(it)}" }, fitLabel(m.fit), "동의 필요".takeIf { m.gated }, "도구 사용 안 됨".takeIf { m.tools == false }).joinToString(", ")) { nav.go(Screen.ModelFiles(engine, m.source, m.id)) }
+            Row2(m.name.ifBlank { m.id }, listOfNotNull(m.summary, sourceName(m.source), m.author.ifBlank { null }, m.params?.let(::paramCount), m.downloads?.let { "받은 횟수 ${count(it)}" }, fitLabel(m.fit), "동의 필요".takeIf { m.gated }, "도구 사용 안 됨".takeIf { m.tools == false }).joinToString(", ")) { nav.go(Screen.ModelFiles(engine, m.source, m.id)) }
         } }
         ErrorNotice(more)
         cursor?.let { c -> SoftButton("더 보기", { more.run { val p = session.requireApi().searchModels(engine, query.trim(), c); extra = extra + p.items; cursor = p.nextCursor } }, Modifier.fillMaxWidth(), busy = more.busy) }
@@ -200,7 +201,8 @@ fun ModelFilesScreen(engine: String, source: String, id: String) {
     val nav = LocalNav.current; val active = LocalProfile.current; val session = active.session; val context = ctx(); val act = rememberAction()
     val conn by session.conn.collectAsStateWithLifecycle(); val online = conn is ConnState.Online; val jobs by session.jobs.collectAsStateWithLifecycle()
     val adapters by session.adapters.collectAsStateWithLifecycle(); val draft by active.draft.state.collectAsStateWithLifecycle()
-    val files = rememberLoaded(online, jobs.count { it.active }) { if (online) session.requireApi().modelFiles(engine, source, id) else null }
+    var family by rememberSaveable { mutableStateOf<String?>(null) }; var edited by remember(family) { mutableStateOf<JsonObject?>(null) }
+    val files = rememberLoaded(online, jobs.count { it.active }, family) { if (online) session.requireApi().modelFiles(engine, source, id, family = family) else null }
     var all by remember { mutableStateOf(false) }; var chosen by remember { mutableStateOf<String?>(null) }
     Page(id.substringAfterLast('/')) {
         ConnBanner(active)
@@ -208,7 +210,7 @@ fun ModelFilesScreen(engine: String, source: String, id: String) {
         val f = files.value
         if (f == null) { if (files.loading) Waiting("파일을 확인하는 중"); return@Page }
         Panel {
-            Pair2("백엔드", engineName(engine, adapters)); Pair2("받는 곳", sourceName(source)); Pair2("모델", id)
+            Pair2("백엔드", engineName(engine, adapters)); Pair2("받는 곳", sourceName(source)); Pair2("모델", id); f.summary?.let { Pair2("하는 일", it) }
             f.context?.let { Pair2("최대 컨텍스트", tokens(it)) }; f.license?.let { Pair2("라이선스", it) }
             f.url?.let { TextBtn({ openLink(context, it) }, contentPadding = Tok.pad.none) { Text("모델 설명 보기") } }
         }
@@ -225,13 +227,16 @@ fun ModelFilesScreen(engine: String, source: String, id: String) {
         if (f.variants.isEmpty()) Notice("실행할 수 있는 크기 없음")
         if (f.hidden > 0) Hint("메모리보다 큰 ${f.hidden}개 제외")
         val v = f.variants.firstOrNull { it.id == pick }
+        val free = f.families.isNotEmpty(); val old = v?.parts ?: JsonObject(emptyMap()); val parts = edited ?: old
+        if (free || f.parts.isNotEmpty()) MediaSetup(f, parts, { family = it }, { edited = it })
+        val rebuild = v?.installed == true && parts != old
         if (v?.fit == "slow") Notice("메모리 부족. 디스크에서 읽어 느릴 수 있음")
         if (v?.fit == "busy") Notice("지금은 메모리 부족. 다른 프로그램을 정리해야 할 수 있음")
         if (draft != null) Notice("적용 안 된 변경을 먼저 적용하거나 버리세요.") { SoftButton("변경 검토", { nav.go(Screen.Review) }) }
         ErrorNotice(act)
-        BigButton(if (v?.installed == true) "설치됨" else "설치" + (v?.let { " (${bytes(it.bytes)})" } ?: ""), {
-            act.run { session.mergeJob(session.requireApi().installModel(engine, source, id, v!!.id)); nav.popTo { it is Screen.Backend }; if (nav.top !is Screen.Backend) nav.replace(Screen.Backend(engine)) }
-        }, enabled = online && v != null && !v.installed && v.fit != "no" && draft == null, busy = act.busy)
+        BigButton(if (rebuild) "구성 바꾸기" else if (v?.installed == true) "설치됨" else "설치" + (v?.let { " (${bytes(it.bytes)})" } ?: ""), {
+            act.run { session.mergeJob(session.requireApi().installModel(engine, source, id, v!!.id, f.family, parts.takeIf { f.parts.isNotEmpty() })); nav.popTo { it is Screen.Backend }; if (nav.top !is Screen.Backend) nav.replace(Screen.Backend(engine)) }
+        }, enabled = online && v != null && (!v.installed || rebuild) && (!free || f.family != null) && v.fit != "no" && draft == null, busy = act.busy)
     }
 }
 
@@ -255,7 +260,7 @@ fun ModelScreen(key: String) {
             Pair2("백엔드", engineName(m.str("engine"), adapters))
             files.value?.let { f -> Pair2("받은 곳", "${sourceName(f.source)}, ${f.id}"); Pair2("크기", bytes(f.bytes)) }
             m.int("max_context")?.let { Pair2("최대 컨텍스트", tokens(it)) }
-            Pair2("기능", if (media) "이미지·영상 생성" else listOfNotNull("도구".takeIf { m.bool("tools") == true }, "이미지 보기".takeIf { m.bool("vision") == true }, "생각".takeIf { m.objects("thinking").size > 1 }).joinToString(", ").ifEmpty { "대화" })
+            Pair2("기능", if (media) adapters.flatMap { it.tasks }.filter { m.str("model") in it.models }.joinToString(", ") { it.label }.ifEmpty { "이미지·영상 생성" } else listOfNotNull("도구".takeIf { m.bool("tools") == true }, "이미지 보기".takeIf { m.bool("vision") == true }, "생각".takeIf { m.objects("thinking").size > 1 }).joinToString(", ").ifEmpty { "대화" })
         }
         Label("프로파일")
         if (profiles.isNotEmpty()) ListPanel { profiles.forEachIndexed { i, p ->

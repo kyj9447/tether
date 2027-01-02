@@ -293,7 +293,10 @@ fn matches(q: &str, hay: &str) -> bool {
 }
 
 /// 엔진이 지원하는 모델을 모든 배포처에서 찾는다. 이 서버의 메모리로는 안 되는 것은 뺀다.
-pub async fn search(app: &App, engine: &str, q: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
+pub async fn search(app: &App, engine: &str, q: &str, cursor: Option<&str>, kind: Option<&str>) -> anyhow::Result<Value> {
+    if engine == "sdcpp" && (kind.is_some() || !q.trim().is_empty()) {
+        return search_media(app, q, cursor, kind).await;
+    }
     let b = budget().await;
     let fixed = |items: Vec<Value>| json!({"items": items, "next_cursor": null, "warnings": []});
     Ok(match engine {
@@ -308,18 +311,7 @@ pub async fn search(app: &App, engine: &str, q: &str, cursor: Option<&str>) -> a
                 })
                 .collect(),
         ),
-        "sdcpp" => fixed(
-            crate::media::PRESETS
-                .iter()
-                .filter(|p| matches(q, &format!("{} {}", p.repo, p.name)))
-                .map(|p| {
-                    json!({
-                        "id": p.repo, "name": p.name, "author": p.repo.split('/').next(), "official": true, "tools": null, "source": "huggingface",
-                        "kinds": kinds(p),
-                    })
-                })
-                .collect(),
-        ),
+        "sdcpp" => fixed(presets(q)),
         "flm" => fixed(
             flm_models(app)?
                 .into_iter()
@@ -357,8 +349,70 @@ pub async fn search(app: &App, engine: &str, q: &str, cursor: Option<&str>) -> a
         _ => anyhow::bail!("없는 엔진입니다"),
     })
 }
-fn kinds(p: &crate::media::Preset) -> Vec<&'static str> {
-    [(p.image, "image"), (p.edit, "edit"), (p.video, "video")].into_iter().filter(|x| x.0).map(|x| x.1).collect()
+fn presets(q: &str) -> Vec<Value> {
+    let found = crate::media::PRESETS.iter().filter(|p| matches(q, &format!("{} {} {}", p.id, p.name, labels(p))));
+    found
+        .map(|p| {
+            json!({
+                "id": p.id, "name": p.name, "author": p.repo.split('/').next(), "official": true, "tools": null, "source": "huggingface",
+                "kinds": p.tasks, "summary": format!("추천 · {}", labels(p)),
+            })
+        })
+        .collect()
+}
+
+/// Hugging Face 에서 직접 구성할 본체, 부품("part"), LoRA("lora")를 찾는다
+async fn search_media(app: &App, q: &str, cursor: Option<&str>, kind: Option<&str>) -> anyhow::Result<Value> {
+    let mut u = reqwest::Url::parse(&format!("{}/api/models", base()))?;
+    {
+        let mut p = u.query_pairs_mut();
+        p.append_pair("sort", "downloads").append_pair("limit", "50");
+        if kind == Some("lora") {
+            p.append_pair("filter", "lora");
+        }
+        if !q.trim().is_empty() {
+            p.append_pair("search", q.trim());
+        }
+        for x in ["downloads", "likes", "gated", "pipeline_tag", "lastModified", "tags"] {
+            p.append_pair("expand[]", x);
+        }
+        if let Some(c) = cursor {
+            p.append_pair("cursor", c);
+        }
+    }
+    let mut items = if kind.is_none() && cursor.is_none() { presets(q) } else { vec![] };
+    let r = match get(&client()?, u.as_str(), app.secrets.get(TOKEN).as_deref()).await {
+        Ok(r) => r,
+        // 추천 모델은 배포처가 응답하지 않아도 보인다
+        Err(e) if !items.is_empty() => return Ok(json!({"items": items, "next_cursor": null, "warnings": [why(&e)]})),
+        Err(e) => return Err(e),
+    };
+    let next = r.headers().get("link").and_then(|l| l.to_str().ok()).and_then(next_cursor);
+    let v: Value = serde_json::from_slice(&limited(r).await?)?;
+    for m in v.as_array().into_iter().flatten() {
+        let id = m["id"].as_str().unwrap_or("");
+        let tags: Vec<&str> = m["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let family = crate::media::guess(&format!("{id} {}", tags.join(" ")));
+        let (lora, makes) = (tags.contains(&"lora"), matches!(m["pipeline_tag"].as_str(), Some("text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video")));
+        let show = match kind {
+            None => !lora && !id.to_lowercase().contains("lora") && (makes || family.is_some()) && !crate::media::PRESETS.iter().any(|p| p.repo == id),
+            Some("lora") => makes || family.is_some(),
+            _ => true,
+        };
+        if !show || !valid_repo(id) {
+            continue;
+        }
+        let (author, name) = id.split_once('/').unwrap_or(("", id));
+        items.push(json!({"id": id, "name": name, "author": author, "downloads": m["downloads"], "likes": m["likes"], "updated_at": m["lastModified"],
+                          "gated": gated(m), "official": false, "source": "huggingface", "tools": null, "summary": family.filter(|_| kind != Some("part")).map(|f| format!("{} 계열", f.name))}));
+    }
+    Ok(json!({"items": items, "next_cursor": next, "warnings": []}))
+}
+
+fn labels(p: &crate::media::Preset) -> String {
+    let l: Vec<_> = crate::media::TASKS.iter().filter(|t| p.tasks.contains(&t.id)).map(|t| t.label).collect();
+    let more = if p.sound && p.tasks.contains(&"video") { "소리 포함" } else { p.edits.0 };
+    l.join(", ") + &if more.is_empty() { String::new() } else { format!(" ({more})") }
 }
 
 /// 이름에 적힌 가중치 수 (35B, 8x7B, 270M). 배포처의 값은 파일을 잘못 더해 틀릴 때가 있어 이름을 먼저 믿는다
@@ -544,7 +598,7 @@ pub fn valid_repo(s: &str) -> bool {
     let ok = |p: &str| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     s.len() <= 200 && s.split_once('/').is_some_and(|(a, b)| ok(a) && ok(b))
 }
-fn valid_path(p: &str) -> bool {
+pub fn valid_path(p: &str) -> bool {
     !p.is_empty() && p.len() < 500 && !p.contains(['\\', '\0']) && p.split('/').all(|x| !x.is_empty() && x != "." && x != "..")
 }
 
@@ -561,6 +615,10 @@ struct Repo {
     gated: bool,
     template: String,
     context: Option<u64>,
+    /// 저장소 이름과 태그. 이미지·영상 모델의 계열을 짐작하는 데 쓴다
+    about: String,
+    /// LoRA 를 불러내는 말
+    trigger: String,
     files: Vec<Remote>,
 }
 
@@ -580,6 +638,8 @@ async fn repo(app: &App, source: &str, id: &str, rev: Option<&str>) -> anyhow::R
         gated: gated(&v),
         template: v["gguf"]["chat_template"].as_str().unwrap_or("").into(),
         context: v["gguf"]["context_length"].as_u64(),
+        trigger: trigger(&v["cardData"]["instance_prompt"]),
+        about: format!("{id} {}", v["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
         files: v["siblings"]
             .as_array()
             .into_iter()
@@ -615,6 +675,8 @@ async fn repo_ms(id: &str) -> anyhow::Result<Repo> {
         gated: false,
         template: g["chat_template"].as_str().unwrap_or("").into(),
         context: g["context_length"].as_u64(),
+        about: String::new(),
+        trigger: String::new(),
         files,
     })
 }
@@ -722,7 +784,10 @@ fn group(files: &[Remote]) -> Vec<(String, String, Vec<&Remote>)> {
 
 const PREFER: [&str; 9] = ["Q4_K_M", "UD-Q4_K_M", "UD-Q4_K_XL", "Q4_K_XL", "Q4_K_S", "UD-Q4_K_S", "Q4_0", "Q5_K_M", "Q8_0"];
 
-pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn variants(app: &App, engine: &str, source: &str, id: &str, kind: Option<&str>, family: Option<&str>) -> anyhow::Result<Value> {
+    if kind.is_some() {
+        return loose_files(app, id, kind).await;
+    }
     let b = budget().await;
     let have: Vec<(String, String)> = crate::models::manifests(&app.paths)
         .into_iter()
@@ -756,13 +821,46 @@ pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow
             )
         }
         "sdcpp" => {
-            let p = crate::media::find(id).ok_or_else(|| anyhow::anyhow!("지원하지 않는 이미지·영상 모델입니다"))?;
-            let mut l = vec![];
-            for (v, _) in p.variants {
-                let n = media_files(app, p, v, Path::new("")).await?.iter().map(|f| f.size).sum();
-                l.push(var(v, v, n, n));
+            // 추천 모델이 아니면 저장소의 본체 파일을 모두 보이고, 계열은 짐작한 뒤 사용자가 고른다
+            let preset = preset(id);
+            let custom = if preset.is_none() { Some(repo(app, "huggingface", id, None).await?) } else { None };
+            let p = match (&custom, family) {
+                (None, _) => preset,
+                (_, Some(f)) => Some(crate::media::find(f).ok_or_else(|| anyhow::anyhow!("없는 계열입니다"))?),
+                (Some(r), None) => crate::media::guess(&r.about),
+            };
+            let (mut parts, mut more) = (vec![], 0);
+            if let Some(p) = p {
+                for ((id, file, flag), f) in p.parts.iter().zip(part_files(app, p).await?) {
+                    more += f;
+                    parts.push(json!({"role": crate::media::role(flag), "label": crate::media::part_label(flag), "id": id, "path": file, "bytes": f, "optional": p.whole()}));
+                }
             }
-            (l, json!({"url": page("huggingface", id), "license": p.license, "gated": false, "context": null, "tools": null, "kinds": kinds(p)}))
+            let mut l = vec![];
+            if let (Some(p), None) = (preset, &custom) {
+                let r = repo(app, "huggingface", p.repo, None).await?;
+                for (v, file) in p.variants {
+                    let n = file_in(&r, file)?.size + more;
+                    l.push(var(v, v, n, n));
+                }
+            }
+            for f in custom.iter().flat_map(|r| &r.files).filter(|f| body(f)) {
+                l.push(var(&f.path, f.path.trim_end_matches(".safetensors").trim_end_matches(".gguf"), f.size + more, f.size + more));
+            }
+            let mine = crate::models::manifests(&app.paths);
+            for v in &mut l {
+                // 같은 파일이라도 계열이 다르면 다른 모델이다
+                let m = mine.iter().find(|m| m["engine"] == engine && m["id"] == id && m["variant"] == v["id"] && (preset.is_some() || p.is_some_and(|p| m["family"] == p.id)));
+                v["installed"] = json!(m.is_some());
+                v["parts"] = m.map_or(json!({}), |m| m["parts"].clone());
+            }
+            let families: Vec<Value> = crate::media::all().filter(|_| custom.is_some()).map(|p| json!({"id": p.id, "name": p.name, "summary": labels(p)})).collect();
+            (
+                l,
+                json!({"url": page("huggingface", preset.map_or(id, |p| p.repo)), "license": custom.as_ref().map_or(preset.map(|p| p.license.to_string()), |r| r.license.clone()),
+                       "gated": custom.as_ref().is_some_and(|r| r.gated), "context": null, "tools": null, "kinds": p.map(|p| p.tasks), "summary": p.map(labels),
+                       "family": p.map(|p| p.id), "families": families, "parts": parts}),
+            )
         }
         "flm" => {
             let all = flm_models(app)?;
@@ -810,10 +908,13 @@ pub async fn variants(app: &App, engine: &str, source: &str, id: &str) -> anyhow
     };
     anyhow::ensure!(!list.is_empty(), "이 엔진으로 실행할 수 있는 파일이 없습니다");
     let ok = |v: &Value| v["fit"] == "ok";
+    // 직접 구성하는 모델은 파일 이름이 제각각이라 끝만 보고, 모르면 추천하지 않는다
+    let free = meta["families"].as_array().is_some_and(|f| !f.is_empty());
+    let named = |l: &str, p: &str| if free { l.to_lowercase().ends_with(&p.to_lowercase()) } else { l.split(" · ").next().unwrap_or("").eq_ignore_ascii_case(p) };
     let best = PREFER
         .iter()
-        .find_map(|p| list.iter().position(|v| ok(v) && v["label"].as_str().is_some_and(|l| l.split(" · ").next().unwrap_or("").eq_ignore_ascii_case(p))))
-        .or_else(|| list.iter().rposition(ok));
+        .find_map(|p| list.iter().position(|v| ok(v) && v["label"].as_str().is_some_and(|l| named(l, p))))
+        .or_else(|| list.iter().rposition(ok).filter(|_| !free));
     if let Some(i) = best.filter(|_| !list.iter().any(|v| v["recommended"] == true)) {
         list[i]["recommended"] = json!(true);
     }
@@ -832,18 +933,142 @@ fn flm_files<'a>(m: &Flm, r: &'a Repo) -> anyhow::Result<Vec<&'a Remote>> {
     m.files.iter().map(|n| r.files.iter().find(|f| f.path == *n).ok_or_else(|| anyhow::anyhow!("저장소에 필요한 파일이 없습니다: {n}"))).collect()
 }
 
-async fn media_files(app: &App, p: &crate::media::Preset, variant: &str, to: &Path) -> anyhow::Result<Vec<File>> {
-    let main = p.variants.iter().find(|v| v.0 == variant).ok_or_else(|| anyhow::anyhow!("없는 종류입니다"))?.1;
-    let want: Vec<(&str, &str)> = std::iter::once((p.repo, main)).chain(p.parts.iter().map(|x| (x.0, x.1))).collect();
-    let repos = futures_util::future::join_all(want.iter().map(|(id, _)| repo(app, "huggingface", id, None))).await;
+fn file_in<'a>(r: &'a Repo, path: &str) -> anyhow::Result<&'a Remote> {
+    r.files.iter().find(|f| f.path == path).ok_or_else(|| anyhow::anyhow!("저장소에 필요한 파일이 없습니다: {path}"))
+}
+/// 추천 모델
+fn preset(id: &str) -> Option<&'static crate::media::Preset> {
+    crate::media::PRESETS.iter().find(|p| p.id == id)
+}
+/// 계열의 기본 부품 크기
+async fn part_files(app: &App, p: &crate::media::Preset) -> anyhow::Result<Vec<u64>> {
+    let repos = futures_util::future::join_all(p.parts.iter().map(|x| repo(app, "huggingface", x.0, None))).await;
+    p.parts.iter().zip(repos).map(|(x, r)| Ok(file_in(&r?, x.1)?.size)).collect()
+}
+/// 본체로 쓸 수 있는 한 덩어리 파일. 부품과 나눈 조각, diffusers 형식은 뺀다
+fn body(f: &Remote) -> bool {
+    let p = f.path.to_lowercase();
+    // "…-VAE" 는 VAE 까지 든 본체의 이름이기도 하다
+    let vae = p.contains("vae") && f.size < GIB;
+    let not = ["text_encoder", "clip", "lora", "controlnet", "mmproj", "-of-", "diffusion_pytorch_model", "safety_checker", "embedding", "encoder"];
+    crate::media::weights(&p) && !vae && !not.iter().any(|x| p.contains(x)) && p.rsplit('/').next() != Some("model.safetensors")
+}
+/// 부품이나 LoRA 로 고를 파일들
+async fn loose_files(app: &App, id: &str, kind: Option<&str>) -> anyhow::Result<Value> {
+    let lora = kind == Some("lora");
+    let r = repo(app, "huggingface", id, None).await?;
+    let have = crate::lora::list(&app.paths);
+    let l: Vec<Value> = r
+        .files
+        .iter()
+        .filter(|f| crate::media::weights(&f.path) && !f.path.contains("-of-") && (!lora || f.path.ends_with(".safetensors")))
+        .map(|f| json!({"id": f.path, "label": f.path, "bytes": f.size, "fit": "ok", "recommended": false, "installed": lora && have.iter().any(|m| m["repo"] == id && m["file"] == f.path.as_str())}))
+        .collect();
+    anyhow::ensure!(!l.is_empty(), "쓸 수 있는 파일이 없습니다");
+    let family = crate::media::guess(&r.about);
+    Ok(json!({"engine": "sdcpp", "source": "huggingface", "id": id, "variants": l, "hidden": 0, "url": page("huggingface", id), "license": r.license, "gated": r.gated,
+              "context": null, "tools": null, "summary": family.map(|f| format!("{} 계열", f.name))}))
+}
+
+/// 이미지·영상 모델의 구성: 계열과, 기본값 대신 쓸 부품 {"vae": {"id", "path"}}. null 은 본체에 든 것을 쓴다는 뜻이다.
+pub struct Setup {
+    pub family: &'static crate::media::Preset,
+    pub parts: Value,
+}
+/// 요청에 없는 것은 전에 받은 구성을 따른다
+pub fn setup(app: &App, id: &str, variant: &str, family: Option<&str>, parts: Option<&Value>) -> Result<Setup, String> {
+    let old = |k: &str| {
+        let m = crate::models::manifests(&app.paths).into_iter().find(|m| m["engine"] == "sdcpp" && m["id"] == id && m["variant"] == variant && family.is_none_or(|f| m["family"] == f || preset(id).is_some()))?;
+        Some(m[k].clone())
+    };
+    let p = match preset(id) {
+        Some(p) if p.variants.iter().any(|v| v.0 == variant) => p,
+        Some(_) => return Err("없는 종류입니다".into()),
+        None => {
+            if !valid_repo(id) || !valid_path(variant) || !crate::media::weights(variant) {
+                return Err("모델 이름이 올바르지 않습니다".into());
+            }
+            let f = family.map(String::from).or_else(|| old("family")?.as_str().map(String::from)).ok_or("모델의 계열을 고르세요")?;
+            crate::media::find(&f).ok_or("없는 계열입니다")?
+        }
+    };
+    let parts = parts.cloned().or_else(|| old("parts")).filter(|v| !v.is_null()).unwrap_or(json!({}));
+    let all = parts.as_object().ok_or("parts 가 올바르지 않습니다")?;
+    for (k, v) in all {
+        let known = p.parts.iter().any(|x| crate::media::role(x.2) == k);
+        let (r, f) = (v["id"].as_str().unwrap_or(""), v["path"].as_str().unwrap_or(""));
+        let ok = if v.is_null() { p.whole() } else { valid_repo(r) && valid_path(f) && crate::media::weights(f) };
+        if !known || !ok {
+            return Err(format!("쓸 수 없는 부품입니다: {}", clip(k, 40)));
+        }
+    }
+    Ok(Setup { family: p, parts })
+}
+
+async fn media_files(app: &App, id: &str, s: &Setup, variant: &str, to: &Path) -> anyhow::Result<Vec<File>> {
+    let p = s.family;
+    let (from, main) = match preset(id) {
+        Some(p) => (p.repo, p.variants.iter().find(|v| v.0 == variant).ok_or_else(|| anyhow::anyhow!("없는 종류입니다"))?.1),
+        None => (id, variant),
+    };
+    // (저장소, 파일, 바꾼 부품이면 그 자리)
+    let mut want: Vec<(&str, &str, Option<&str>)> = vec![(from, main, None)];
+    for x in p.parts {
+        let role = crate::media::role(x.2);
+        match s.parts.get(role) {
+            None => want.push((x.0, x.1, None)),
+            Some(Value::Null) => {}
+            Some(v) => want.push((v["id"].as_str().unwrap_or(""), v["path"].as_str().unwrap_or(""), Some(role))),
+        }
+    }
+    let repos = futures_util::future::join_all(want.iter().map(|w| repo(app, "huggingface", w.0, None))).await;
     want.iter()
         .zip(repos)
-        .map(|((id, n), r)| {
+        .map(|((id, n, role), r)| {
             let r = r?;
-            let f = r.files.iter().find(|f| f.path == *n).ok_or_else(|| anyhow::anyhow!("저장소에 필요한 파일이 없습니다: {n}"))?;
-            remote_file(&r, id, f, to)
+            let mut f = remote_file(&r, id, file_in(&r, n)?, to)?;
+            if let Some(role) = role {
+                f.path = to.join("parts").join(role).join(n.rsplit('/').next().unwrap_or(n));
+            }
+            Ok(f)
         })
         .collect()
+}
+/// 받은 뒤 부품 폴더를 고른 구성과 똑같이 맞춘다
+fn settle_parts(s: &Setup, dir: &Path) -> std::io::Result<()> {
+    for x in s.family.parts {
+        let role = crate::media::role(x.2);
+        let d = dir.join("parts").join(role);
+        let Some(v) = s.parts.get(role) else {
+            if d.exists() {
+                std::fs::remove_dir_all(&d)?;
+            }
+            continue;
+        };
+        std::fs::create_dir_all(&d)?;
+        let keep = v["path"].as_str().and_then(|p| p.rsplit('/').next());
+        for e in std::fs::read_dir(&d)?.flatten() {
+            if e.file_name().to_str() != keep {
+                std::fs::remove_file(e.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// LoRA 파일 하나를 받는다. (크기, 짐작한 계열 이름)
+pub async fn fetch_lora(app: &App, ctx: &Ctx, id: &str, file: &str, dir: &Path) -> anyhow::Result<(u64, Option<&'static str>, String)> {
+    let r = repo(app, "huggingface", id, None).await?;
+    let f = remote_file(&r, id, file_in(&r, file)?, dir)?;
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let n = get_all(app, ctx, name, &[f], dir, app.secrets.get(TOKEN).as_deref()).await?;
+    Ok((n, crate::media::guess(&r.about).map(|f| f.name), r.trigger))
+}
+
+/// 배포 페이지에 적힌 말을 지시문에 넣을 수 있게 다듬는다
+fn trigger(v: &Value) -> String {
+    let s: String = v.as_str().unwrap_or("").chars().filter(|c| !matches!(c, '<' | '>')).collect();
+    clip(s.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(','), 200).to_string()
 }
 
 /// 그림을 읽는 모델이면 함께 받을 그림 변환기. 정밀도는 F16 이면 충분하다
@@ -949,7 +1174,8 @@ pub struct Fetched {
     pub bytes: u64,
 }
 
-pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, source: &str, id: &str, variant: &str, dir: &Path) -> anyhow::Result<Fetched> {
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, source: &str, id: &str, variant: &str, setup: Option<&Setup>, dir: &Path) -> anyhow::Result<Fetched> {
     let token = app.secrets.get(TOKEN);
     if engine == "snowllm" {
         return fetch_snow(app, ctx, id, variant, dir, token).await;
@@ -960,12 +1186,21 @@ pub async fn fetch_model(app: &App, ctx: &Ctx, engine: &str, source: &str, id: &
     let short = id.rsplit('/').next().unwrap_or(id);
     let d = dir.to_string_lossy();
     if engine == "sdcpp" {
-        let p = crate::media::find(id).ok_or_else(|| anyhow::anyhow!("지원하지 않는 이미지·영상 모델입니다"))?;
-        let bytes = get_all(app, ctx, short, &media_files(app, p, variant, dir).await?, dir, token.as_deref()).await?;
-        let file = p.variants.iter().find(|v| v.0 == variant).map_or("", |v| v.1);
+        let s = setup.ok_or_else(|| anyhow::anyhow!("지원하지 않는 이미지·영상 모델입니다"))?;
+        let p = s.family;
+        if p.fps_used() {
+            engine::ffmpeg(app, ctx).await?;
+        }
+        let bytes = get_all(app, ctx, short, &media_files(app, id, s, variant, dir).await?, dir, token.as_deref()).await?;
+        settle_parts(s, dir)?;
+        let ready = preset(id).and_then(|p| p.variants.iter().find(|v| v.0 == variant));
+        let file = ready.map_or(variant, |v| v.1);
         return Ok(Fetched {
-            name: format!("{} {variant}", p.name),
-            model: Some(p.repo.into()),
+            name: match ready {
+                Some(_) => format!("{} {variant}", p.name),
+                None => Path::new(variant).file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            },
+            model: Some(p.id.into()),
             settings: json!({"model_dir": d, "checkpoint": file}),
             efforts: vec![],
             template: false,

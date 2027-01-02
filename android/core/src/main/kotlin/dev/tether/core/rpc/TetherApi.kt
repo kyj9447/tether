@@ -66,9 +66,15 @@ class TetherApi(private val rpc: RpcClient) {
     suspend fun engines() = call("engine.list", 60_000).decode(Engines.serializer()).items
     suspend fun installEngine(id: String, variant: String? = null) = call("engine.install") { put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
     suspend fun removeEngine(id: String) { call("engine.remove", 120_000) { put("id", id) } }
-    suspend fun searchModels(engine: String, query: String, cursor: String?) = call("model.search", 60_000) { put("engine", engine); put("query", query); put("cursor", cursor) }.decode(ModelPage.serializer())
-    suspend fun modelFiles(engine: String, source: String, id: String) = call("model.files", 60_000) { put("engine", engine); put("source", source); put("id", id) }.decode(ModelFiles.serializer())
-    suspend fun installModel(engine: String, source: String, id: String, variant: String) = call("model.install") { put("engine", engine); put("source", source); put("id", id); put("variant", variant) }.decode(JobReply.serializer()).job
+    /** [kind]: null 모델, "part" 부품, "lora" */
+    suspend fun searchModels(engine: String, query: String, cursor: String?, kind: String? = null) = call("model.search", 60_000) { put("engine", engine); put("query", query); put("cursor", cursor); if (kind != null) put("kind", kind) }.decode(ModelPage.serializer())
+    suspend fun modelFiles(engine: String, source: String, id: String, kind: String? = null, family: String? = null) = call("model.files", 60_000) { put("engine", engine); put("source", source); put("id", id); if (kind != null) put("kind", kind); if (family != null) put("family", family) }.decode(ModelFiles.serializer())
+    suspend fun installModel(engine: String, source: String, id: String, variant: String, family: String? = null, parts: JsonObject? = null) = call("model.install") { put("engine", engine); put("source", source); put("id", id); put("variant", variant); if (family != null) put("family", family); if (parts != null) put("parts", parts) }.decode(JobReply.serializer()).job
+    suspend fun loras() = call("lora.list").decode(Loras.serializer()).items
+    suspend fun installLora(id: String, path: String) = call("lora.install") { put("id", id); put("path", path) }.decode(JobReply.serializer()).job
+    suspend fun removeLora(id: String) { call("lora.remove", 60_000) { put("id", id) } }
+    /** 모델을 작게 한 번 실행한다. 결과는 작업에 담긴다. */
+    suspend fun trial(id: String) = call("media.trial") { put("id", id) }.decode(JobReply.serializer()).job
     suspend fun models() = call("model.list").decode(Models.serializer()).items
     suspend fun removeModel(key: String, force: Boolean) { call("model.remove", 120_000) { put("key", key); put("force", force) } }
     suspend fun jobs() = call("job.list").decode(Jobs.serializer()).items

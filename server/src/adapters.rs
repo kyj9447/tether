@@ -17,6 +17,8 @@ pub struct Field {
     pub max: Option<f64>,
     pub restart: bool,
     pub group: &'static str,
+    /// 이 모델들에만 있는 항목. 비어 있으면 모두
+    pub models: Vec<&'static str>,
 }
 
 pub struct Adapter {
@@ -32,9 +34,14 @@ pub struct Adapter {
 }
 
 fn f(key: &'static str, kind: &'static str, label: &'static str, group: &'static str, default: Value, help: &'static str) -> Field {
-    Field { key, label, help, kind, required: false, default, options: vec![], min: None, max: None, restart: false, group }
+    Field { key, label, help, kind, required: false, default, options: vec![], min: None, max: None, restart: false, group, models: vec![] }
 }
 impl Field {
+    /// 조건에 맞는 이미지·영상 모델에만
+    fn only(mut self, f: impl Fn(&crate::media::Preset) -> bool) -> Self {
+        self.models = crate::media::models(f);
+        self
+    }
     fn req(mut self) -> Self {
         self.required = true;
         self
@@ -184,6 +191,8 @@ fn engines() -> Vec<Adapter> {
 }
 
 fn media() -> Adapter {
+    let makes = |p: &crate::media::Preset| p.kind == crate::media::Kind::Diffusion;
+    let flash = |p: &crate::media::Preset| p.flash;
     Adapter {
         id: "sdcpp",
         name: "stable-diffusion.cpp",
@@ -195,9 +204,19 @@ fn media() -> Adapter {
             fixed("model_dir", "모델 폴더"),
             fixed("checkpoint", "체크포인트"),
             device(&[GPU, ("cpu", "CPU (매우 느림)")]),
-            f("width", "int", "기본 가로(px)", "생성", json!(0), "0 이면 자동").range(0.0, 2048.0),
-            f("height", "int", "기본 세로(px)", "생성", json!(0), "0 이면 자동").range(0.0, 2048.0),
-            f("steps", "int", "생성 단계", "생성", json!(0), "0 이면 권장값").range(0.0, 100.0),
+            f("width", "int", "기본 가로(px)", "생성", json!(0), "0 이면 자동").range(0.0, 2048.0).only(makes),
+            f("height", "int", "기본 세로(px)", "생성", json!(0), "0 이면 자동").range(0.0, 2048.0).only(makes),
+            f("steps", "int", "생성 단계", "생성", json!(0), "0 이면 권장값").range(0.0, 100.0).only(|p| makes(p) && !p.flash),
+            f("steps_flash", "enum", "생성 단계", "생성", json!("6"), "").options(&[("4", "4 (빠름)"), ("6", "6"), ("8", "8 (정교함)")]).only(flash),
+            f("guidance", "float", "지시 따르기 (CFG)", "생성", json!(0), "0 이면 권장값").range(0.0, 30.0).only(|p| makes(p) && !p.flash),
+            f("negative", "string", "피할 것 (영어)", "생성", json!(""), "").only(|p| makes(p) && !p.flash),
+            f("prefix", "string", "지시 앞에 붙일 말 (영어)", "생성", json!(""), "").only(makes),
+            f("loras", "loras", "LoRA", "생성", json!([]), "").only(makes),
+            f("seconds", "float", "기본 길이(초)", "생성", json!(0), "0 이면 자동").range(0.0, 10.0).only(|p| p.tasks.iter().any(|t| matches!(*t, "video" | "v2v"))),
+            f("sound", "bool", "소리 만들기", "생성", json!(true), "").only(|p| p.sound && p.tasks.contains(&"video")),
+            f("strength", "float", "원본 윤곽 따르기", "생성", json!(crate::media::STRENGTH), "높을수록 원본에 가까움").range(0.1, 2.0).only(|p| p.tasks.contains(&"v2v") && !p.sound),
+            f("scale", "enum", "기본 배율", "생성", json!("2"), "").options(&[("2", "2배"), ("3", "3배"), ("4", "4배")]).only(|p| !makes(p)),
+            f("window", "enum", "함께 처리할 프레임", "생성", json!("1"), "많을수록 덜 깜빡이지만 훨씬 느림").options(&[("1", "1 (빠름)"), ("5", "5"), ("9", "9")]).only(|p| p.tasks.contains(&"video_upscale")),
             f("timeout_s", "int", "제한 시간(초)", "시간 제한", json!(3600), "").range(10.0, 86_400.0),
         ],
     }
@@ -305,12 +324,13 @@ impl Adapter {
                 "options": if x.options.is_empty() { Value::Null } else {
                     x.options.iter().map(|(v, l)| json!({"value": v, "label": l})).collect() },
                 "min": num(x.min), "max": num(x.max),
-                "apply": if x.restart { "restart" } else { "immediate" }, "group": x.group,
+                "apply": if x.restart { "restart" } else { "immediate" }, "group": x.group, "models": x.models,
             })).collect::<Vec<_>>(),
+            "tasks": if self.media { crate::media::tasks_json() } else { json!([]) },
         })
     }
 }
 
 fn num(v: Option<f64>) -> Value {
-    v.map(|x| json!(x as i64)).unwrap_or(Value::Null)
+    v.map(|x| if x.fract() == 0.0 { json!(x as i64) } else { json!(x) }).unwrap_or(Value::Null)
 }

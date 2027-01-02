@@ -80,13 +80,21 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, prepare:bool, warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유다. `prepare` 가 true 면 서버 사전 준비로 풀리며, `supported` 도 true 면 지금은 CPU 로만 쓸 수 있다는 뜻이다.
 - `engine.install {id, variant?}` → `{job:Job}`. 이미 있으면 최신 버전으로 바꾼다.
 - `engine.remove {id}` → `{}` (쓰는 모델이 있으면 `conflict`)
-- `model.search {engine, query, cursor?}` → `{items:[{id, name, author, source, downloads, likes, updated_at, gated, official, tools|null, params:int|null, fit|null}], next_cursor, warnings:[string]}`. 그 백엔드가 지원하는 배포처를 모두 찾아 섞는다. 호스트 메모리에 들어가지 않는 모델은 뺀다. 한 배포처가 실패하면 나머지만 주고 `warnings` 에 적는다. `snowllm`, `strata`, `flm`, `sdcpp` 는 정해진 목록이며, `snowllm` 과 `strata` 는 설치해야 목록을 볼 수 있다.
+- `model.search {engine, query, cursor?}` → `{items:[{id, name, author, source, downloads, likes, updated_at, gated, official, tools|null, params:int|null, fit|null}], next_cursor, warnings:[string]}`. 그 백엔드가 지원하는 배포처를 모두 찾아 섞는다. 호스트 메모리에 들어가지 않는 모델은 뺀다. 한 배포처가 실패하면 나머지만 주고 `warnings` 에 적는다. `sdcpp` 는 추천 모델을 먼저 주고 이어서 Hugging Face 를 찾는다. `snowllm`, `strata`, `flm` 는 정해진 목록이며, `snowllm` 과 `strata` 는 설치해야 목록을 볼 수 있다.
 - `model.files {engine, source, id}` → `{engine, source, id, url, license, gated, context|null, tools, vision, hidden, variants:[{id, label, bytes, fit:"ok"|"busy"|"slow", recommended, installed}]}`. `slow` 는 메모리에 다 들어가지 않아 일부를 디스크에서 읽는다는 뜻이며 `strata` 만 쓴다. `hidden` 은 메모리보다 커서 뺀 수.
 - `model.install {engine, source, id, variant}` → `{job:Job}`. 백엔드가 없으면 먼저 설치하고, 다 받으면 모델과 기본 프로파일을 등록한다.
+- `sdcpp` 는 모델을 직접 구성할 수 있다.
+  - `model.files` 에 `family` 를 주면 그 계열로 계산한다. 추천 모델이 아니면 답에 `family`(짐작, 없으면 null), `families`(고를 수 있는 계열), `parts`(함께 쓰는 파일과 기본값)가 있다. 설치한 변형에는 설치할 때 고른 `parts` 가 있다.
+  - `model.install` 의 `family` 와 `parts` 로 계열과 텍스트 인코더·VAE 를 정한다. 생략하면 전에 설치한 값, 없으면 기본값이다. 이미 받은 모델에 다시 부르면 바뀐 파일만 받는다.
+  - `model.search` 와 `model.files` 의 `kind:"part"|"lora"` 는 함께 쓰는 파일이나 LoRA 로 쓸 파일을 찾는다.
+  - 받는 파일은 `.safetensors` 와 `.gguf` 뿐이다(LoRA 는 `.safetensors`).
+  - 직접 구성한 모델의 `models[].model` 은 저장소가 아니라 계열 id 다.
+- `lora.list {}` → `{items:[{id, name, repo, file, family, trigger, bytes}]}`(`trigger` 는 배포 페이지에 적힌 호출어로, 쓸 때 지시 앞에 자동으로 붙는다), `lora.install {id, path}` → `{job:Job}`, `lora.remove {id}` → `{}` (쓰던 프로파일에서도 뺀다)
+- `media.trial {id}` → `{job:Job}`. 이미지·영상 프로파일로 작은 결과물을 하나 만든다. 끝나면 Job 의 `result` 가 `{path, image, kind, elapsed_ms}` 다.
 - 내용(SHA-256)이 같은 파일은 다시 받지 않고 하드 링크로 함께 쓴다. 어느 백엔드, 배포처로 받았는지는 따지지 않으며, 읽을 수 있으면 같은 호스트의 다른 계정이 공유한 파일도 쓴다.
 - `model.list {}` → `{items:[{key, engine, source, id, variant, name, bytes, ready, profiles:[profile_id]}]}`; `model.remove {key, force}` → `{}` (파일, 모델, 프로파일을 함께 지운다. 작업 중이면 `busy`)
-- `job.list {}` → `{items:[Job]}`; `job.cancel {id}`, `job.retry {id}`. 한 번에 하나씩 실행하고, 데몬이 재시작하면 받던 곳부터 잇는다. 바뀔 때마다 `job.changed` 알림을 보낸다.
-- Job = `{id, kind:"engine"|"model", title, params, state:"queued"|"running"|"done"|"failed"|"cancelled", step, done, total, error|null, log:[string], created_at}`
+- `job.list {}` → `{items:[Job]}`; `job.cancel {id}`, `job.retry {id}`. 설치와 내려받기는 한 번에 하나씩 실행하고(시험 실행은 기다리지 않고 따로 하나씩), 데몬이 재시작하면 받던 곳부터 잇는다. 바뀔 때마다 `job.changed` 알림을 보낸다.
+- Job = `{id, kind:"engine"|"model"|"lora"|"trial", title, params, state:"queued"|"running"|"done"|"failed"|"cancelled", step, done, total, error|null, result|null, log:[string], created_at}`
 - 동의가 필요한 모델은 비밀값 `hf_token` 을 쓴다.
 
 ### 워크스페이스 (`project`)
@@ -150,6 +158,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - `profiles[].name` 은 별명이다. 대소문자를 무시하고 겹칠 수 없다. 서브에이전트도 이 이름으로 고른다.
 - `thinking` 은 모델의 목록 중 허용할 것이다.
 - 이미지·영상 모델(`media` 백엔드)의 프로파일은 `id, model_id, name, settings` 만 쓰고 기본 프로파일이 될 수 없다.
+- 대화 프로파일의 `media` 는 이미지·영상 작업마다 쓸 프로파일이다: `{작업: profile_id | "off"}`. 없는 작업은 자동이며, 할 수 있는 모델을 프로파일 순서대로 모두 쓸 수 있고 첫 번째가 기본이다. 작업은 `image`(생성), `edit`(수정), `upscale`, `video`(생성), `v2v`(영상 수정), `talk`(음성 영상), `video_upscale`. 프로파일을 지우면 그것을 가리키던 선택도 지운다.
 - schema 1(0.1.x 의 `backends`, `catalog`)은 읽을 때 옮긴다. 다음에 적용할 때 schema 2 로 저장하므로 그 전에는 0.1.4 로 되돌려도 그대로 쓸 수 있다.
 
 자동 시험은 환경 변수 `TETHER_TEST_ADAPTERS` 가 있을 때만 `mock`, `openai`, `command` 를 쓴다. 제품에서는 나타나지 않는다.
@@ -157,14 +166,14 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 
 검사 규칙(최소): ID 형식·중복·참조, 별명 중복, 모델 파일 존재, `context_per_slot` ≤ 모델의 `max_context`, `max_output_tokens` 와 `compact_at` < 컨텍스트, thinking 참조, 없는 비밀값, 예상 메모리 초과(warning).
 
-Adapter = `{id, name, managed, media, description, fields:[Field]}`
-Field = `{key, label, help, type:"string"|"int"|"float"|"bool"|"enum"|"path"|"fixed"|"secret"|"string_list"|"string_map", required, default, options:[{value,label}]|null, min|null, max|null, apply:"immediate"|"restart", group}`
+Adapter = `{id, name, managed, media, description, fields:[Field], tasks:[{id, label, models:[모델 id]}]}`. `tasks` 는 이미지·영상 백엔드에만 있다.
+Field = `{key, label, help, type:"string"|"int"|"float"|"bool"|"enum"|"path"|"fixed"|"secret"|"string_list"|"string_map"|"loras", required, default, options:[{value,label}]|null, min|null, max|null, apply:"immediate"|"restart", group, models:[모델 id]}`. `models` 가 비어 있지 않으면 그 모델의 프로파일에만 보인다. `loras` 의 값은 `[{id, strength}]` 이며 강도는 -2 ~ 2 다.
 `fixed` 는 설치가 정하는 값이라 앱은 보여 주기만 한다. 앱은 이 정보로 프로파일 설정 화면을 만든다. 앱에 백엔드별 화면을 고정하지 않는다.
 
 시험용 mock scenario: `echo`, `markdown`, `tool_read`, `tool_shell`, `tool_edit`, `long`(긴 출력), `error`, `disconnect`(스트림 중단).
 
 ## 7. 도구와 권한
-도구: `read_file`, `list_files`, `search`, `write_file`, `edit_file`, `shell`. 이미지 모델이 있으면 `generate_image`, `edit_image`, `generate_video`, 모델이 그림을 볼 수 있으면 `view_image`. 부모 세션에는 `subagent {task, profile?, thinking?}`: 프로파일을 생략하면 세션과 같은 것을 쓴다. 서브에이전트는 다시 서브에이전트를 부를 수 없다.
+도구: `read_file`, `list_files`, `search`, `write_file`, `edit_file`, `shell`. 쓸 모델이 있는 작업마다 `generate_image`, `edit_image`, `upscale_image`, `generate_video`, `edit_video`, `talking_video`, `upscale_video`(뒤의 셋은 ffmpeg 도 있어야 한다), 모델이 그림을 볼 수 있으면 `view_image`(영상이면 한 장면). 윤곽선만 보는 모델로 `edit_video` 를 부르면, 그 작업에서 아직 보지 않은 영상일 때 실행하지 않고 한 장면을 먼저 보여 준다. 부모 세션에는 `subagent {task, profile?, thinking?}`: 프로파일을 생략하면 세션과 같은 것을 쓴다. 서브에이전트는 다시 서브에이전트를 부를 수 없다.
 파일 도구는 심볼릭 링크를 풀어서 워크스페이스 밖이면 거부. `shell` 과 그 자식은 Landlock 으로 워크스페이스, 세션 임시 폴더, 도구 캐시, `/dev/shm`, `write_paths` 에만 쓴다. 유닉스 소켓은 seccomp 로 막는다(`user_services` 이면 막지 않으며, 이때 밖에 쓰는 것을 막는다고 보장하지 못한다). 읽기와 인터넷은 허용한다. Landlock ABI 3(커널 6.2) 미만이면 실행을 거부하고 `system.status.warnings` 에 알린다.
 `ask`: 쓰기·편집·이미지·영상·shell 승인. `auto_edit`: shell 만 승인. `full`: 승인 없음. 중단하면 자식 프로세스 그룹까지 종료.
 

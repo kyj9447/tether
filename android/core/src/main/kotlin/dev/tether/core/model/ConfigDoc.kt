@@ -37,12 +37,22 @@ object ConfigDoc {
     }
 
     fun removeProfile(doc: JsonObject, id: String): JsonObject {
-        val out = doc.with("profiles", JsonArray(doc.objects("profiles").filterNot { it.str("id") == id }))
+        val out = doc.with("profiles", JsonArray(doc.objects("profiles").filterNot { it.str("id") == id }.map { p ->
+            val m = p.obj("media"); if (m.none { (_, v) -> v == JsonPrimitive(id) }) p else p.with("media", JsonObject(m.filterValues { it != JsonPrimitive(id) }))
+        }))
         return if (doc.str("default_profile_id") == id) out.with("default_profile_id", chat(out).firstOrNull()?.get("id") ?: JsonNull) else out
     }
 
     /** 대화에 쓰는 프로파일. 이미지·영상 모델은 도구로만 쓰이며 thinking 이 없다. 0.2.1 까지의 서버는 그 모델에도 "기본" 하나를 적었으므로 프로파일도 본다. */
     fun chat(doc: JsonObject) = profiles(doc).filter { it["thinking"] != null && modelOf(doc, it)?.objects("thinking").orEmpty().isNotEmpty() }
+
+    /** 이 작업에 쓸 수 있는 이미지·영상 프로파일 */
+    fun mediaProfiles(doc: JsonObject, task: dev.tether.core.model.MediaTask) = profiles(doc).filter { modelOf(doc, it)?.str("model") in task.models }
+
+    /** 이미지·영상 작업에 쓸 프로파일을 정한다. null 이면 자동, "off" 면 쓰지 않는다. */
+    fun pinMedia(doc: JsonObject, id: String, task: String, to: String?): JsonObject = profile(doc, id)?.let { p ->
+        val m = p.obj("media"); putProfile(doc, p.with("media", JsonObject(if (to == null) m - task else m + (task to JsonPrimitive(to)))))
+    } ?: doc
 
     fun setDefault(doc: JsonObject, id: String) = doc.with("default_profile_id", JsonPrimitive(id))
 

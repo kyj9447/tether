@@ -46,5 +46,15 @@ install) # 버전 종류 압축파일
 	mv "$t" "$DIR/versions/$v"
 	activate "$v"
 	;;
+ffmpeg) # 압축파일
+	t="$DIR/tools.new"
+	rm -rf "$t"
+	mkdir -p "$t" "$DIR/tools"
+	unz "$2" "$t" || die "압축을 풀지 못했습니다"
+	for f in "$t"/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-*; do [ -f "$f" ] && break; done
+	chmod +x "$f" && "$f" -hide_banner -version >&2 || die "ffmpeg 을 실행할 수 없습니다"
+	mv "$f" "$DIR/tools/ffmpeg"
+	rm -rf "$t"
+	;;
 remove) rm -rf "$DIR" ;;
 esac
