@@ -47,7 +47,7 @@ def archive(tag):
 
 class Web(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    log, cut, slow, tag, bad_hash, files = [], {}, 0, "b1", False, {}
+    log, cut, slow, tag, bad_hash, files, sd_ready = [], {}, 0, "b1", False, {}, True
 
     def log_message(self, *a):
         pass
@@ -81,13 +81,11 @@ class Web(http.server.BaseHTTPRequestHandler):
             t = u.path.rsplit("/", 1)[1]
             n = f"llama-{t}-bin-ubuntu-{'arm64' if os.uname().machine == 'aarch64' else 'x64'}.tar.gz"
             b = W.files.setdefault("/dl/" + n, archive(t))
-            return self.out(json.dumps({"assets": [{"name": n, "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/" + n}]}).encode())
-        if u.path == "/strata/releases/latest":
-            return self.out(b'{"tag_name": "v9.9.9"}')
-        if u.path == "/strata/releases/tags/v9.9.9":
+            return self.out(json.dumps({"tag_name": t, "assets": [{"name": n, "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/" + n}]}).encode())
+        if u.path in ("/strata/releases/latest", "/strata/releases/tags/v9.9.9"):
             b = (Path(__file__).parent / "fake_strata.sh").read_text().replace("#ENGINE", ENGINE.split("\n", 3)[3].replace("VER", "strata")).encode()
             W.files["/dl/install.sh"] = b
-            return self.out(json.dumps({"assets": [{"name": "install.sh", "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/install.sh"}]}).encode())
+            return self.out(json.dumps({"tag_name": "v9.9.9", "assets": [{"name": "install.sh", "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "browser_download_url": base + "/dl/install.sh"}]}).encode())
         if u.path == "/api/models":
             if q.get("filter") != "gguf":
                 hit = [r for r in SEED if q.get("search", "").lower() in r.lower() and (q.get("filter") != "lora" or "Lora" in r)]
@@ -100,10 +98,12 @@ class Web(http.server.BaseHTTPRequestHandler):
         if u.path == "/ms/api/v1/models/acme/Only-MS-GGUF/repo/files":
             fs = [{"Path": n, "Size": len(b), "Sha256": hashlib.sha256(b).hexdigest(), "Type": "blob"} for n, b in MODEL.items()]
             return self.out(json.dumps({"Code": 200, "Data": {"Files": fs}}).encode())
-        if u.path == "/sd/releases/latest":
-            return self.out(b'{"tag_name": "master-1-abc"}')
-        if u.path == "/sd/releases/tags/master-1-abc":
-            return self.out(json.dumps({"assets": [W.asset(base, "sd-master-abc-bin-Linux-Ubuntu-24.04-x86_64.zip", {"sd-cli": SD})]}).encode())
+        if u.path.startswith("/sd/releases"):
+            # 가장 새 릴리스는 파일이 아직 올라오는 중이다
+            f = W.asset(base, "sd-master-abc-bin-Linux-Ubuntu-24.04-x86_64.zip", {"sd-cli": SD})
+            new = {"tag_name": "master-2-def", "assets": [{**f, "state": "starter"}, {**f, "name": "sd-master-def-bin-win-cpu-x64.zip"}]}
+            old = {"tag_name": "master-1-abc", "assets": [f] if W.sd_ready else []}
+            return self.out(json.dumps({"latest": new, "master-1-abc": old}.get(u.path.rsplit("/", 1)[1], [{**old, "draft": True, "tag_name": "x"}, new, old])).encode())
         if u.path == "/pypi/imageio-ffmpeg/json":
             a = W.asset(base, "imageio_ffmpeg-9-py3-none-manylinux_2_28_x86_64.whl", {"imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9": "#!/bin/sh\necho ffmpeg test\n"})
             return self.out(json.dumps({"urls": [{"filename": "x.tar.gz"}, {"filename": a["name"], "url": a["browser_download_url"], "size": a["size"], "digests": {"sha256": a["digest"][7:]}}]}).encode())
@@ -157,7 +157,7 @@ SEED = {"acme/My-SDXL": ["my xl.safetensors", "vae/diffusion_pytorch_model.safet
 
 class T(unittest.TestCase):
     def setUp(self):
-        Web.log, Web.cut, Web.slow, Web.tag, Web.bad_hash, Web.files = [], {}, 0, "b1", False, {}
+        Web.log, Web.cut, Web.slow, Web.tag, Web.bad_hash, Web.files, Web.sd_ready = [], {}, 0, "b1", False, {}, True
         self.web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
         threading.Thread(target=self.web.serve_forever, daemon=True).start()
         b = f"http://127.0.0.1:{self.web.server_port}"
@@ -316,8 +316,11 @@ class T(unittest.TestCase):
         e = self.engine("sdcpp")
         if not e["supported"]:
             self.skipTest(e["reason"])
+        # 가장 새 릴리스의 파일이 아직 없으면 그 앞의 것을 쓰고, 파일이 없는 실행 방식은 보이지 않는다
+        self.assertEqual((e["latest"], e["variants"]), ("master-1-abc", ["cpu"]))
         j = self.job(self.rpc("engine.install", id="sdcpp", variant="cpu")["job"]["id"], "done", "failed")
         self.assertEqual(j["state"], "done", j)
+        self.assertEqual(self.engine("sdcpp")["installed"], {"version": "master-1-abc", "variant": "cpu"})
         tool = self.home / "t 공백/share/engines/sdcpp/tools/ffmpeg"
         self.assertFalse(tool.exists())
         r = self.rpc("model.search", engine="sdcpp", query="영상 업스케일")["items"]
@@ -336,6 +339,14 @@ class T(unittest.TestCase):
         self.rpc("model.remove", key=m["id"])
         self.rpc("engine.remove", id="sdcpp")
         self.assertFalse(tool.exists())
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x86_64 전용 백엔드")
+    def test_engine_without_files_is_not_offered(self):
+        Web.sd_ready = False
+        self.env.update(TETHER_SD_API=f"http://127.0.0.1:{self.web.server_port}/sd")
+        e = self.engine("sdcpp")
+        self.assertEqual((e["supported"], e["prepare"], e["latest"]), (False, False, None))
+        self.assertTrue(e["reason"])
 
     @unittest.skipUnless(os.uname().machine == "x86_64", "x86_64 전용 백엔드")
     def test_custom_media(self):

@@ -77,7 +77,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 
 ### 백엔드와 모델
 백엔드는 `llama_cpp`, `halogen`, `snowllm`, `strata`, `flm`(NPU), `sdcpp`(이미지·영상)로, 배포처는 `huggingface`, `modelscope` 로 정해져 있다. 설치 스크립트는 실행 파일에 들어 있다. 이름·주소·실행 파일을 직접 적는 항목은 없다.
-- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, prepare:bool, warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유다. `prepare` 가 true 면 서버 사전 준비로 풀리며, `supported` 도 true 면 지금은 CPU 로만 쓸 수 있다는 뜻이다.
+- `engine.list {}` → `{items:[{id, name, description, homepage, source, license, need_gib, media, supported, reason|null, prepare:bool, warning|null, variants:[string], recommended, installed:{version, variant}|null, latest|null, models}]}`. `reason` 은 이 호스트에서 쓸 수 없는 이유다. `variants` 와 `latest` 는 받을 파일이 모두 공개된 것만 나오며, 하나도 없으면 `supported` 가 false 다. `prepare` 가 true 면 서버 사전 준비로 풀리며, `supported` 도 true 면 지금은 CPU 로만 쓸 수 있다는 뜻이다.
 - `engine.install {id, variant?}` → `{job:Job}`. 이미 있으면 최신 버전으로 바꾼다.
 - `engine.remove {id}` → `{}` (쓰는 모델이 있으면 `conflict`)
 - `model.search {engine, query, cursor?}` → `{items:[{id, name, author, source, downloads, likes, updated_at, gated, official, tools|null, params:int|null, fit|null}], next_cursor, warnings:[string]}`. 그 백엔드가 지원하는 배포처를 모두 찾아 섞는다. 호스트 메모리에 들어가지 않는 모델은 뺀다. 한 배포처가 실패하면 나머지만 주고 `warnings` 에 적는다. `sdcpp` 는 추천 모델을 먼저 주고 이어서 Hugging Face 를 찾는다. `snowllm`, `strata`, `flm` 는 정해진 목록이며, `snowllm` 과 `strata` 는 설치해야 목록을 볼 수 있다.

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
@@ -120,6 +120,23 @@ struct Probe {
     recommended: String,
 }
 
+const NO_FILES: &str = "이 서버에 맞는 파일이 아직 공개되지 않았습니다";
+impl Probe {
+    /// 받을 파일이 있는 실행 방식만 남긴다. 하나도 없으면 설치할 수 있는 백엔드로 보이지 않게 한다.
+    fn keep(&mut self, ok: impl Fn(&str) -> bool) {
+        // 실행 방식을 고르지 않는 엔진도 있다
+        let any = if self.variants.is_empty() { ok(&self.recommended) } else { self.variants.iter().any(|k| ok(k)) };
+        if !any {
+            (self.supported, self.prepare, self.reason) = (false, false, Some(NO_FILES.into()));
+            return;
+        }
+        self.variants.retain(|k| ok(k));
+        if let Some(k) = self.variants.first().filter(|_| !ok(&self.recommended)) {
+            self.recommended = k.clone();
+        }
+    }
+}
+
 async fn probe(paths: &Paths, e: &Engine) -> Probe {
     let mut c = command(paths, e, &["probe"]);
     let r = tokio::time::timeout(Duration::from_secs(20), c.stderr(Stdio::null()).kill_on_drop(true).output()).await;
@@ -138,38 +155,84 @@ async fn probe(paths: &Paths, e: &Engine) -> Probe {
 }
 
 /// 최신 버전은 한 시간 동안 기억한다
-async fn latest(id: &str) -> anyhow::Result<String> {
-    static C: OnceLock<Mutex<HashMap<String, (i64, String)>>> = OnceLock::new();
+/// 설치할 수 있는 버전들. 새것부터이고, 릴리스로 배포하는 엔진은 파일 목록도 들어 있다.
+async fn releases(id: &str, kinds: &[String]) -> anyhow::Result<Arc<Vec<Value>>> {
+    type Known = HashMap<String, (i64, Arc<Vec<Value>>)>;
+    static C: OnceLock<Mutex<Known>> = OnceLock::new();
     let c = C.get_or_init(Default::default);
-    if let Some((at, v)) = c.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
-        if now_ms() - at < 3_600_000 {
+    // 한 시간 동안 다시 묻지 않는다. 빠진 파일이 있으면 5분
+    if let Some((until, v)) = c.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        if now_ms() < *until && kinds.iter().all(|k| pick(v, id, k).is_some()) || now_ms() < *until - 3_300_000 {
             return Ok(v.clone());
         }
     }
     let http = hub::client()?;
-    let v = match id {
+    let only = |v: &str| json!({"tag_name": v});
+    let mut all = vec![match id {
         "llama_cpp" => {
             let base = hub::env("TETHER_LLAMA_URL").unwrap_or_else(|| "https://github.com/ggml-org/llama.cpp".into());
-            hub::text(&http, &format!("{base}/releases/latest/download/nightly-tag.txt"), None).await?.trim().to_string()
+            let tag = hub::text(&http, &format!("{base}/releases/latest/download/nightly-tag.txt"), None).await?.trim().to_string();
+            anyhow::ensure!(version(&tag), "최신 버전을 알 수 없습니다");
+            hub::json(&http, &format!("{}/releases/tags/{tag}", api(id)), None).await?
         }
+        "flm" | "sdcpp" | "strata" => hub::json(&http, &format!("{}/releases/latest", api(id)), None).await?,
         "halogen" => {
             let repo = "peonist-ai/halogen-flash-server";
             let t = hub::json(&http, &format!("https://ghcr.io/token?scope=repository:{repo}:pull"), None).await?;
             let tags = hub::json(&http, &format!("https://ghcr.io/v2/{repo}/tags/list?n=1000"), t["token"].as_str()).await?;
             let num = |s: &str| -> Option<Vec<u32>> { s.split('.').map(|x| x.parse().ok()).collect::<Option<Vec<u32>>>().filter(|v| v.len() == 3) };
-            let best = tags["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| Some((num(s)?, s))).max();
-            best.map(|b| b.1.to_string()).unwrap_or_default()
+            only(tags["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| Some((num(s)?, s))).max().map_or("", |b| b.1))
         }
-        "flm" | "sdcpp" | "strata" => hub::json(&http, &format!("{}/releases/latest", api(id)), None).await?["tag_name"].as_str().unwrap_or("").to_string(),
         // PyPI 의 대표 버전은 개발판을 제외한 최신 정식판이다
-        _ => hub::json(&http, "https://pypi.org/pypi/snowllm/json", None).await?["info"]["version"].as_str().unwrap_or("").to_string(),
+        _ => only(hub::json(&http, "https://pypi.org/pypi/snowllm/json", None).await?["info"]["version"].as_str().unwrap_or("")),
+    }];
+    anyhow::ensure!(all[0]["tag_name"].as_str().is_some_and(version), "최신 버전을 알 수 없습니다");
+    // 릴리스는 파일보다 먼저 공개된다. 파일이 다 올라오기 전이면 그 앞의 것을 쓴다
+    if kinds.iter().any(|k| pick(&all, id, k).is_none()) {
+        let more = match hub::json(&http, &format!("{}/releases?per_page=20", api(id)), None).await {
+            Err(e) if kinds.iter().all(|k| pick(&all, id, k).is_none()) => return Err(e),
+            m => m.unwrap_or_default(),
+        };
+        let pre = all[0]["prerelease"] == true;
+        all.extend(more.as_array().into_iter().flatten().filter(|r| r["draft"] != true && (r["prerelease"] == true) == pre && r["tag_name"].as_str().is_some_and(version)).cloned());
+    }
+    let all = Arc::new(all);
+    c.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), (now_ms() + 3_600_000, all.clone()));
+    Ok(all)
+}
+/// 그 실행 방식의 파일이 모두 있는 가장 새로운 버전
+fn pick(all: &[Value], id: &str, kind: &str) -> Option<String> {
+    all.iter().find(|r| assets(r, id, kind).is_some()).and_then(|r| r["tag_name"].as_str()).map(String::from)
+}
+fn version(v: &str) -> bool {
+    !v.is_empty() && v.len() < 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) && !v.starts_with(['.', '-'])
+}
+
+/// 릴리스에서 이 서버가 받을 파일: (저장할 이름, 파일). 하나라도 없거나 아직 올라오는 중이면 None.
+fn assets<'a>(rel: &'a Value, id: &str, kind: &str) -> Option<Vec<(String, &'a Value)>> {
+    if !matches!(id, "llama_cpp" | "flm" | "sdcpp" | "strata") {
+        return Some(vec![]);
+    }
+    let tag = rel["tag_name"].as_str().unwrap_or("");
+    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
+    let main = match kind {
+        "cpu" => format!("llama-{tag}-bin-ubuntu-{arch}.tar.gz"),
+        k => format!("llama-{tag}-bin-ubuntu-{k}-{arch}.tar.gz"),
     };
-    anyhow::ensure!(
-        !v.is_empty() && v.len() < 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) && !v.starts_with(['.', '-']),
-        "최신 버전을 알 수 없습니다"
-    );
-    c.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), (now_ms(), v.clone()));
-    Ok(v)
+    // 실제 파일 이름이 조건에 맞는지
+    let is = |want: &str, n: &str| match id {
+        // 이름에 든 판 표시가 태그와 조금 다르다
+        "sdcpp" => n.contains("-bin-Linux-") && n.ends_with(&if kind == "cpu" { "-x86_64.zip".into() } else { format!("-x86_64-{kind}.zip") }),
+        "strata" => n == "install.sh",
+        "flm" => n == format!("fastflowlm_{}_linux.tar.gz", tag.trim_start_matches('v')),
+        _ => n == want,
+    };
+    let mut names = vec![main.clone()];
+    if id == "llama_cpp" && kind.starts_with("cuda") {
+        names.push(format!("cudart-{main}"));
+    }
+    let up = |a: &&Value| a["state"].as_str().is_none_or(|s| s == "uploaded");
+    names.into_iter().map(|n| rel["assets"].as_array()?.iter().filter(up).find(|a| a["name"].as_str().is_some_and(|x| is(&n, x))).map(|a| (n, a))).collect()
 }
 
 pub async fn list(app: &App) -> Value {
@@ -177,13 +240,19 @@ pub async fn list(app: &App) -> Value {
     let one = |e: &'static Engine| {
         let models = cfg.cfg.models.iter().filter(|b| b.engine == e.id).count();
         async move {
-            let (p, l) = tokio::join!(probe(&app.paths, e), tokio::time::timeout(Duration::from_secs(6), latest(e.id)));
+            let mut p = probe(&app.paths, e).await;
             let inst = installed(&app.paths, e.id);
+            let all = tokio::time::timeout(Duration::from_secs(6), releases(e.id, if p.variants.is_empty() { std::slice::from_ref(&p.recommended) } else { &p.variants })).await.ok().and_then(Result::ok);
+            if let Some(all) = all.as_ref().filter(|_| p.supported) {
+                p.keep(|k| pick(all, e.id, k).is_some());
+            }
+            let kind = inst.as_ref().map_or(&p.recommended, |i| &i.1);
+            let latest = all.and_then(|a| pick(&a, e.id, kind));
             json!({"id": e.id, "name": name(e.id), "description": crate::adapters::find(e.id).map_or("", |a| a.description),
                    "homepage": e.homepage, "source": e.source, "license": e.license, "need_gib": e.need_gib,
                    "supported": p.supported, "reason": p.reason, "prepare": p.prepare, "warning": p.warning, "media": crate::adapters::find(e.id).is_some_and(|a| a.media), "variants": p.variants, "recommended": p.recommended,
                    "installed": inst.map(|(v, k)| json!({"version": v, "variant": k})),
-                   "latest": l.ok().and_then(Result::ok), "models": models})
+                   "latest": latest, "models": models})
         }
     };
     json!({"items": futures_util::future::join_all(ENGINES.iter().map(one)).await})
@@ -197,7 +266,8 @@ pub async fn install(app: &App, ctx: &Ctx, id: &str, variant: Option<&str>) -> a
     anyhow::ensure!(p.supported, "{}{}", p.reason.unwrap_or_default(), if p.prepare { " (README 의 서버 사전 준비 참고)" } else { "" });
     let had = installed(&app.paths, id);
     let kind = variant.map(String::from).or(had.as_ref().map(|h| h.1.clone())).filter(|k| p.variants.contains(k)).unwrap_or(p.recommended);
-    let version = latest(id).await.map_err(|e| anyhow::anyhow!("최신 버전을 확인하지 못했습니다: {}", hub::why(&e)))?;
+    let all = releases(id, std::slice::from_ref(&kind)).await.map_err(|e| anyhow::anyhow!("최신 버전을 확인하지 못했습니다: {}", hub::why(&e)))?;
+    let version = pick(&all, id, &kind).ok_or_else(|| anyhow::anyhow!(NO_FILES))?;
     if had.as_ref() == Some(&(version.clone(), kind.clone())) {
         return Ok(());
     }
@@ -259,28 +329,9 @@ async fn release_files(app: &App, ctx: &Ctx, id: &str, tag: &str, kind: &str) ->
     let api = api(id);
     let http = hub::client()?;
     let rel = hub::json(&http, &format!("{api}/releases/tags/{tag}"), None).await?;
-    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
-    let main = match kind {
-        "cpu" => format!("llama-{tag}-bin-ubuntu-{arch}.tar.gz"),
-        k => format!("llama-{tag}-bin-ubuntu-{k}-{arch}.tar.gz"),
-    };
-    // 실제 파일 이름이 조건에 맞는지
-    let is = |want: &str, n: &str| match id {
-        // 이름에 든 판 표시가 태그와 조금 다르다
-        "sdcpp" => n.contains("-bin-Linux-") && n.ends_with(&if kind == "cpu" { "-x86_64.zip".into() } else { format!("-x86_64-{kind}.zip") }),
-        "strata" => n == "install.sh",
-        "flm" => n == format!("fastflowlm_{}_linux.tar.gz", tag.trim_start_matches('v')),
-        _ => n == want,
-    };
-    let mut names = vec![main.clone()];
-    if id == "llama_cpp" && kind.starts_with("cuda") {
-        names.push(format!("cudart-{main}"));
-    }
     let to = dir(&app.paths, id).join("download");
     let mut out = vec![];
-    for n in names {
-        let a = rel["assets"].as_array().into_iter().flatten().find(|a| a["name"].as_str().is_some_and(|x| is(&n, x)));
-        let a = a.ok_or_else(|| anyhow::anyhow!("이 서버에 맞는 파일이 릴리스에 없습니다"))?;
+    for (n, a) in assets(&rel, id, kind).ok_or_else(|| anyhow::anyhow!(NO_FILES))? {
         let sha = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or_else(|| anyhow::anyhow!("릴리스에 해시가 없어 확인할 수 없습니다"))?;
         let f = hub::File {
             url: a["browser_download_url"].as_str().unwrap_or("").into(),
