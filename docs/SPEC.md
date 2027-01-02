@@ -83,8 +83,9 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - 동의가 필요한 모델은 비밀값 `hf_token` 을 쓴다.
 
 ### 워크스페이스 (`project`)
-- `project.list {}` → `{items:[Project]}`; `project.create {name, path, create_dir}` → Project; `project.update {id, name?, approval_policy?, default_profile_id?, default_thinking?, instructions?}` → Project; `project.delete {id}` → `{}` (파일은 지우지 않음)
-- Project = `{id, name, path, approval_policy:"ask"|"auto_edit"|"full", default_profile_id|null, default_thinking|null, instructions, git:{branch, dirty}|null, created_at}`. 서버의 기본 정책은 `ask` 이고, 앱은 새 워크스페이스를 `full` 로 만든다(화면에서 바꿀 수 있음).
+- `project.list {}` → `{items:[Project]}`; `project.create {name, path, create_dir}` → Project; `project.update {id, name?, approval_policy?, default_profile_id?, default_thinking?, instructions?, write_paths?, user_services?}` → Project; `project.delete {id}` → `{}` (파일은 지우지 않음)
+- Project = `{id, name, path, approval_policy:"ask"|"auto_edit"|"full", default_profile_id|null, default_thinking|null, instructions, write_paths:[string], user_services:bool, git:{branch, dirty}|null, created_at}`. 서버의 기본 정책은 `ask` 이고, 앱은 새 워크스페이스를 `full` 로 만든다(화면에서 바꿀 수 있음). `write_paths` 는 명령이 워크스페이스 밖에서 쓸 수 있는 폴더(16개까지). `user_services` 는 명령에 유닉스 소켓(`systemctl --user` 등)과 `~/.config/systemd/user` 쓰기를 허용한다. 기본 false.
+- Tether 의 상태 폴더, `~/.ssh`, `~/.config/systemd` 등을 포함하거나 그 안에 있는 폴더는 워크스페이스와 `write_paths` 로 쓸 수 없다(`invalid_params`). 이미 등록된 것은 작업이 실패한다.
 - `fs.list {path}` → `{path, parent|null, entries:[{name, path, kind:"dir"|"file"|"link", size, modified_at}], truncated}`. path 생략 시 홈.
 - `file.preview {path, max_edge}` → `{preview_path, width, height, original_width, original_height, original_size}`. 서버가 축소 JPEG 을 캐시에 만들고 앱은 SFTP 로 받는다. 원본 픽셀 수 제한 필수.
 
@@ -93,6 +94,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - `thread.create {project_id, title|null}` → Thread; `thread.update {id, title?, archived?}` → Thread; `thread.delete {id}` → `{}`
 - Thread = `{id, project_id, title, state:"idle"|"running"|"waiting_approval", last_seq, updated_at, profile_id|null, thinking|null, archived, parent_id|null}`. `parent_id` 가 있으면 서브에이전트의 세션이다. 목록에는 나오지 않고, 구독과 승인만 되며 `turn.start` 는 `invalid_params` 다.
 - `turn.start {thread_id, client_id, text, profile_id, thinking, queue?}` → `{turn_id|null, queued}`. 같은 (thread_id, client_id) 재전송은 기존 결과를 반환하고 다시 실행하지 않는다. 실행 중이면 `queue` 가 true 일 때 대기열에 넣고(`turn_id` 는 null), 아니면 `busy`. 앱은 항상 `queue: true` 로 보낸다.
+- 한도: 진행 중인 세션 64개, 세션별 대기열 50개, 접속 64개(hello 에서 `busy`), 접속마다 동시 요청 64개(넘으면 읽기를 늦춘다). 모델 호출은 실행 중인 슬롯 수만큼만 보내고 온 순서대로 기다린다. 429·503 은 3분까지 다시 시도한다.
 - 작업이 `completed` 로 끝나면 대기열의 다음 글을 바로 시작한다. 중단, 실패, 데몬 재시작 뒤에는 저절로 시작하지 않고 남겨 둔다. 연결이 끊겨도 서버가 이어서 처리한다.
 - `queue.steer {thread_id, client_id}` → `{}`. 대기 중인 글을 진행 중인 작업의 다음 모델 호출 앞에 끼워 넣는다. 그 전에 작업이 끝나면 대기열의 맨 앞이 된다. 쉬고 있으면 바로 새 작업으로 시작한다. 이미 처리됐으면 `conflict`.
 - `queue.remove {thread_id, client_id}` → `{}`. 이미 처리됐으면 `conflict`.
@@ -106,6 +108,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 - `turn.started {text, profile_id, thinking, client_id}` (0.1 의 기록은 `catalog_id`, `effort`)
 - `queue.added {client_id, text, profile_id, thinking}`, `queue.steered {client_id}`, `queue.removed {client_id}`: `turn_id` 는 null. 같은 `client_id` 의 `turn.started` 나 `turn.steered` 가 오면 대기열에서 빠진 것이다.
 - `turn.steered {client_id, text}`: 진행 중인 작업에 끼워 넣은 지시
+- `turn.waiting {reason:"slot"|"memory"|"busy"|null}`: 모델 차례, 메모리, 바쁜 엔진을 기다린다. null 이면 풀렸다.
 - `message.delta {item_id, text}` (서버가 50~100ms 로 묶음), `message.completed {item_id, text}` (전체 본문이 최종)
 - `reasoning.delta {item_id, text}`, `reasoning.completed {item_id, text}`
 - `tool.started {item_id, name, arguments, summary}`, `tool.output {item_id, text}`, `tool.completed {item_id, ok, exit_code|null, output, truncated, diff|null, files:[{path, kind:"image"|"video"}]}`
@@ -155,7 +158,7 @@ Field = `{key, label, help, type:"string"|"int"|"float"|"bool"|"enum"|"path"|"fi
 
 ## 7. 도구와 권한
 도구: `read_file`, `list_files`, `search`, `write_file`, `edit_file`, `shell`. 이미지 모델이 있으면 `generate_image`, `edit_image`, `generate_video`, 모델이 그림을 볼 수 있으면 `view_image`. 부모 세션에는 `subagent {task, profile?, thinking?}`: 프로파일을 생략하면 세션과 같은 것을 쓴다. 서브에이전트는 다시 서브에이전트를 부를 수 없다.
-파일 도구는 심볼릭 링크를 풀어서 워크스페이스 밖이면 거부. `shell` 은 워크스페이스에서 실행되지만 사용자 권한 전체를 가진다. UI 도 이를 숨기지 않는다.
+파일 도구는 심볼릭 링크를 풀어서 워크스페이스 밖이면 거부. `shell` 과 그 자식은 Landlock 으로 워크스페이스, 세션 임시 폴더, 도구 캐시, `/dev/shm`, `write_paths` 에만 쓴다. 유닉스 소켓은 seccomp 로 막는다(`user_services` 이면 막지 않으며, 이때 밖에 쓰는 것을 막는다고 보장하지 못한다). 읽기와 인터넷은 허용한다. Landlock ABI 3(커널 6.2) 미만이면 실행을 거부하고 `system.status.warnings` 에 알린다.
 `ask`: 쓰기·편집·이미지·영상·shell 승인. `auto_edit`: shell 만 승인. `full`: 승인 없음. 중단하면 자식 프로세스 그룹까지 종료.
 
 ## 8. 설치

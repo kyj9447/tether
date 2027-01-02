@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """엔진 설치와 모델 검색·내려받기 시험. 가짜 Hugging Face 와 llama.cpp 릴리스를 띄우고 제품 그대로의 데몬을 격리된 홈에서 돌린다.
 사용: test_models.py 실행파일"""
-import hashlib, http.server, io, json, os, shutil, sqlite3, struct, subprocess, sys, tarfile, tempfile, threading, time, unittest
+import hashlib, http.server, io, json, os, shutil, socket, sqlite3, struct, subprocess, sys, tarfile, tempfile, threading, time, unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -317,6 +317,14 @@ class T(unittest.TestCase):
         pid = int((self.home / "t 공백/state/daemon.lock").read_text().split()[0])
         os.kill(pid, 9)
         while (st := Path(f"/proc/{pid}/stat")).exists() and st.read_text().rsplit(")", 1)[1].split()[0] != "Z":
+            time.sleep(0.02)
+        # 프로세스가 죽은 뒤에도 소켓이 잠깐 열려 있을 수 있다
+        while True:
+            with socket.socket(socket.AF_UNIX) as s:
+                try:
+                    s.connect(str(self.home / "t 공백/state/daemon.sock"))
+                except ConnectionRefusedError:
+                    break
             time.sleep(0.02)
         Web.slow = 0
         n = len(Web.log)

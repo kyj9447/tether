@@ -60,8 +60,7 @@ fn connection_fields() -> Vec<Field> {
             .options(&[("responses", "Responses (/v1/responses)"), ("chat_completions", "Chat Completions (/v1/chat/completions)")]),
         f("auth_secret", "secret", "인증 비밀값", "연결", Value::Null, "Bearer 인증에 쓸 비밀값의 이름"),
         f("connect_timeout_ms", "int", "연결 제한 시간(ms)", "시간 제한", json!(5000), "").range(100.0, 120_000.0),
-        f("idle_timeout_ms", "int", "무응답 제한 시간(ms)", "시간 제한", json!(600_000), "")
-            .range(1000.0, 86_400_000.0),
+        f("idle_timeout_ms", "int", "무응답 제한 시간(ms)", "시간 제한", json!(600_000), "").range(1000.0, 86_400_000.0),
     ]
 }
 
@@ -112,9 +111,7 @@ fn extra(key: &'static str, label: &'static str) -> Field {
     f(key, "fixed", label, "모델", Value::Null, "").restart()
 }
 fn ctx(default: i64) -> Field {
-    f("context_per_slot", "int", "슬롯당 컨텍스트(토큰)", "컨텍스트", json!(default), "메모리는 슬롯 수만큼 사용")
-        .range(1024.0, 16_777_216.0)
-        .restart()
+    f("context_per_slot", "int", "슬롯당 컨텍스트(토큰)", "컨텍스트", json!(default), "메모리는 슬롯 수만큼 사용").range(1024.0, 16_777_216.0).restart()
 }
 /// 내려받을 때 서버가 채우는 값. 앱은 보여 주기만 한다.
 fn fixed(key: &'static str, label: &'static str) -> Field {
@@ -139,9 +136,7 @@ fn engines() -> Vec<Adapter> {
                 device(&[("auto", "자동 (GPU 우선, 남는 것은 CPU)"), GPU, ("cpu", "CPU 만")]),
                 slots(),
                 ctx(32768),
-                f("gpu_layers", "int", "GPU 레이어 수", "메모리", json!(-1), "-1 자동, 999 전부 GPU")
-                    .range(-1.0, 9999.0)
-                    .restart(),
+                f("gpu_layers", "int", "GPU 레이어 수", "메모리", json!(-1), "-1 자동, 999 전부 GPU").range(-1.0, 9999.0).restart(),
                 f("cache_type_k", "enum", "KV 캐시 K 형식", "메모리", json!("f16"), "").options(CACHE_TYPES).restart(),
                 f("cache_type_v", "enum", "KV 캐시 V 형식", "메모리", json!("f16"), "").options(CACHE_TYPES).restart(),
                 f("extra_args", "string_list", "추가 인자", "고급", json!([]), "llama-server 인자").restart(),

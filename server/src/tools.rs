@@ -83,7 +83,7 @@ pub fn definitions(x: &Extras) -> Vec<Value> {
         ),
         d(
             "shell",
-            "Run a shell command in the project root and return combined stdout and stderr. No stdin or terminal.",
+            "Run a shell command in the project root and return combined stdout and stderr. No stdin or terminal. Writing outside the project is blocked; use $TMPDIR for temporary files.",
             json!({"command": s("Command line"), "timeout_s": i("Timeout in seconds (default 600, max 86400)")}),
             &["command"],
         ),
@@ -477,6 +477,7 @@ async fn shell(ctx: &Ctx<'_>, a: &Value) -> Result<ToolResult, String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("TETHER_HOME")
         .env_remove("TETHER_SYSTEMD")
+        .env_remove("TETHER_TEST_ADAPTERS")
         .stdin(std::process::Stdio::null())
         .stdout(tx.try_clone().map_err(|e| e.to_string())?)
         .stderr(tx);
@@ -490,6 +491,7 @@ async fn shell(ctx: &Ctx<'_>, a: &Value) -> Result<ToolResult, String> {
             }
         });
     }
+    ctx.sandbox()?.apply(&mut c)?;
     let mut child = c.spawn().map_err(|e| format!("명령을 시작할 수 없습니다: {e}"))?;
     drop(c); // 부모 쪽 쓰기 끝을 닫는다
     let pid = child.id().map(|p| p as i32).ok_or("명령이 바로 끝났습니다")?;
@@ -574,6 +576,18 @@ pub struct Ctx<'a> {
     /// 모델에 돌려줄 출력의 최대 바이트
     pub cap: usize,
     pub emit: &'a (dyn Fn(&str) + Send + Sync),
+    pub paths: &'a Paths,
+    /// 임시 폴더를 나누는 기준
+    pub thread: &'a str,
+    /// 워크스페이스 밖에서 명령이 쓸 수 있는 폴더
+    pub extra: &'a [String],
+    /// 사용자 서비스 접근
+    pub services: bool,
+}
+impl Ctx<'_> {
+    fn sandbox(&self) -> Result<crate::sandbox::Sandbox, String> {
+        crate::sandbox::Sandbox::new(self.paths, self.root, self.thread, self.extra, self.services)
+    }
 }
 
 pub async fn execute(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {

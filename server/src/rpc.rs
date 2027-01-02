@@ -61,7 +61,8 @@ where
     let mut partial = vec![];
     loop {
         let line = tokio::select! {
-            l = read_line(&mut r, &mut partial) => l,
+            // 처리 중인 요청이 너무 많으면 끝날 때까지 더 읽지 않는다
+            l = read_line(&mut r, &mut partial), if jobs.len() < MAX_JOBS => l,
             _ = out.closed() => break,
             Some(_) = jobs.join_next() => continue,
         };
@@ -105,6 +106,10 @@ fn reply(id: Value, r: RpcResult) -> Arc<str> {
     }
     s.into()
 }
+
+/// 한 접속에서 동시에 처리하는 요청 수
+const MAX_JOBS: usize = 64;
+const MAX_CLIENTS: usize = 64;
 
 struct Conn {
     app: Arc<App>,
@@ -194,6 +199,9 @@ impl Conn {
             } else if text("client") == "tether-android" && version_lt(text("client_version"), VERSION) {
                 kind = "client_outdated";
                 format!("앱 {} 이 서버 {VERSION} 보다 낮아 연결할 수 없습니다. 앱을 업데이트하세요: {APP_URL}", text("client_version"))
+            } else if self.app.clients() >= MAX_CLIENTS {
+                kind = "busy";
+                format!("접속이 너무 많습니다 (최대 {MAX_CLIENTS}개). 다른 기기의 연결을 끊고 다시 시도하세요")
             } else {
                 self.hello = true;
                 self.app.joined();
@@ -493,6 +501,7 @@ fn fast(app: &Arc<App>, m: &str, p: &P) -> RpcResult {
             let mut t = thread_of(app, id)?;
             app.when_idle(|x| x == id, || Ok(app.store.delete_thread(id)?))?;
             app.forget_thread(id);
+            crate::sandbox::sweep(&app.paths, &app.store);
             // 다른 기기의 목록에서도 사라지도록 보관 상태와 deleted 표시를 함께 알린다
             t["archived"] = json!(true);
             t["deleted"] = json!(true);
@@ -584,15 +593,31 @@ async fn blocking(f: impl FnOnce() -> RpcResult + Send + 'static) -> RpcResult {
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Err(RpcError::internal("내부 오류가 발생했습니다")))
 }
 
+fn write_paths(app: &App, root: &str, v: &Value) -> RpcResult<Vec<String>> {
+    let bad = || RpcError::invalid("write_paths 는 16개까지의 폴더 경로여야 합니다");
+    let mut out: Vec<String> = vec![];
+    for x in v.as_array().filter(|a| a.len() <= 16).ok_or_else(bad)? {
+        let p = expand_path(x.as_str().ok_or_else(bad)?)?;
+        let real = p.canonicalize().ok().filter(|r| r.is_dir()).ok_or_else(|| RpcError::invalid(format!("폴더를 찾을 수 없습니다: {}", p.display())))?;
+        crate::sandbox::check(&app.paths, &real).map_err(RpcError::invalid)?;
+        let real = real.to_str().ok_or_else(|| RpcError::invalid("경로가 UTF-8 이 아닙니다"))?.to_string();
+        if !out.contains(&real) && !Path::new(&real).starts_with(root) {
+            out.push(real);
+        }
+    }
+    Ok(out)
+}
+
 async fn project_json(p: &Project) -> Value {
     json!({"id": p.id, "name": p.name, "path": p.path, "approval_policy": p.approval_policy, "default_profile_id": p.default_profile_id,
-           "default_thinking": p.default_thinking, "instructions": p.instructions, "git": sys::git(&p.path).await, "created_at": p.created_at})
+           "default_thinking": p.default_thinking, "instructions": p.instructions, "write_paths": p.write_paths, "user_services": p.user_services, "git": sys::git(&p.path).await, "created_at": p.created_at})
 }
 
 async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
     match m {
         "system.status" => {
-            let (persistence, warnings) = sys::persistence();
+            let (persistence, mut warnings) = sys::persistence();
+            warnings.extend(crate::sandbox::warning());
             let (total, available) = sys::memory();
             Ok(json!({"uptime_ms": app.started.elapsed().as_millis() as u64, "active_turns": app.active_turns(), "persistence": persistence,
                       "warnings": warnings, "update": app.update_status(), "memory": {"total": total, "available": available}, "gpus": sys::gpus().await}))
@@ -626,7 +651,7 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
             let _g = app.config_lock.lock().await;
             let c = app.config();
             if let Some(b) = c.cfg.backends.iter().find(|b| b.settings.get("auth_secret").and_then(Value::as_str) == Some(n)) {
-                return Err(RpcError::conflict(format!("백엔드 '{}' 이(가) 쓰고 있는 비밀값입니다", b.name)));
+                return Err(RpcError::conflict(format!("백엔드 '{}'에서 쓰고 있는 비밀값입니다", b.name)));
             }
             app.secrets.delete(n)?;
             Ok(json!({}))
@@ -700,9 +725,7 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
             if !real.is_dir() {
                 return Err(RpcError::invalid("폴더가 아닙니다"));
             }
-            if real == Path::new("/") {
-                return Err(RpcError::invalid("최상위 폴더는 워크스페이스로 쓸 수 없습니다"));
-            }
+            crate::sandbox::check(&app.paths, &real).map_err(RpcError::invalid)?;
             let real = real.to_str().ok_or_else(|| RpcError::invalid("경로가 UTF-8 이 아닙니다"))?.to_string();
             if let Some(o) = app.store.projects()?.iter().find(|x| x.path == real) {
                 return Err(RpcError::conflict(format!("이미 등록된 폴더입니다: {}", o.name)));
@@ -716,6 +739,8 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
                 default_thinking: None,
                 instructions: String::new(),
                 created_at: now_ms(),
+                write_paths: vec![],
+                user_services: false,
             };
             app.store.save_project(&pr)?;
             Ok(project_json(&pr).await)
@@ -737,6 +762,12 @@ async fn slow(app: Arc<App>, m: &str, p: P) -> RpcResult {
                 if pr.default_profile_id.as_deref().is_some_and(|c| app.config().cfg.entry(c).is_none()) {
                     return Err(RpcError::invalid("없는 프로파일입니다"));
                 }
+            }
+            if let Some(w) = p.get("write_paths").filter(|w| !w.is_null()) {
+                pr.write_paths = write_paths(&app, &pr.path, w)?;
+            }
+            if let Some(v) = p.get("user_services").filter(|v| !v.is_null()) {
+                pr.user_services = v.as_bool().ok_or_else(|| RpcError::invalid("user_services 는 true 나 false 여야 합니다"))?;
             }
             if p.contains_key("default_thinking") {
                 pr.default_thinking = opt_s(&p, "default_thinking")?.map(String::from);

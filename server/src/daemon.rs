@@ -30,6 +30,8 @@ pub async fn run() -> anyhow::Result<()> {
     crate::proc::reap_orphans(&app.store).await;
     app.recover().map_err(|e| anyhow::anyhow!(e.message))?;
 
+    crate::sandbox::sweep(&app.paths, &app.store);
+
     let sock = paths.socket();
     // 잠금을 가졌으므로 남아 있는 소켓은 죽은 데몬의 것이다
     let _ = std::fs::remove_file(&sock);
@@ -47,13 +49,20 @@ pub async fn run() -> anyhow::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let (mut term, mut int, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?, signal(SignalKind::hangup())?);
     let me = unsafe { libc::getuid() };
+    // hello 를 보내지 않는 접속까지 센 상한. 파일 핸들이 바닥나지 않게 한다
+    let doors = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
         tokio::select! {
             r = l.accept() => match r {
                 Ok((s, _)) => match s.peer_cred() {
                     Ok(c) if c.uid() == me => {
+                        let Ok(seat) = doors.clone().try_acquire_owned() else {
+                            log("접속이 너무 많아 거절했습니다");
+                            continue;
+                        };
                         let app = app.clone();
                         tokio::spawn(async move {
+                            let _seat = seat;
                             let (r, w) = s.into_split();
                             crate::rpc::serve(app, r, w).await;
                         });

@@ -43,8 +43,10 @@ sealed interface ChatRow {
     data class Tool(override val key: String, val item: TimelineItem.Tool, val images: List<String>) : ChatRow
     data class Compacted(override val key: String, val before: Long, val after: Long) : ChatRow
     data class End(override val key: String, val item: TimelineItem.TurnEnd) : ChatRow
-    data class Working(override val key: String) : ChatRow
+    data class Working(override val key: String, val waitingFor: String?) : ChatRow
 }
+
+private fun workingLabel(reason: String?) = when (reason) { "slot" -> "모델 차례 대기 중"; "memory" -> "메모리 대기 중"; "busy" -> "모델이 바빠 다시 시도 중"; else -> "작업 중" }
 
 class RowBuilder(private val projectPath: String?) {
     private val cache = HashMap<String, Pair<TimelineItem, List<ChatRow>>>()
@@ -59,7 +61,7 @@ class RowBuilder(private val projectPath: String?) {
         pending.filter { it.clientId !in seen }.forEach { out += ChatRow.User("p${it.clientId}", it.text, it) }
         val last = view.items.lastOrNull()
         if (view.activeTurn != null && !(last is TimelineItem.Assistant && !last.done) && !(last is TimelineItem.Reasoning && !last.done) && !(last is TimelineItem.Tool && (last.running || last.approval?.open == true)))
-            out += ChatRow.Working("working")
+            out += ChatRow.Working("working", view.waitingFor)
         return out.asReversed().toList()
     }
 
@@ -184,7 +186,7 @@ private fun RowView(r: ChatRow, onOpenText: (String, String) -> Unit, projectPat
         is ChatRow.Tool -> Column(verticalArrangement = Arrangement.spacedBy(Tok.space.md)) { ToolRow(r.item, onOpenText, session, projectId); r.images.forEach { RemoteImage(it, "") }; r.item.files.filter { it.video }.forEach { VideoRow(it.path) } }
         is ChatRow.Compacted -> Divided("대화 요약 (${tokens(r.before.toInt())} → ${tokens(r.after.toInt())} 토큰)")
         is ChatRow.End -> EndRow(r.item)
-        is ChatRow.Working -> Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(Tok.space.md)); Hint("작업 중") }
+        is ChatRow.Working -> Row(verticalAlignment = Alignment.CenterVertically) { Spinner(); Spacer(Modifier.width(Tok.space.md)); Hint(workingLabel(r.waitingFor)) }
     }
 }
 

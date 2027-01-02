@@ -28,6 +28,7 @@ data class ThreadView(
     val error: String? = null,
     val loaded: Boolean = false,
     val queue: List<QueuedMessage> = emptyList(),
+    val waitingFor: String? = null,
 )
 
 /**
@@ -186,7 +187,7 @@ class ThreadSync(
     }
 
     private fun emit(loaded: Boolean) {
-        _view.value = ThreadView(builder.snapshot(), builder.activeTurn, last, sync, error, loaded, builder.queue)
+        _view.value = ThreadView(builder.snapshot(), builder.activeTurn, last, sync, error, loaded, builder.queue, builder.waitingFor)
     }
 }
 

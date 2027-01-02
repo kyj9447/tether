@@ -47,6 +47,13 @@ class TimelineTest {
         b.apply(ev("turn.started", """{"text":"z!","client_id":"z"}""")); assertEquals(emptyList<QueuedMessage>(), b.queue)
     }
 
+    @Test fun `기다리는 이유는 풀리거나 끝나면 사라진다`() {
+        val b = TimelineBuilder(); b.apply(turn[0]); assertNull(b.waitingFor)
+        b.apply(ev("turn.waiting", """{"reason":"memory"}""")); assertEquals("memory", b.waitingFor)
+        b.apply(ev("turn.waiting", """{"reason":null}""")); assertNull(b.waitingFor)
+        b.apply(ev("turn.waiting", """{"reason":"slot"}""")); b.apply(ev("turn.completed", """{"status":"interrupted"}""")); assertNull(b.waitingFor)
+    }
+
     @Test fun `delta 를 지우고 재생해도 결과가 같다`() {
         val full = TimelineBuilder(); turn.forEach(full::apply)
         val pruned = TimelineBuilder(); turn.filterNot { it.type.endsWith(".delta") || it.type == "tool.output" }.forEach(pruned::apply)

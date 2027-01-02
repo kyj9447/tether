@@ -24,7 +24,10 @@ impl Home {
     }
     pub fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
-        c.args(args).env("TETHER_HOME", &self.dir).env("HOME", &self.dir).env("TETHER_TEST_ADAPTERS", "1");
+        c.args(args).env("TETHER_HOME", &self.dir).env("HOME", &self.dir).env("TETHER_TEST_ADAPTERS", "1").env("TETHER_TEST_BUSY_MS", "1000");
+        if self.dir.join("free").exists() {
+            c.env("TETHER_TEST_FREE", self.dir.join("free"));
+        }
         c
     }
     pub fn state(&self, f: &str) -> PathBuf {
@@ -304,4 +307,12 @@ pub fn openai_doc(port: u16, api: &str, secret: Option<&str>) -> Value {
 
 pub fn exists(p: &Path) -> bool {
     p.symlink_metadata().is_ok()
+}
+
+/// responses 형식의 완료 프레임
+pub fn completed(output: Value) -> Value {
+    json!({"type": "response.completed", "response": {"output": output, "usage": {"input_tokens": 11, "output_tokens": 7}}})
+}
+pub fn fcall(id: &str, name: &str, args: &str) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name, "arguments": args})
 }

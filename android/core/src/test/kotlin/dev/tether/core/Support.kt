@@ -29,6 +29,8 @@ suspend fun eventually(what: String, timeoutMs: Long = 10_000, cond: suspend () 
 class FakeDaemon {
     private val events = LinkedHashMap<String, MutableList<ThreadEvent>>()
     val turnsStarted = CopyOnWriteArrayList<String>()
+    /** 알린 대화는 진짜 서버처럼 목록에도 나온다. */
+    private val listed = LinkedHashMap<String, JsonObject>()
     private val turnByClient = HashMap<String, String>()
     val subscribeCalls = CopyOnWriteArrayList<Long>()
     val connections = CopyOnWriteArrayList<Conn>()
@@ -60,7 +62,8 @@ class FakeDaemon {
             synchronized(this@FakeDaemon) {
                 when (m.str("method")) {
                     "system.hello" -> ok { put("protocol", 1); put("server_version", "0.0.1"); put("server_id", "srv-1"); putJsonArray("capabilities") {}; put("future_field", 1) }
-                    "project.list", "adapter.list", "thread.list" -> ok { putJsonArray("items") {}; putJsonArray("adapters") {} }
+                    "thread.list" -> ok { putJsonArray("items") { listed.values.forEach { add(it) } } }
+                    "project.list", "adapter.list" -> ok { putJsonArray("items") {}; putJsonArray("adapters") {} }
                     "config.get" -> ok { put("revision", 1); putJsonObject("document") {} }
                     "events.subscribe" -> {
                         val t = p.str("thread_id")!!; val after = p.long("after_seq")!!
@@ -87,8 +90,10 @@ class FakeDaemon {
         }
     }
 
-    fun changed(thread: String, deleted: Boolean = false) = connections.forEach {
-        it.write(buildJsonObject { put("jsonrpc", "2.0"); put("method", "thread.changed"); putJsonObject("params") { putJsonObject("thread") { put("id", thread); put("project_id", "p"); put("title", "x"); if (deleted) { put("archived", true); put("deleted", true) } } } })
+    @Synchronized fun changed(thread: String, deleted: Boolean = false) {
+        val t = buildJsonObject { put("id", thread); put("project_id", "p"); put("title", "x"); if (deleted) { put("archived", true); put("deleted", true) } }
+        if (deleted) listed.remove(thread) else listed[thread] = t
+        connections.forEach { it.write(buildJsonObject { put("jsonrpc", "2.0"); put("method", "thread.changed"); putJsonObject("params") { put("thread", t) } }) }
     }
 
     @Synchronized fun emit(thread: String, type: String, data: JsonObjectBuilder.() -> Unit = {}): ThreadEvent {

@@ -10,7 +10,11 @@ pub fn memory() -> (Option<u64>, Option<u64>) {
 
 pub async fn output(cmd: &str, args: &[&str], limit: Duration) -> Option<String> {
     let mut c = tokio::process::Command::new(cmd);
-    c.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    c.args(args);
+    collect(c, limit).await
+}
+async fn collect(mut c: tokio::process::Command, limit: Duration) -> Option<String> {
+    c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     c.env("GIT_OPTIONAL_LOCKS", "0");
     let o = tokio::time::timeout(limit, c.output()).await.ok()?.ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -107,6 +111,10 @@ pub async fn vram() -> Option<(u64, u64)> {
 
 /// 새 모델을 올릴 수 있는 메모리. 내장 GPU 는 시스템 메모리를 함께 쓴다.
 pub async fn free_for_models() -> u64 {
+    // 시험에서 메모리가 모자라거나 풀리는 상황을 만든다
+    if let Some(f) = std::env::var_os("TETHER_TEST_FREE").filter(|_| crate::adapters::testing()) {
+        return std::fs::read_to_string(f).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(u64::MAX);
+    }
     let ram = memory().1.unwrap_or(0).saturating_sub(2 << 30);
     let own: u64 =
         gpus().await.iter().filter(|g| g["integrated"] == false).filter_map(|g| Some(g["total"].as_u64()?.saturating_sub(g["used"].as_u64()?))).sum();
@@ -158,9 +166,14 @@ pub fn persistence() -> (&'static str, Vec<String>) {
 
 /// {branch, dirty} 또는 저장소가 아니면 null
 pub async fn git(path: &str) -> Value {
-    // 저장소 설정의 fsmonitor 는 임의 명령을 실행할 수 있어 끈다
+    // 저장소 설정(fsmonitor, filter 등)이 명령을 실행할 수 있다. 그 설정은 에이전트가 바꿀 수 있으므로 아무 데도 쓰지 못하게 하고 부른다
     let a = ["-c", "core.fsmonitor=false", "-C", path, "status", "--porcelain=v2", "--branch"];
-    match output("git", &a, Duration::from_secs(3)).await {
+    let mut c = tokio::process::Command::new("git");
+    c.args(a);
+    if crate::sandbox::confine(&mut c, &[], false).is_err() {
+        return Value::Null;
+    }
+    match collect(c, Duration::from_secs(3)).await {
         Some(s) => json!({
             "branch": s.lines().find_map(|l| l.strip_prefix("# branch.head ")).unwrap_or(""),
             "dirty": s.lines().any(|l| !l.starts_with('#')),

@@ -98,7 +98,10 @@ async fn once(app: &Arc<App>) -> anyhow::Result<()> {
     set(app, "installing", Some(&r.version), None);
     log(format!("{} 버전으로 업데이트합니다", r.version));
     switch(app, &r, &file).await?;
-    // 정상이면 여기까지 오기 전에 이 데몬이 종료된다
+    // 정상이면 이 데몬에 종료 신호가 온다. 설치 스크립트가 먼저 끝난 것처럼 보일 수 있어 잠깐 기다린다
+    if tokio::time::timeout(Duration::from_secs(5), app.shutdown.cancelled()).await.is_ok() {
+        return Ok(());
+    }
     anyhow::bail!("전환하지 못했습니다. 기록: {}", app.paths.state.join("update.log").display())
 }
 

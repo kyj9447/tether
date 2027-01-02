@@ -219,6 +219,36 @@ def main():
     c.call("events.subscribe", thread_id=t, after_seq=0)
     check([c.event() for _ in range(len(ev))] == ev, "업그레이드 뒤에도 기록이 그대로 재생됨")
 
+    # 새 버전의 배포 실행 파일이 워크스페이스 밖 쓰기를 막는다
+    d = c.call("config.get")
+    sh = "echo in > in.txt; f=$(mktemp) && echo tmp-ok; for p in ~/esc /tmp/esc ~/.ssh/esc; do echo x > $p; done 2>/dev/null; systemd-run --user touch ~/esc 2>/dev/null; ls ~/esc /tmp/esc ~/.ssh/esc 2>/dev/null; cat in.txt"
+    mock(d["document"]).update(scenario="tool_shell", shell_command=sh, token_delay_ms=0)
+    c.call("config.apply", base_revision=d["revision"], document=d["document"], restart="next_start")
+    c.call("turn.start", thread_id=t, client_id="e2e-box", text="쓰기", **pick(d["document"]))
+    while (e := c.event())["type"] != "approval.requested" or e["turn_id"] in [x["turn_id"] for x in ev] or e["data"]["approval_id"] == a["data"]["approval_id"]:
+        pass
+    c.call("approval.respond", approval_id=e["data"]["approval_id"], decision="approve")
+    r = next(e for e in c.until("turn.completed") if e["type"] == "tool.completed")
+    check(r["data"]["output"] == "tmp-ok\nin\n", f"워크스페이스 밖에는 쓰지 못함: {r['data']['output']!r}")
+
+    if SYSTEMD or NOLINGER:
+        # 사용자 서비스 접근: 꺼져 있으면 막고, 켜면 실제 systemd 에 유닛을 만들어 돌린다
+        def sh(n, on, cmd):
+            c.call("project.update", id=pr["id"], approval_policy="full", user_services=on)
+            d = c.call("config.get")
+            mock(d["document"]).update(shell_command=cmd)
+            c.call("config.apply", base_revision=d["revision"], document=d["document"], restart="next_start")
+            c.call("turn.start", thread_id=t, client_id=n, text="서비스", **pick(d["document"]))
+            return next(e for e in c.until("turn.completed") if e["type"] == "tool.completed")["data"]
+        r = sh("svc-off", False, "systemctl --user is-active default.target")
+        check(not r["ok"] and "connect" in r["output"], f"꺼져 있으면 systemctl --user 를 못 씀: {r['output']!r}")
+        unit = "[Service]\\nExecStart=/bin/sh -c 'echo svc-hello; exec sleep 300'\\n[Install]\\nWantedBy=default.target\\n"
+        r = sh("svc-on", True, f'printf "{unit}" > ~/.config/systemd/user/demo.service && systemctl --user daemon-reload && systemctl --user enable --now demo 2>/dev/null; sleep 1; systemctl --user is-active demo; systemctl --user is-enabled demo; systemctl --user status demo | grep -c svc-hello; echo x > ~/esc || echo blocked')
+        check(r["output"].startswith("active\nenabled\n") and "blocked" in r["output"], f"켜면 서비스를 만들고 실행함: {r['output']!r}")
+        r = sh("svc-off2", False, "systemctl --user stop demo; echo rc=$?")
+        check("rc=0" not in r["output"] and box.run("XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active demo") == "active\n", "끄면 다시 막히고 서비스는 계속 돎")
+        box.run("XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user disable --now demo")
+
     fake = b"#!/bin/sh\n[ \"$1\" = version ] && echo '{\"version\":\"9.9.9\"}' && exit 0\nexit 1\n"
     box.run("cat > fake", fake)
     o = box.boot("install", "--version", "9.9.9", "--sha256", hashlib.sha256(fake).hexdigest(), "--size", str(len(fake)), "--file", "fake", ok=False)

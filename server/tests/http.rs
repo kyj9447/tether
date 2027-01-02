@@ -5,12 +5,6 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::time::Duration;
 
-fn completed(output: Value) -> Value {
-    json!({"type": "response.completed", "response": {"output": output, "usage": {"input_tokens": 11, "output_tokens": 7}}})
-}
-fn fcall(id: &str, name: &str, args: &str) -> Value {
-    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name, "arguments": args})
-}
 fn begin(fake: &Fake, api: &str) -> (Home, Client, String) {
     let h = Home::new();
     let mut c = h.client();

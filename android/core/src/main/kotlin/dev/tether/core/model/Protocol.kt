@@ -111,6 +111,10 @@ val TetherJson: Json = Json {
     val id: String, val name: String, val path: String, val approvalPolicy: String = "ask",
     val defaultProfileId: String? = null, val defaultThinking: String? = null, val instructions: String? = null,
     val git: GitInfo? = null, val createdAt: Long = 0,
+    /** 워크스페이스 밖에서 명령이 쓸 수 있는 폴더 */
+    val writePaths: List<String> = emptyList(),
+    /** 명령이 `systemctl --user` 를 쓸 수 있는가. 켜면 워크스페이스 밖 쓰기를 막지 못한다. */
+    val userServices: Boolean = false,
 )
 @Serializable data class FsEntry(val name: String, val path: String, val kind: String = "file", val size: Long? = null, val modifiedAt: Long? = null, val targetKind: String? = null) {
     /** 폴더이거나 폴더를 가리키는 링크. 대상 종류를 알려 주지 않는 서버의 링크는 열어 보게 둔다. */

@@ -160,7 +160,7 @@ fun BackendScreen(id: String) {
             TextBtn({ openLink(context, e.homepage) }, contentPadding = Tok.pad.none) { Text("프로젝트 페이지") }
         }
     }
-    if (remove) Confirm("${e?.name} 을 지울까요?", "", "삭제", { act.run { session.requireApi().removeEngine(id); nav.back() } }, { remove = false }, danger = true)
+    if (remove) Confirm("'${e?.name}' 백엔드를 지울까요?", "", "삭제", { act.run { session.requireApi().removeEngine(id); nav.back() } }, { remove = false }, danger = true)
     drop?.let { m -> Confirm("받은 파일을 지울까요?", m.name, "삭제", { act.run { session.requireApi().removeModel(m.key, false); files.reload() } }, { drop = null }, danger = true) }
 }
 

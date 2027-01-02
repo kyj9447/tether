@@ -252,7 +252,7 @@ class TetherSession(
             a.startTurn(t.threadId, t.clientId, t.text, t.profileId, t.thinking)
             settle(t.copy(state = PendingState.ACCEPTED, error = null))
         } catch (e: RpcException.Remote) {
-            settle(t.copy(state = PendingState.FAILED, error = if (e.kind == "busy") "이 대화에서 다른 작업이 실행 중입니다." else e.message))
+            settle(t.copy(state = PendingState.FAILED, error = e.message))
         } catch (e: RpcException.OutcomeUnknown) {
             settle(t.copy(state = PendingState.UNKNOWN, error = null))
         }

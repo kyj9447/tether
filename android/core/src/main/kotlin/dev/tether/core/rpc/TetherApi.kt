@@ -82,6 +82,7 @@ class TetherApi(private val rpc: RpcClient) {
     suspend fun updateProject(p: Project) = call("project.update") {
         put("id", p.id); put("name", p.name); put("approval_policy", p.approvalPolicy)
         put("default_profile_id", p.defaultProfileId); put("default_thinking", p.defaultThinking); put("instructions", p.instructions ?: "")
+        put("write_paths", JsonArray(p.writePaths.map(::JsonPrimitive))); put("user_services", p.userServices)
     }.decode(Project.serializer())
     suspend fun deleteProject(id: String) { call("project.delete") { put("id", id) } }
 

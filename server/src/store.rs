@@ -67,6 +67,10 @@ pub struct Project {
     pub default_thinking: Option<String>,
     pub instructions: String,
     pub created_at: i64,
+    /// 워크스페이스 밖에서 명령이 쓸 수 있는 폴더
+    pub write_paths: Vec<String>,
+    /// 명령이 `systemctl --user` 같은 로컬 소켓을 쓸 수 있는가
+    pub user_services: bool,
 }
 
 impl Project {
@@ -80,11 +84,13 @@ impl Project {
             default_thinking: r.get(5)?,
             instructions: r.get(6)?,
             created_at: r.get(7)?,
+            write_paths: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+            user_services: r.get(9)?,
         })
     }
 }
 
-const PROJECT_COLS: &str = "id,name,path,approval_policy,default_catalog_id,default_effort,instructions,created_at";
+const PROJECT_COLS: &str = "id,name,path,approval_policy,default_catalog_id,default_effort,instructions,created_at,write_paths,user_services";
 const THREAD_COLS: &str = "id,project_id,title,state,last_seq,updated_at,catalog_id,effort,archived,parent_id";
 
 fn thread_json(r: &Row) -> R<Value> {
@@ -159,6 +165,12 @@ impl Store {
         if !db.prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name='parent_id'")?.exists([])? {
             db.execute_batch("ALTER TABLE threads ADD COLUMN parent_id TEXT REFERENCES threads(id) ON DELETE CASCADE")?;
         }
+        if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='write_paths'")?.exists([])? {
+            db.execute_batch("ALTER TABLE projects ADD COLUMN write_paths TEXT NOT NULL DEFAULT '[]'")?;
+        }
+        if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='user_services'")?.exists([])? {
+            db.execute_batch("ALTER TABLE projects ADD COLUMN user_services INTEGER NOT NULL DEFAULT 0")?;
+        }
         db.execute_batch("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id)")?;
         db.pragma_update(None, "user_version", 1)?;
         Ok(Self { db: Mutex::new(db) })
@@ -206,10 +218,21 @@ impl Store {
     }
     pub fn save_project(&self, p: &Project) -> R<()> {
         self.lock().execute(
-            "INSERT INTO projects(id,name,path,approval_policy,default_catalog_id,default_effort,instructions,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(id) DO UPDATE SET name=?2, approval_policy=?4, default_catalog_id=?5, default_effort=?6, instructions=?7",
-            params![p.id, p.name, p.path, p.approval_policy, p.default_profile_id, p.default_thinking, p.instructions, p.created_at],
+            "INSERT INTO projects(id,name,path,approval_policy,default_catalog_id,default_effort,instructions,created_at,write_paths,user_services)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET name=?2, approval_policy=?4, default_catalog_id=?5, default_effort=?6, instructions=?7, write_paths=?9, user_services=?10",
+            params![
+                p.id,
+                p.name,
+                p.path,
+                p.approval_policy,
+                p.default_profile_id,
+                p.default_thinking,
+                p.instructions,
+                p.created_at,
+                json!(p.write_paths).to_string(),
+                p.user_services
+            ],
         )?;
         Ok(())
     }

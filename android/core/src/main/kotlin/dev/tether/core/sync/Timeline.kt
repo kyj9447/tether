@@ -48,6 +48,8 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
     private val waiting = LinkedHashMap<String, QueuedMessage>()
     val queue: List<QueuedMessage> get() = waiting.values.toList()
     var activeTurn: String? = null; private set
+    /** 진행 중인 작업이 멈춰 기다리는 이유: slot, memory, busy */
+    var waitingFor: String? = null; private set
 
     fun apply(e: ThreadEvent) {
         val d = e.data
@@ -55,11 +57,13 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
         when (e.type) {
             "turn.started" -> {
                 activeTurn = e.turnId ?: "?"
+                waitingFor = null
                 turnStartedAt = e.at
                 waiting.remove(d.str("client_id"))
                 add(TimelineItem.User("u${e.seq}", d.str("text").orEmpty(), d.str("client_id"), d.str("profile_id") ?: d.str("catalog_id"), d.str("thinking") ?: d.str("effort"), e.at))
             }
             "turn.steered" -> { waiting.remove(d.str("client_id")); add(TimelineItem.User("u${e.seq}", d.str("text").orEmpty(), d.str("client_id"), null, null, e.at, steered = true)) }
+            "turn.waiting" -> waitingFor = d.str("reason")
             "queue.added" -> d.str("client_id")?.let { waiting[it] = QueuedMessage(it, d.str("text").orEmpty()) }
             "queue.steered" -> d.str("client_id")?.let { c -> waiting.computeIfPresent(c) { _, q -> q.copy(steered = true) } }
             "queue.removed" -> waiting.remove(d.str("client_id"))
@@ -106,6 +110,7 @@ class TimelineBuilder(private val maxLiveOutput: Int = 200_000) {
                 add(TimelineItem.TurnEnd("e${e.seq}", d.str("status") ?: "completed", d.str("error"), usage.long("input_tokens"), usage.long("output_tokens"),
                     if (turnStartedAt > 0 && e.at >= turnStartedAt) e.at - turnStartedAt else null))
                 activeTurn = null
+                waitingFor = null
                 waiting.replaceAll { _, q -> q.copy(steered = false) }
             }
         }

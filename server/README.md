@@ -62,6 +62,8 @@ tether cli --via "ssh HOST .local/share/tether/current/tether bridge" status
 |---|---|
 | `daemon.rs` | 시작 잠금, 소켓, bridge |
 | `rpc.rs` | 연결별 JSON-RPC, 이벤트 구독 |
+| `sandbox.rs` | 명령의 쓰기 제한 |
+| `gate.rs` | 모델별 슬롯 대기 줄 |
 | `app.rs` | 설정 적용, 턴·승인 상태, 재시작 복구 |
 | `agent.rs` | 모델 호출과 도구 반복, 컨텍스트 압축 |
 | `model.rs` `http_model.rs` `mock.rs` | Responses / Chat Completions / 시험용 가짜 모델 |
@@ -77,7 +79,7 @@ tether cli --via "ssh HOST .local/share/tether/current/tether bridge" status
 
 ## 알려진 한계
 
-- `shell` 은 사용자 권한 전체로 실행된다. 샌드박스가 없으므로 승인 정책이 유일한 통제다. 승인된 명령은 `secrets.json` 도 읽을 수 있다. 출력에 비밀값이 그대로 있으면 가리지만, 인코딩된 값은 가리지 못한다.
+- `shell` 은 `sandbox.rs` 가 쓰기를 워크스페이스 안으로 제한한다(Landlock, seccomp). 읽기는 막지 않으므로 명령은 `secrets.json` 도 읽을 수 있다. 출력에 비밀값이 그대로 있으면 가리지만, 인코딩된 값은 가리지 못한다.
 - 스스로 세션을 분리하고 부모까지 끊은 프로세스(이중 fork 데몬)는 중단해도 남을 수 있다. 정상 종료한 명령이 백그라운드로 남긴 프로세스도 끝내지 않는다.
 - 토큰 수는 바이트로 추정하고, 백엔드가 사용량을 주면 그 비율로 보정한다.
 - 메모리 추정은 GGUF 기준 상한이다. 연산 버퍼는 빠지고 슬라이딩 창은 반영하지 않는다.

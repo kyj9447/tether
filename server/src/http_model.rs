@@ -178,7 +178,11 @@ pub async fn run(ep: &HttpEndpoint, req: &ModelRequest, tx: Tx) -> Result<Finish
             401 | 403 => format!("백엔드 인증에 실패했습니다 (HTTP {status}): {detail}"),
             _ => format!("백엔드 오류 (HTTP {status}): {detail}"),
         };
-        return Err(if matches!(status.as_u16(), 429 | 502 | 503 | 504) { ModelError::retry(m) } else { ModelError::fatal(m) });
+        return Err(match status.as_u16() {
+            429 | 503 => ModelError::busy(m),
+            502 | 504 => ModelError::retry(m),
+            _ => ModelError::fatal(m),
+        });
     }
     let mut sse = Sse::default();
     let mut p: Box<dyn Protocol> = if ep.chat { Box::<Chat>::default() } else { Box::<Responses>::default() };

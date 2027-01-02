@@ -18,10 +18,10 @@ import dev.tether.core.sync.ConnState
 
 private val POLICIES = listOf("ask" to "매번 물어보기", "auto_edit" to "파일 수정은 자동 승인", "full" to "모두 자동 승인")
 fun policyLabel(p: String) = POLICIES.firstOrNull { it.first == p }?.second ?: p
-private fun policyHelp(p: String) = when (p) {
+private fun policyHelp(p: String, services: Boolean) = when (p) {
     "ask" -> "파일 수정과 명령 모두 승인 후 실행"
     "auto_edit" -> "명령만 승인 후 실행"
-    else -> "서버 계정의 모든 권한으로 실행. 워크스페이스 밖도 변경 가능"
+    else -> if (services) "확인 없이 실행" else "확인 없이 실행. 쓰기는 워크스페이스 안만"
 }
 
 @Composable
@@ -38,6 +38,8 @@ fun EditProjectScreen(id: String?) {
     var profile by remember(id) { mutableStateOf(old?.defaultProfileId) }
     var thinking by remember(id) { mutableStateOf(old?.defaultThinking) }
     var instructions by remember(id) { mutableStateOf(old?.instructions.orEmpty()) }
+    var writePaths by remember(id) { mutableStateOf(old?.writePaths.orEmpty()) }; var addWrite by remember { mutableStateOf(false) }
+    var services by remember(id) { mutableStateOf(old?.userServices ?: false) }
     var browse by remember { mutableStateOf(false) }; var remove by remember { mutableStateOf(false) }
     val doc = config?.document; val all = doc?.let(ConfigDoc::chat).orEmpty()
 
@@ -49,23 +51,31 @@ fun EditProjectScreen(id: String?) {
             Toggle("폴더가 없으면 만들기", createDir, { createDir = it })
         } else { Hint(old.path); old.git?.let { Hint("Git: ${it.branch ?: "분리된 HEAD"}" + if (it.dirty) ", 저장 안 된 변경 있음" else "") } }
         Field("이름", name, { name = it }, placeholder = path.trimEnd('/').substringAfterLast('/').ifEmpty { "워크스페이스 이름" })
-        Choice("승인 방식", POLICIES, policy, { policy = it }, policyHelp(policy))
+        Choice("승인 방식", POLICIES, policy, { policy = it }, policyHelp(policy, services))
         Choice("기본 프로파일", listOf("" to "서버 기본값") + all.map { it.str("id")!! to (it.str("name") ?: it.str("id")!!) }, profile ?: "", { profile = it.ifEmpty { null }; thinking = null })
         val levels = all.firstOrNull { it.str("id") == profile }?.let { ConfigDoc.thinking(doc!!, it) }.orEmpty()
         if (levels.size > 1) Choice("기본 thinking", listOf("" to "프로파일 기본값") + levels.map { it.str("id")!! to (it.str("label") ?: it.str("id")!!) }, thinking ?: "", { thinking = it.ifEmpty { null } })
+        Label("추가 쓰기 폴더")
+        writePaths.forEach { w -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(w, Modifier.weight(1f), style = Tok.text.code, maxLines = 2, overflow = TextOverflow.StartEllipsis)
+            IconBtn({ writePaths = writePaths - w }) { Icon(Ico.Close, "$w 빼기") }
+        } }
+        SoftButton("폴더 추가", { addWrite = true }, Modifier.fillMaxWidth(), Ico.Folder)
+        Toggle("사용자 서비스 접근", services, { services = it }, "systemctl --user. 켜면 워크스페이스 밖 쓰기를 막지 못함")
         Field("지침", instructions, { instructions = it }, lines = 4, maxLines = 12)
         ErrorNotice(act)
         BigButton(if (old == null) "추가" else "저장", { act.run {
             val api = session.requireApi()
             val label = name.trim().ifEmpty { path.trimEnd('/').substringAfterLast('/') }
             val base = old ?: api.createProject(label, path.trim(), createDir)
-            val wanted = base.copy(name = label, approvalPolicy = policy, defaultProfileId = profile, defaultThinking = thinking, instructions = instructions)
+            val wanted = base.copy(name = label, approvalPolicy = policy, defaultProfileId = profile, defaultThinking = thinking, instructions = instructions, writePaths = writePaths, userServices = services)
             if (old != null || wanted != base) api.updateProject(wanted)
             session.refreshProjects()
             nav.back()
         } }, enabled = path.isNotBlank(), busy = act.busy)
     }
     if (browse) PathPicker(path.ifBlank { null }, dirs = true, { browse = false }) { path = it }
+    if (addWrite) PathPicker(null, dirs = true, { addWrite = false }) { if (it !in writePaths) writePaths = writePaths + it }
     if (remove && old != null) Confirm("워크스페이스를 지울까요?", "세션 목록도 함께 삭제. 서버의 파일은 유지", "삭제", { act.run { session.requireApi().deleteProject(old.id); session.refreshProjects(); session.refreshThreads(); nav.back() } }, { remove = false }, danger = true)
 }
 

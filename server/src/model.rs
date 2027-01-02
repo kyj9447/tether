@@ -57,14 +57,19 @@ pub enum Finish {
 pub struct ModelError {
     /// 아무 출력도 받기 전의 일시적 실패라 다시 시도해도 되는가
     pub retryable: bool,
+    /// 엔진이 바빠서 거절했다. 더 오래 기다려 볼 만하다
+    pub busy: bool,
     pub message: String,
 }
 impl ModelError {
     pub fn fatal(m: impl Into<String>) -> Self {
-        Self { retryable: false, message: m.into() }
+        Self { retryable: false, busy: false, message: m.into() }
     }
     pub fn retry(m: impl Into<String>) -> Self {
-        Self { retryable: true, message: m.into() }
+        Self { retryable: true, busy: false, message: m.into() }
+    }
+    pub fn busy(m: impl Into<String>) -> Self {
+        Self { retryable: true, busy: true, message: m.into() }
     }
 }
 

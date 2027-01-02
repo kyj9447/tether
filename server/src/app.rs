@@ -24,6 +24,14 @@ pub const BY_USER: u8 = 1;
 pub const BY_SHUTDOWN: u8 = 2;
 pub const BY_RESTART: u8 = 3;
 
+/// 한꺼번에 진행하는 세션 수. 넘으면 새 작업을 거절한다.
+const MAX_TURNS: usize = 64;
+/// 다른 작업이 끝나면 들어갈 수 있다는 뜻
+pub const NO_ROOM: &str = "no_room";
+fn no_room(m: impl Into<String>) -> RpcError {
+    RpcError::new(NO_ROOM, m)
+}
+
 #[derive(Clone)]
 pub struct Running {
     pub turn_id: String,
@@ -86,6 +94,8 @@ pub struct App {
     pub preview_lock: tokio::sync::Mutex<()>,
     /// 모델을 올리는 일은 한 번에 하나씩. 남은 메모리를 정확히 보기 위해서다
     pub start_lock: tokio::sync::Mutex<()>,
+    /// 모델마다 동시에 보내는 요청 수를 슬롯 수로 제한한다
+    pub gate: crate::gate::Gate,
     /// 이미지·영상 생성도 한 번에 하나씩
     pub media_lock: tokio::sync::Mutex<()>,
     turns: Mutex<Turns>,
@@ -156,6 +166,7 @@ impl App {
             config_lock: Default::default(),
             preview_lock: Default::default(),
             start_lock: Default::default(),
+            gate: Default::default(),
             media_lock: Default::default(),
             turns: Default::default(),
             approvals: Default::default(),
@@ -357,19 +368,21 @@ impl App {
             }
         }
         if apart && b.adapter == "flm" && self.media_pid().is_some() {
-            return Err(RpcError::busy("이미지나 영상을 만드는 동안에는 NPU 모델을 쓸 수 없습니다"));
+            return Err(no_room("이미지나 영상을 만드는 동안에는 NPU 모델을 쓸 수 없습니다"));
         }
         loop {
             let mut idle: Vec<(i64, String)> = vec![];
             let mut clash = false;
+            let mut others = false;
             {
                 let t = lock(&self.turns);
                 for id in self.backends.running().into_keys().filter(|id| *id != b.id) {
                     let busy = t.map.values().any(|r| r.backend_id == id && !r.parked.load(Ordering::SeqCst));
                     let other = apart && npu(&id) != (b.adapter == "flm");
                     clash |= other;
+                    others |= busy;
                     if other && busy {
-                        return Err(RpcError::busy("이 서버에서는 GPU 와 NPU 모델을 동시에 쓸 수 없습니다. 진행 중인 작업이 끝난 뒤 다시 시도하세요"));
+                        return Err(no_room("이 서버에서는 GPU 와 NPU 모델을 동시에 쓸 수 없습니다. 진행 중인 작업이 끝난 뒤 다시 시도하세요"));
                     }
                     if !busy {
                         // 함께 쓸 수 없는 것을 먼저 내린다
@@ -400,12 +413,8 @@ impl App {
                 // Strata 는 모자란 만큼 디스크에서 읽는다
                 if w > free && b.adapter != "strata" {
                     let g = |n: u64| n as f64 / (1u64 << 30) as f64;
-                    return Err(RpcError::unavailable(format!(
-                        "메모리가 부족해 {} 을(를) 올릴 수 없습니다 (필요 {:.1} GiB, 사용 가능 {:.1} GiB)",
-                        b.name,
-                        g(w),
-                        g(free)
-                    )));
+                    let e = if others { no_room } else { RpcError::unavailable };
+                    return Err(e(format!("메모리가 부족해 '{}' 모델을 올릴 수 없습니다 (필요 {:.1} GiB, 사용 가능 {:.1} GiB)", b.name, g(w), g(free))));
                 }
                 return Ok(()); // 컨텍스트만 모자라면 엔진이 판단하게 둔다
             };
@@ -456,7 +465,21 @@ impl App {
             idle_timeout: Duration::from_millis(config::int(&r, "idle_timeout_ms").max(1) as u64),
         }))
     }
+    /// 이 모델이 동시에 받을 수 있는 요청 수
+    pub fn slots(&self, b: &Backend) -> usize {
+        // 설정만 바꾸고 아직 다시 시작하지 않았으면 실행 중인 값이 맞다
+        let n = match self.backends.get(&b.id).filter(|i| i.running()) {
+            Some(i) => i.launch["settings"]["slots"].as_i64().unwrap_or(0),
+            None => config::int(&b.resolved(), "slots"),
+        };
+        match n {
+            n if n > 0 => n as usize,
+            _ if b.managed() => 1,
+            _ => usize::MAX,
+        }
+    }
     /// 관리형 백엔드가 준비될 때까지 기다린다. auto_start 면 시작한다.
+    /// 다른 작업이 자리를 차지하고 있으면 `no_room` 이다. 끝난 뒤 다시 부르면 된다.
     pub async fn ensure_ready(&self, b: &Backend) -> RpcResult<()> {
         if !b.managed() {
             return Ok(());
@@ -588,6 +611,10 @@ impl App {
         let (entry, eff, b) = self.pick(q)?;
         if t.held == Some(b.adapter.as_str()) {
             return Err(RpcError::busy("엔진을 설치하거나 업데이트하는 중입니다. 끝난 뒤 다시 시도하세요"));
+        }
+        // 서브에이전트는 부모가 이미 세어졌다
+        if parent.is_none() && t.map.values().filter(|r| r.parent.is_none()).count() >= MAX_TURNS {
+            return Err(RpcError::busy(format!("동시에 진행할 수 있는 작업은 {MAX_TURNS}개입니다. 다른 작업이 끝난 뒤 다시 보내세요")));
         }
         if b.managed() && b.resolved()["auto_start"] != true && !self.backends.get(&b.id).is_some_and(|i| i.running()) {
             return Err(RpcError::unavailable(format!("백엔드가 꺼져 있습니다: {}", b.name)));

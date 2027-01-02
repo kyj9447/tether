@@ -1,5 +1,5 @@
 //! 턴 하나의 실행: 모델 호출 → 도구 실행 → 반복. 연결된 클라이언트가 없어도 계속된다.
-use crate::app::{App, Parent, Running, BY_RESTART, BY_SHUTDOWN};
+use crate::app::{App, Parent, Running, BY_RESTART, BY_SHUTDOWN, NO_ROOM};
 use crate::config::{Backend, CatalogEntry, Effort};
 use crate::model::{self, *};
 use crate::tools;
@@ -18,19 +18,29 @@ const MAX_TEXT: usize = 2 << 20;
 
 const BASE_PROMPT: &str = "You are Tether, a coding agent working inside the user's project on their own Linux machine. \
 Complete the request end to end: inspect files with the tools before changing them, make focused edits, and run commands to verify the result. \
-Call one tool at a time. File tools only reach files inside the project. The shell tool runs with the user's full permissions, so avoid destructive commands that were not requested. \
+Call one tool at a time. File tools only reach files inside the project. Shell commands can read everything but write only inside the project and $TMPDIR; the home directory, /tmp and other places are read-only, and Unix sockets (docker, systemctl --user, ssh-agent) are unavailable. \
+If a command fails because of that, do it inside the project instead (a virtual environment, a local prefix, $TMPDIR; the 'fork' start method for Python multiprocessing) or tell the user what you could not do. Never try to get around the restriction. \
+Avoid destructive commands that were not requested. \
 If a tool call is denied by the user, do not retry it; explain or choose another approach. \
 Report results truthfully, including failures. Reply in the language the user writes in, in concise Markdown.";
+
+/// 워크스페이스 설정에서 사용자 서비스 접근을 켰을 때
+const SERVICES: &str = "\n\nThe user enabled service access for this project: `systemctl --user`, `journalctl --user` and other Unix sockets do work in shell commands, and ~/.config/systemd/user is writable. \
+Use this only to manage the services the request needs, never to write elsewhere or to touch the `tether` service.";
 
 const COMPACT_PROMPT: &str = "Summarize the conversation between a user and a coding agent so that the agent can continue the work without the original. \
 Keep: the user's goals and constraints, decisions made, files changed and how, commands run and their important results, unresolved problems, and the next steps. \
 Do not invent anything. Write in the language the user used. Output only the summary.";
 
 const SUMMARY_MARK: &str = "[이전 대화 요약]";
+/// 답도 도구 호출도 없이 생각만 하고 끝냈을 때
+const NUDGE: &str =
+    "You stopped after thinking, without an answer or a tool call. If work remains, do it now with the tools. Otherwise write the final answer.";
 const REQUEST_MARK: &str = "\n\n[현재 요청 원문]\n";
 const PROGRESS_MARK: &str = "\n\n[지금까지 한 일]\n";
 /// 마지막에 오는 글이 새 요청처럼 보이면 모델이 처음부터 다시 한다. 이어서 하라는 말로 끝낸다.
-const CONTINUE: &str = "\n\n[Continue]\nThe request above is already in progress, not new. Everything listed under the progress section is done: do not repeat it. \
+const CONTINUE: &str =
+    "\n\n[Continue]\nThe request above is already in progress, not new. Everything listed under the progress section is done: do not repeat it. \
 Use the results recorded there and do only what remains. If nothing remains, give the final answer now.";
 
 /// 작업 중에 사용자가 끼워 넣은 지시
@@ -128,18 +138,26 @@ impl Agent {
 
     async fn turn(&mut self) -> Step<()> {
         let mut last = (String::new(), 0usize);
+        let mut nudged = false;
         for _ in 0..MAX_STEPS {
             let p = self.app.store.project(&self.project)?.ok_or_else(|| Stop::Failed("워크스페이스가 없습니다".into()))?;
             let root = PathBuf::from(&p.path);
             if !root.is_dir() {
                 return fail("워크스페이스 폴더를 찾을 수 없습니다");
             }
-            let instructions = self.instructions(&p.instructions, &root);
+            crate::sandbox::check(&self.app.paths, &root).map_err(Stop::Failed)?;
+            let mut instructions = self.instructions(&p.instructions, &root);
+            if !p.write_paths.is_empty() {
+                instructions.push_str(&format!("\n\nShell commands may also write in: {}", p.write_paths.join(", ")));
+            }
+            if p.user_services {
+                instructions.push_str(SERVICES);
+            }
             if let Some(seq) = self.app.store.take_steers(&self.thread, &self.run.turn_id, |t| model::user(&format!("{STEER_MARK}{t}")))? {
                 self.app.announce(&self.thread, seq);
             }
             // 서브에이전트나 이미지 생성에 자리를 내주고 내려갔을 수 있으므로 매번 확인한다
-            self.or_cancel(self.app.ensure_ready(&self.backend)).await??;
+            self.ready().await?;
             let tools = if self.entry.capabilities.tools { tools::definitions(&self.extras()) } else { vec![] };
             let fixed = estimate_tokens(instructions.len() + tools.iter().map(|t| t.to_string().len()).sum::<usize>());
             let input = self.compact_if_needed(fixed).await?;
@@ -163,6 +181,12 @@ impl Agent {
                     if t.is_empty() {
                         return fail("모델이 빈 응답을 보냈습니다");
                     }
+                    // 할 일을 생각만 하고 멈췄을 수 있으므로 한 번은 이어서 하게 한다
+                    if !std::mem::replace(&mut nudged, true) {
+                        self.app.store.push_history(&self.thread, &model::assistant(clip(t, 16384)))?;
+                        self.app.store.push_history(&self.thread, &model::user(&format!("{STEER_MARK}{NUDGE}")))?;
+                        continue;
+                    }
                     self.app.store.push_history(&self.thread, &model::assistant(t))?;
                     self.close(&mut Some(Seg { kind: "message", id: new_id("it"), full: t.into(), pending: t.into() }));
                 }
@@ -182,6 +206,47 @@ impl Agent {
             }
         }
         fail(format!("도구 호출이 {MAX_STEPS}번을 넘어 멈췄습니다"))
+    }
+
+    /// 모델을 올린다. 다른 작업이 메모리를 쓰고 있으면 끝날 때까지 기다린다.
+    async fn ready(&self) -> Step<()> {
+        let mut told = false;
+        loop {
+            match self.or_cancel(self.app.ensure_ready(&self.backend)).await? {
+                Err(e) if e.kind == NO_ROOM => {
+                    self.waiting(&mut told, "memory");
+                    self.or_cancel(tokio::time::sleep(Duration::from_secs(1))).await?;
+                }
+                r => {
+                    self.resumed(told);
+                    return Ok(r?);
+                }
+            }
+        }
+    }
+    /// 슬롯이 빌 때까지 기다린다
+    async fn seat<'a>(&self, app: &'a App) -> Step<crate::gate::Seat<'a>> {
+        let mut seat = app.gate.join(&self.backend.id);
+        let slots = || app.slots(&self.backend);
+        if tokio::time::timeout(Duration::from_millis(500), self.or_cancel(seat.wait(slots))).await.map_or(Ok(false), |r| r.map(|_| true))? {
+            return Ok(seat);
+        }
+        let mut told = false;
+        self.waiting(&mut told, "slot");
+        self.or_cancel(seat.wait(slots)).await?;
+        self.resumed(told);
+        Ok(seat)
+    }
+    /// 왜 멈춰 있는지 화면에 알린다
+    fn waiting(&self, told: &mut bool, reason: &str) {
+        if !std::mem::replace(told, true) {
+            self.event("turn.waiting", json!({"reason": reason}));
+        }
+    }
+    fn resumed(&self, told: bool) {
+        if told {
+            self.event("turn.waiting", json!({"reason": null}));
+        }
     }
 
     fn scaled(&self, est: u64) -> u64 {
@@ -245,10 +310,14 @@ impl Agent {
     }
 
     async fn call_model(&mut self, req: &ModelRequest) -> Step<Reply> {
+        let (began, mut told) = (std::time::Instant::now(), false);
+        let app = self.app.clone();
         for attempt in 0.. {
+            let seat = self.seat(&app).await?;
             let ep = self.app.endpoint(&self.backend)?;
             let mut reply = Reply::default();
             let r = self.stream(&ep, req, &mut reply).await;
+            drop(seat);
             if let Some((i, o)) = reply.usage {
                 self.used.0 += i;
                 self.used.1 += o;
@@ -258,10 +327,19 @@ impl Agent {
             if !reply.text.is_empty() {
                 self.app.store.push_history(&self.thread, &model::assistant(&reply.text))?;
             }
-            match r? {
+            let r = r?;
+            if !matches!(&r, Err(e) if e.busy) {
+                self.resumed(std::mem::take(&mut told));
+            }
+            match r {
                 Ok(Finish::Stop) => return Ok(reply),
                 Ok(Finish::Length) => return fail("최대 출력 토큰에 도달해 응답이 잘렸습니다"),
-                Err(e) if e.retryable && attempt < 2 && reply.text.is_empty() => {
+                // 엔진이 바쁘다고 하면 점점 뜸하게, 정한 시간까지 다시 물어본다
+                Err(e) if e.busy && reply.text.is_empty() && began.elapsed() < busy_limit() => {
+                    self.waiting(&mut told, "busy");
+                    self.or_cancel(tokio::time::sleep(Duration::from_millis(500 << attempt.min(5)))).await?;
+                }
+                Err(e) if e.retryable && !e.busy && attempt < 2 && reply.text.is_empty() => {
                     self.or_cancel(tokio::time::sleep(Duration::from_millis(500 << attempt))).await?;
                 }
                 Err(e) => return fail(e.message),
@@ -351,7 +429,7 @@ impl Agent {
             return finish(tools::ToolResult::fail("도구 인자가 올바른 JSON 객체가 아닙니다"), None);
         }
         // 정책은 실행 중에 바뀔 수 있으므로 매번 읽는다
-        let policy = self.app.store.project(&self.project)?.map(|p| p.approval_policy).unwrap_or_default();
+        let (policy, extra, services) = self.app.store.project(&self.project)?.map(|p| (p.approval_policy, p.write_paths, p.user_services)).unwrap_or_default();
         if tools::needs_approval(&policy, &c.name) && !self.is_approved(&c.name) {
             let id = new_id("ap");
             let mut rx = self.app.open_approval(&id, &self.thread, &self.run.turn_id, self.run.parent.clone())?;
@@ -365,6 +443,7 @@ impl Agent {
                 self.app.event(&p.thread, &p.turn, "approval.requested", ask);
             }
             self.app.changed(self.run.parent.as_ref().map_or(&self.thread, |p| &p.thread));
+            self.run.parked.store(true, Ordering::SeqCst);
             let d = tokio::select! {
                 d = &mut rx => d.unwrap_or_else(|_| "deny".into()),
                 _ = self.run.cancel.cancelled() => {
@@ -373,6 +452,7 @@ impl Agent {
                     return Err(Stop::Interrupted);
                 }
             };
+            self.run.parked.store(false, Ordering::SeqCst);
             match d.as_str() {
                 "approve" => {}
                 "approve_for_turn" => {
@@ -404,12 +484,27 @@ impl Agent {
                 Err(e) => tools::ToolResult::fail(e),
             },
             _ => {
-                let ctx = tools::Ctx { root, store: &self.app.store, stop: &self.run.cancel, cap, emit: &emit };
+                let ctx = tools::Ctx {
+                    root,
+                    store: &self.app.store,
+                    stop: &self.run.cancel,
+                    cap,
+                    emit: &emit,
+                    paths: &self.app.paths,
+                    thread: &self.thread,
+                    extra: &extra,
+                    services,
+                };
                 tools::execute(&ctx, &c.name, &args).await
             }
         };
         r.output = self.app.secrets.redact(&r.output);
-        let m = r.exit_code.map(|n| format!("exit code: {n}\n{}", r.output));
+        let mut m = r.exit_code.map(|n| format!("exit code: {n}\n{}", r.output));
+        if let Some(m) = m.as_mut().filter(|_| !services && no_bus(&r.output)) {
+            m.push_str("\n(Note: `systemctl --user` is off for this project. Only the user can turn it on, in the app: workspace settings > '사용자 서비스 접근'. If the request needs it, tell the user that.)");
+        } else if let Some(m) = m.as_mut().filter(|_| !r.ok && blocked(&r.output)) {
+            m.push_str("\n(Note: commands can write only inside the project and $TMPDIR, and cannot use Unix sockets. If that is the cause, work inside those places instead.)");
+        }
         finish(r, m)?;
         if let Some(p) = seen {
             self.app.store.push_history(&self.thread, &model::image(&p))?;
@@ -602,8 +697,11 @@ impl Agent {
         if let Some(p) = &self.entry.no_thinking {
             (req.effort, req.params) = ("off".into(), p.clone());
         }
+        let app = self.app.clone();
+        let seat = self.seat(&app).await?;
         let ep = self.app.endpoint(&self.backend)?;
         let r = self.or_cancel(collect(&ep, &req)).await?;
+        drop(seat);
         match r {
             Ok((s, u)) if !s.trim().is_empty() => {
                 self.used.0 += u.0;
@@ -618,6 +716,24 @@ impl Agent {
             }
         }
     }
+}
+
+/// 엔진이 바쁘다고 할 때 기다려 보는 시간
+fn busy_limit() -> Duration {
+    let t = std::env::var("TETHER_TEST_BUSY_MS").ok().filter(|_| crate::adapters::testing()).and_then(|v| v.parse().ok());
+    Duration::from_millis(t.unwrap_or(180_000))
+}
+
+/// 사용자 systemd 에 연결하지 못했는가
+fn no_bus(out: &str) -> bool {
+    let o = out.to_lowercase();
+    o.contains("failed to connect to") && (o.contains("bus") || o.contains("systemd"))
+}
+
+/// 쓰기 제한에 걸렸을 법한 오류인가
+fn blocked(out: &str) -> bool {
+    let o = out.to_lowercase();
+    ["permission denied", "permissionerror", "eacces", "operation not permitted"].iter().any(|k| o.contains(k))
 }
 
 /// 요약할 부분에 있는 진행 중인 요청과, 그 뒤에 끼워 넣은 지시. 원문이 남는 부분에 요청이 있으면 None
@@ -655,7 +771,11 @@ fn without_thought(s: &str) -> &str {
         }
     }
     let rest = s[cut..].trim_start();
-    if cut == 0 || rest.is_empty() { s } else { rest }
+    if cut == 0 || rest.is_empty() {
+        s
+    } else {
+        rest
+    }
 }
 
 /// 스트림을 끝까지 모아 본문만 돌려준다. 길이 한도로 끝나도 본문은 쓸 수 있다.

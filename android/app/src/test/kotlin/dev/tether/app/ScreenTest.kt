@@ -231,7 +231,10 @@ class SettingsScreenTest : ScreenBase() {
     @Test fun `프로젝트 편집`() { show(seeded(), false, Screen.Home, Screen.EditProject("pr")); wait("승인 방식"); rule.onNodeWithText("매번 물어보기").assertExists(); shot("26-project-light") }
     @Test fun `새 워크스페이스는 모두 자동 승인이 기본이고 위험을 알린다`() {
         show(seeded(), false, Screen.Home, Screen.EditProject(null)); wait("승인 방식")
-        rule.onNodeWithText("모두 자동 승인").assertExists(); rule.onNodeWithText("서버 계정의 모든 권한으로 실행", substring = true).assertExists(); shot("26-project-new-light")
+        rule.onNodeWithText("모두 자동 승인").assertExists(); rule.onNodeWithText("쓰기는 워크스페이스 안만", substring = true).assertExists(); shot("26-project-new-light")
+        rule.onNodeWithText("사용자 서비스 접근").performScrollTo().assertIsOff().performClick().assertIsOn()
+        rule.onNodeWithText("켜면 워크스페이스 밖 쓰기를 막지 못함", substring = true).assertExists()
+        rule.onNodeWithText("쓰기는 워크스페이스 안만", substring = true).assertDoesNotExist(); shot("26-project-services-light")
     }
 }
 
@@ -260,6 +263,12 @@ class ChatScreenTest : ScreenBase() {
         rule.onNodeWithContentDescription("중단").assertIsEnabled(); rule.onAllNodesWithContentDescription("대기열에 넣기").assertCountEquals(0); shot("48-queue-light")
         rule.onNodeWithText("Steer").performClick(); rule.waitUntil(5_000) { server.calls.any { it.first == "queue.steer" && it.second["client_id"].toString() == "\"q1\"" } }
         rule.waitForIdle(); rule.onAllNodesWithContentDescription("대기열에서 꺼내 고치기").onFirst().performClick(); wait("끝나면 README 도 고쳐 줘"); rule.waitUntil(5_000) { server.calls.any { it.first == "queue.remove" } }
+    }
+    @Test fun `모델 차례를 기다리면 이유가 보인다`() {
+        val app = seeded(FakeServer().apply { lastSeq = 11 })
+        val s = runBlocking { app.active.value!!.session.open("t1").also { s -> s.view.first { it.loaded }; s.onEvent(ev(10, "approval.resolved", """{"approval_id":"ap","decision":"deny"}""")) } }
+        runBlocking { s.onEvent(ev(11, "turn.waiting", """{"reason":"slot"}""")); s.view.first { it.waitingFor == "slot" } }
+        runBlocking { s.onEvent(ev(12, "turn.waiting", """{"reason":null}""")); s.view.first { it.lastSeq == 12L && it.waitingFor == null } }
     }
     @Test fun `단추는 하나고 글이 있으면 언제나 보낼 수 있다`() {
         val app = seeded(); show(app, false, Screen.Home, Screen.Chat("t1")); wait("승인 필요")

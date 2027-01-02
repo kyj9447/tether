@@ -195,11 +195,27 @@ pub async fn run(app: &App, root: &Path, tool: &str, a: &Value, stop: &Cancellat
         g = app.media_lock.lock() => g,
         _ = stop.cancelled() => return Err("사용자가 중단했습니다".into()),
     };
+    let mut told = false;
     let c = app.config();
     let b = c.cfg.by_alias(alias).and_then(|e| c.cfg.backend(&e.backend_id)).ok_or("모델이 삭제됐습니다")?;
-    {
-        let _g = app.start_lock.lock().await;
-        app.make_room(b).await.map_err(|e| e.message)?;
+    loop {
+        let r = {
+            let _g = app.start_lock.lock().await;
+            app.make_room(b).await
+        };
+        match r {
+            // 다른 세션의 모델이 메모리를 쓰고 있으면 끝날 때까지 기다린다
+            Err(e) if e.kind == crate::app::NO_ROOM => {
+                if !std::mem::replace(&mut told, true) {
+                    emit("메모리가 비기를 기다리는 중\n");
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = stop.cancelled() => return Err("사용자가 중단했습니다".into()),
+                }
+            }
+            r => break r.map_err(|e| e.message)?,
+        }
     }
     let r = b.resolved();
     let or = |k: &str, d: i64| match a[k].as_f64().map(|n| n as i64).unwrap_or(0) {
