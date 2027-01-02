@@ -37,6 +37,7 @@ pub async fn run() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&sock);
     let l = UnixListener::bind(&sock).map_err(|e| anyhow::anyhow!("소켓을 열 수 없습니다 ({}): {e}", sock.display()))?;
     std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    link_command(&paths);
     log(format!("데몬 시작: 버전 {VERSION}, pid {}", std::process::id()));
     // 지난번에 갑자기 끝났으면 컨테이너가 남아 있을 수 있다
     for b in app.config().cfg.backends.iter().filter(|b| b.adapter == "halogen") {
@@ -96,6 +97,18 @@ async fn drain(app: &Arc<App>) {
     if tokio::time::timeout(Duration::from_secs(25), app.drain()).await.is_err() {
         log("일부 작업이 제때 끝나지 않았습니다");
     }
+}
+
+/// 터미널에서 `tether` 로 부를 수 있게 한다. 같은 이름의 다른 것이 있으면 건드리지 않는다.
+fn link_command(paths: &Paths) {
+    let to = paths.share().join("current/tether");
+    let installed = std::env::current_exe().ok().zip(std::fs::canonicalize(&to).ok()).is_some_and(|(a, b)| a == b);
+    if paths.isolated || !installed {
+        return;
+    }
+    let dir = home_dir().join(".local/bin");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::os::unix::fs::symlink(&to, dir.join("tether"));
 }
 
 /// 없으면 시작하고 접속한다. 여러 bridge 가 동시에 불러도 데몬은 하나만 뜬다.

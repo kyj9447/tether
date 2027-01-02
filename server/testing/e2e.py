@@ -168,6 +168,11 @@ def main():
     c.call("events.subscribe", thread_id=t, after_seq=ev[-1]["seq"])
     ev += [c.event() for _ in range(5)]
 
+    # 서버에 로그인한 터미널에서 같은 세션을 이어 본다
+    box.run("~/.local/bin/tether connections add 로컬 --workspace ~/proj")
+    o = box.run("(sleep 1; echo 1; sleep 2; echo /quit; sleep 1) | ~/.local/bin/tether open 로컬")
+    check("작업 중인 세션에 이어졌습니다" in o and "작업은 서버에서 계속됩니다" in o, "tether 명령으로 진행 중인 세션에 이어짐")
+
     m2, a2 = art(NEW)
     subprocess.run([INSTALLER / "verify.sh", NEW], check=True, stderr=subprocess.DEVNULL)
     box.run("mkdir -p www/v")

@@ -23,32 +23,34 @@ const HELP: &str = "사용법: tether cli [--no-start] [--via '명령'] [--json]
 
 type Rd = BufReader<Box<dyn AsyncRead + Unpin + Send>>;
 
-struct Client {
+pub(crate) struct Client {
     r: Rd,
     w: Box<dyn AsyncWrite + Unpin + Send>,
     id: i64,
     /// 응답을 기다리는 동안 도착한 알림
     queued: std::collections::VecDeque<Value>,
+    /// 아직 줄이 끝나지 않은 조각. 읽다가 취소돼도 잃지 않게 밖에 둔다
+    part: Vec<u8>,
     _child: Option<tokio::process::Child>,
 }
 
-enum CliError {
+pub(crate) enum CliError {
     Rpc(Value),
     Other(String),
     NotRunning,
 }
-type Res<T> = Result<T, CliError>;
+pub(crate) type Res<T> = Result<T, CliError>;
 impl<E: std::fmt::Display> From<E> for CliError {
     fn from(e: E) -> Self {
         CliError::Other(format!("{e:#}"))
     }
 }
-fn bad<T>(m: impl Into<String>) -> Res<T> {
+pub(crate) fn bad<T>(m: impl Into<String>) -> Res<T> {
     Err(CliError::Other(m.into()))
 }
 
 impl Client {
-    async fn open(start: bool, via: Option<&str>) -> Res<Self> {
+    pub(crate) async fn open(start: bool, via: Option<&str>) -> Res<Self> {
         let (r, w, child): (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>, _) = match via {
             Some(c) => {
                 let mut ch = tokio::process::Command::new("/bin/sh")
@@ -70,16 +72,15 @@ impl Client {
                 (Box::new(r), Box::new(w), None)
             }
         };
-        Ok(Self { r: BufReader::new(r), w, id: 0, queued: Default::default(), _child: child })
+        Ok(Self { r: BufReader::new(r), w, id: 0, queued: Default::default(), part: vec![], _child: child })
     }
     async fn read(&mut self) -> Res<Value> {
-        let mut b = vec![];
-        if self.r.read_until(b'\n', &mut b).await? == 0 {
+        if self.r.read_until(b'\n', &mut self.part).await? == 0 {
             return bad("연결이 끊겼습니다");
         }
-        Ok(serde_json::from_slice(&b)?)
+        Ok(serde_json::from_slice(&std::mem::take(&mut self.part))?)
     }
-    async fn call(&mut self, method: &str, params: Value) -> Res<Value> {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Res<Value> {
         self.id += 1;
         let l = format!("{}\n", json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params}));
         self.w.write_all(l.as_bytes()).await?;
@@ -94,7 +95,7 @@ impl Client {
             }
         }
     }
-    async fn next(&mut self) -> Res<Value> {
+    pub(crate) async fn next(&mut self) -> Res<Value> {
         match self.queued.pop_front() {
             Some(v) => Ok(v),
             None => self.read().await,
@@ -103,7 +104,11 @@ impl Client {
 }
 
 pub async fn run(args: Vec<String>) -> i32 {
-    match go(args).await {
+    exit_code(go(args).await)
+}
+
+pub(crate) fn exit_code(r: Res<()>) -> i32 {
+    match r {
         Ok(()) => 0,
         Err(CliError::NotRunning) => {
             eprintln!("데몬이 실행 중이 아닙니다");
@@ -127,7 +132,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     }
 }
 
-fn flag(a: &mut Vec<String>, n: &str) -> bool {
+pub(crate) fn flag(a: &mut Vec<String>, n: &str) -> bool {
     match a.iter().position(|x| x == n) {
         Some(i) => {
             a.remove(i);
@@ -136,7 +141,7 @@ fn flag(a: &mut Vec<String>, n: &str) -> bool {
         None => false,
     }
 }
-fn opt(a: &mut Vec<String>, n: &str) -> Res<Option<String>> {
+pub(crate) fn opt(a: &mut Vec<String>, n: &str) -> Res<Option<String>> {
     match a.iter().position(|x| x == n) {
         Some(i) if i + 1 < a.len() => {
             a.remove(i);

@@ -1,6 +1,6 @@
 # Tether 서버
 
-SSH 로만 접속하는 로컬 모델 코딩 에이전트의 서버 쪽이다. 실행 파일 하나(`tether`)에 데몬, bridge, 터미널 클라이언트가 들어 있다. 계약은 [`docs/SPEC.md`](../docs/SPEC.md)를 따른다.
+로컬 모델 코딩 에이전트의 서버 쪽이다. 밖에서는 SSH 로, 같은 계정의 터미널에서는 바로 접속한다. 실행 파일 하나(`tether`)에 데몬, bridge, 터미널 클라이언트가 들어 있다. 계약은 [`docs/SPEC.md`](../docs/SPEC.md)를 따른다.
 
 ## 빌드
 
@@ -35,6 +35,8 @@ testing/sshd.sh stop --name app
 `--product` 가 없으면 시험용 가짜 모델이 켜진다.
 
 ## 터미널에서 쓰기
+
+대화형 클라이언트는 `tether` 로 연다. 사용법은 [저장소 README](../README.md#터미널에서-쓰기)에 있다. 아래는 스크립트에서 한 번씩 부르는 명령이다.
 
 `TETHER_HOME=/어떤/폴더` 를 주면 설치·상태가 그 아래로 격리되고 systemd 를 쓰지 않는다.
 

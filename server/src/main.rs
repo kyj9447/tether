@@ -1,10 +1,11 @@
-//! Tether 서버: SSH 로만 접속하는 로컬 모델 코딩 에이전트.
+//! Tether 서버: 로컬 모델 코딩 에이전트. 밖에서는 SSH 로, 같은 계정에서는 소켓으로 접속한다.
 mod adapters;
 mod agent;
 mod app;
 mod backend;
 mod blobs;
 mod cli;
+mod client;
 mod config;
 mod daemon;
 mod engine;
@@ -32,7 +33,9 @@ mod util;
 const USAGE: &str = "사용법: tether <명령>
   daemon [--detach]   데몬 실행 (--detach: 없으면 시작하고 바로 돌아옴)
   bridge              stdio 를 데몬 소켓에 연결 (앱이 SSH 로 실행)
-  cli <명령>          터미널 클라이언트 (tether cli help)
+  open [연결]         대화형 터미널 클라이언트. 터미널에서 tether 만 쳐도 열린다
+  connections [명령]  연결 프로파일 (tether connections help)
+  cli <명령>          한 번씩 실행하는 명령 (tether cli help)
   version [--json]    버전";
 
 fn main() {
@@ -63,6 +66,9 @@ fn main() {
             r.shutdown_background();
             finish(x)
         }
+        ["open", rest @ ..] if rest.len() < 2 && rest.iter().all(|x| !x.starts_with('-')) => open(rt(), rest.first().copied()),
+        [] if std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stdout()) => open(rt(), None),
+        ["connections", ..] => cli::exit_code(client::connections::command(args[1..].to_vec())),
         ["cli", ..] => {
             let r = rt();
             let x = r.block_on(cli::run(args[1..].to_vec()));
@@ -75,6 +81,12 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+fn open(r: tokio::runtime::Runtime, name: Option<&str>) -> i32 {
+    let x = r.block_on(client::run(name));
+    r.shutdown_background();
+    cli::exit_code(x)
 }
 
 fn finish(r: anyhow::Result<()>) -> i32 {

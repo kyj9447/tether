@@ -1,12 +1,12 @@
 # Tether v1 계약 문서 (서버·앱 공통)
 
-SSH 전용 로컬 모델 코딩 에이전트. 앱은 인터페이스이고 대화·도구 실행은 서버 데몬이 맡는다.
+로컬 모델 코딩 에이전트. 앱은 SSH 로, 터미널 클라이언트는 같은 리눅스 계정에서 바로 접속한다. 둘 다 인터페이스이고 대화·도구 실행은 서버 데몬이 맡는다.
 이 문서가 유일한 계약이다. 서버 0.2.0 기준이며, 앱이 서버보다 낮으면 접속을 거절하므로 앱은 자기보다 낮은 서버만 배려하면 된다.
 
 구조: SSH 연결 1 : N 백엔드 1 : N 모델 1 : N 프로파일. SSH 연결 1 : N 워크스페이스(`project`) 1 : N 세션(`thread`). 세션은 프로파일과 thinking 을 골라 대화한다.
 
 ## 1. 불변 조건
-- 앱과 서버의 연결은 SSH뿐이다. 데몬은 TCP 포트를 열지 않는다. 포트 포워딩도 쓰지 않는다.
+- 밖에서 들어오는 연결은 SSH뿐이다. 서버 안에서는 같은 계정의 프로그램만 유닉스 소켓으로 접속한다. 데몬은 TCP 포트를 열지 않는다. 포트 포워딩도 쓰지 않는다.
 - SSH 인증은 publickey 만. password / keyboard-interactive 는 코드·설정·UI 어디에도 없다.
 - 호스트 키: 첫 접속 때 SHA256 지문을 사용자가 확인, 이후 변경되면 차단.
 - 앱, 데몬, 설치 스크립트는 관리자 권한을 쓰지 않고 암호를 묻지 않는다. 모두 사용자 홈에 설치. 푸시 알림 없음.
@@ -16,12 +16,19 @@ SSH 전용 로컬 모델 코딩 에이전트. 앱은 인터페이스이고 대�
 - 비밀값은 서버에만 저장하고 API 로 다시 내보내지 않는다. 로그에도 남기지 않는다.
 
 ## 2. 서버 배치
-- 실행 파일 하나 `tether`: 하위 명령 `daemon`, `bridge`, `cli`, `version --json`.
+- 실행 파일 하나 `tether`: 하위 명령 `daemon`, `bridge`, `open`, `connections`, `cli`, `version --json`. 설치된 데몬은 시작할 때 `~/.local/bin/tether` 링크를 만든다(이미 있으면 그대로 둔다).
 - 설치: `~/.local/share/tether/versions/<ver>/tether`, 링크 `~/.local/share/tether/current`.
 - 상태: `~/.local/state/tether/` (0700): `tether.db`(SQLite WAL), `daemon.sock`(0600), `secrets.json`(0600), `previews/`, `daemon.log`.
 - `TETHER_HOME` 이 있으면 설치는 `$TETHER_HOME/share`, 상태는 `$TETHER_HOME/state` (시험용).
 - 소켓은 SO_PEERCRED 로 같은 UID 만 허용. `bridge` 는 데몬이 없으면 시작(중복 시작 잠금)하고 stdio 와 소켓을 중계한다.
 - systemd 사용자 서비스가 되면 `tether.service` 로, 아니면 새 세션의 백그라운드 프로세스로 실행.
+
+### 로컬 연결 프로파일
+`~/.config/tether/connections.json` (0600, `TETHER_HOME` 이 있으면 `$TETHER_HOME/config/`). 터미널 클라이언트만 쓰며 데몬은 읽지 않는다.
+`{schema:1, last:name|null, connections:[{name, kind:"local", workspace:path|null, profile:별명|ID|null, thinking|null}]}`
+- `kind` 는 지금 `local` 뿐이다. 이 계정의 소켓에 접속한다는 뜻이고, 다른 계정의 Tether 에는 접속할 수 없다.
+- 이름은 대소문자를 무시하고 겹칠 수 없다. 모르는 항목과 종류는 지우지 않고 보존하며, 모르는 종류는 열지 않는다.
+- `workspace` 가 있으면 열 때 바로 들어간다. `profile` 과 `thinking` 은 새 세션의 첫 선택이고, 기존 세션은 쓰던 것을 따른다.
 
 ## 3. 전송
 SSH exec 채널에서 `~/.local/share/tether/current/tether bridge`.
@@ -84,7 +91,7 @@ Plan = `{immediate:[pointer], restart_required:[{profile_id, pointers:[pointer]}
 
 ### 워크스페이스 (`project`)
 - `project.list {}` → `{items:[Project]}`; `project.create {name, path, create_dir}` → Project; `project.update {id, name?, approval_policy?, default_profile_id?, default_thinking?, instructions?, write_paths?, user_services?}` → Project; `project.delete {id}` → `{}` (파일은 지우지 않음)
-- Project = `{id, name, path, approval_policy:"ask"|"auto_edit"|"full", default_profile_id|null, default_thinking|null, instructions, write_paths:[string], user_services:bool, git:{branch, dirty}|null, created_at}`. 서버의 기본 정책은 `ask` 이고, 앱은 새 워크스페이스를 `full` 로 만든다(화면에서 바꿀 수 있음). `write_paths` 는 명령이 워크스페이스 밖에서 쓸 수 있는 폴더(16개까지). `user_services` 는 명령에 유닉스 소켓(`systemctl --user` 등)과 `~/.config/systemd/user` 쓰기를 허용한다. 기본 false.
+- Project = `{id, name, path, approval_policy:"ask"|"auto_edit"|"full", default_profile_id|null, default_thinking|null, instructions, write_paths:[string], user_services:bool, git:{branch, dirty}|null, created_at}`. 서버의 기본 정책은 `ask` 이고, 앱과 대화형 터미널 클라이언트는 새 워크스페이스를 `full` 로 만든다(화면에서 바꿀 수 있음). `write_paths` 는 명령이 워크스페이스 밖에서 쓸 수 있는 폴더(16개까지). `user_services` 는 명령에 유닉스 소켓(`systemctl --user` 등)과 `~/.config/systemd/user` 쓰기를 허용한다. 기본 false.
 - Tether 의 상태 폴더, `~/.ssh`, `~/.config/systemd` 등을 포함하거나 그 안에 있는 폴더는 워크스페이스와 `write_paths` 로 쓸 수 없다(`invalid_params`). 이미 등록된 것은 작업이 실패한다.
 - `fs.list {path}` → `{path, parent|null, entries:[{name, path, kind:"dir"|"file"|"link", size, modified_at}], truncated}`. path 생략 시 홈.
 - `file.preview {path, max_edge}` → `{preview_path, width, height, original_width, original_height, original_size}`. 서버가 축소 JPEG 을 캐시에 만들고 앱은 SFTP 로 받는다. 원본 픽셀 수 제한 필수.
